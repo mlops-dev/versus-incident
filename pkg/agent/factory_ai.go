@@ -217,9 +217,16 @@ func buildAIs(cfg config.AgentConfig, connectors config.ConnectorsConfig, catalo
 	// resolver), so the holder pins the configured provider and builds once.
 	aiRT := aiRuntime()
 
+	// One configurable cap on each model request, shared by all three agents.
+	modelTimeout, timeoutWarning := resolveModelTimeout(cfg.AI.Timeout)
+	if timeoutWarning != "" {
+		log.Printf("agent: %s", timeoutWarning)
+	}
+
 	// Detect-task wiring -----------------------------------------------------
 	detectAgent, err := detect.New(context.Background(), detectCfg, detect.Options{
 		HTTPClient:     httpClient,
+		Timeout:        modelTimeout,
 		RuntimeKeyFunc: authKeyFn,
 		Runtime:        aiRT,
 	})
@@ -391,6 +398,7 @@ func buildAIs(cfg config.AgentConfig, connectors config.ConnectorsConfig, catalo
 		analyzeRuntime.Revision = analyzeGeneration.Revision
 		a, aErr := analyze.New(context.Background(), analyzeBaseCfg, runtimeTools, analyze.Options{
 			HTTPClient:     httpClient,
+			Timeout:        modelTimeout,
 			RuntimeKeyFunc: authKeyFn,
 			Runtime:        analyzeRuntime,
 			ToolProvider: func() ([]core.Tool, error) {
@@ -421,7 +429,7 @@ func buildAIs(cfg config.AgentConfig, connectors config.ConnectorsConfig, catalo
 	chatRuntime := aiRT
 	chatRuntime.Revision = chatGeneration.Revision
 	if built, chatErr := chatagent.New(context.Background(), chatCfg, chatRuntimeTools, chatagent.Options{
-		HTTPClient: httpClient, RuntimeKeyFunc: authKeyFn, Runtime: chatRuntime,
+		HTTPClient: httpClient, Timeout: modelTimeout, RuntimeKeyFunc: authKeyFn, Runtime: chatRuntime,
 		ToolProvider: func() ([]core.Tool, error) {
 			return chatGeneration.Filter(aitools.AgentChat, chatRuntimeTools)
 		},

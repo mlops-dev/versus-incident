@@ -294,7 +294,7 @@ describe("ChatPage", () => {
     renderPage();
     expect(screen.getByRole("button", { name: "Open chat history" })).toBeTruthy();
     expect(screen.getByRole("link", { name: "Open Tool catalog" }).getAttribute("href")).toBe("/agent/tools");
-    const logo = screen.getByRole("img", { name: "Versus" }) as HTMLImageElement;
+    const logo = screen.getByRole("img", { name: "HeoBot" }) as HTMLImageElement;
     expect(logo.src).toContain("/versus-logo-light.svg");
     document.documentElement.setAttribute("data-theme", "light");
     await waitFor(() => expect(logo.src).toContain("/versus-logo-dark.svg"));
@@ -690,7 +690,7 @@ describe("ChatPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Open chat history" }));
     fireEvent.click(await screen.findByRole("button", { name: "Delete thread" }));
     await waitFor(() => expect(api.deleteChatSession).toHaveBeenCalledWith("session-1"));
-    expect(await screen.findByText("Versus DevOps Chat")).toBeTruthy();
+    expect(await screen.findByText("HeoBot")).toBeTruthy();
   });
 
   it("shows a delete failure without a live run and clears it after retry", async () => {

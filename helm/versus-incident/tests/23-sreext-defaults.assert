@@ -1,0 +1,7 @@
+sreext.yaml: \|
+mountPath: /app/config/sreext.yaml
+secret_dir: ""
+!/mnt/secrets/jira
+!name: sreext-jira
+enable: true
+file: "persona/heobot.md"

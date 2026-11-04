@@ -1,0 +1,36 @@
+# HeoBot extension tools. Everything is off by default; a tool appears in the
+# chat and analyze agents only when its block is enabled here.
+#
+# This file is read once at startup from config/sreext.yaml. ${VAR} values are
+# filled in from the environment. A misspelled key, or an enabled tool with an
+# unusable setting, is reported in the startup log and that tool is not loaded.
+# Secret values never go in this file: point secret_dir at a mounted Secret.
+sreext:
+  # Read-only Jira lookup: jira_fetch_issue and jira_search.
+  jira:
+    enable: false
+    # Jira Cloud tenant id. Leave empty to read it from <secret_dir>/cloud-id.
+    cloud_id: ""
+    # Directory with the mounted Secret holding `access-token` (and `cloud-id`).
+    # Mount it as a directory, not with subPath, so a rotated token is picked up.
+    secret_dir: ""
+    # Restrict every search to one project key, e.g. OPS. Empty means no restriction.
+    project_scope: ""
+    # Most recent comments returned per issue. 0 uses the default (20), max 200.
+    max_comments: 0
+
+  # Read-only Argo Workflows analysis: argo_workflow_analyze.
+  argo:
+    enable: false
+    # Argo Workflows server origin, e.g. http://argo-workflows-server.argo:2746
+    endpoint: ""
+
+  # Speaking style of the chat agent. It changes tone only: the agent still
+  # takes every fact from tool results. Applied to chat only, at most 8 KiB.
+  persona:
+    enable: true
+    # Style text file. A relative path is resolved against this file's
+    # directory, so the default is config/persona/heobot.md in the image.
+    file: persona/heobot.md
+    # Inline style text. When set it is used instead of the file.
+    prompt: ""

@@ -1,0 +1,267 @@
+// Package config loads the sreext settings from their own YAML file, without
+// modifying the core Config struct. A separate loader lets each capability add
+// its configuration as data (endpoints, scopes, limits) rather than as code
+// constants, and leaves the upstream config types untouched so the fork stays
+// mergeable. The file follows the convention the core already uses for
+// agent_sources.yaml and tools.yaml: one file per concern, one loader per file.
+//
+// Secret values never live in this file: configuration carries the mounted
+// directory a credential is read from, not the credential itself.
+package config
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"unicode/utf8"
+
+	"github.com/go-viper/mapstructure/v2"
+	"github.com/spf13/viper"
+
+	"github.com/VersusControl/versus-incident/pkg/providerhttp"
+)
+
+// configPath is where the binary expects the sreext settings, relative to its
+// working directory like the core's own config files. It is fixed rather than
+// overridable so every deployment, and the chart that renders it, agree on one
+// location.
+const configPath = "config/sreext.yaml"
+
+// maxCommentsLimit bounds jira.max_comments so a misconfiguration cannot turn
+// one issue fetch into an unbounded model prompt.
+const maxCommentsLimit = 200
+
+// maxPersonaBytes bounds the persona text, inline or from a file. The text is
+// added to the system prompt of every chat turn, so its size is paid for on
+// every request.
+const maxPersonaBytes = 8 << 10
+
+// envReference matches a braced environment reference, ${NAME}. Only this form
+// is expanded: free text such as a persona prompt legitimately contains a bare
+// "$" (a price, a shell prompt) that must come through unchanged.
+var envReference = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
+
+func expandEnv(s string) string {
+	return envReference.ReplaceAllStringFunc(s, func(reference string) string {
+		return os.Getenv(reference[2 : len(reference)-1])
+	})
+}
+
+// jiraProjectScope matches a Jira project key. The scope is interpolated into
+// JQL unquoted, so anything beyond a plain key (spaces, operators, quotes)
+// would change the query rather than name a project.
+var jiraProjectScope = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*$`)
+
+// Root is the decoded `sreext` block. Each capability owns one sub-block so a
+// capability is enabled and tuned purely through configuration. A zero Root
+// (missing file or missing block) leaves every capability disabled, which keeps
+// the core agent's behavior unchanged.
+type Root struct {
+	Jira    JiraConfig    `mapstructure:"jira"`
+	Argo    ArgoConfig    `mapstructure:"argo"`
+	Persona PersonaConfig `mapstructure:"persona"`
+}
+
+// PersonaConfig sets the tone of the chat agent. It changes how the agent
+// speaks and nothing else: which tools it uses and how it grounds its answers
+// stay the same.
+//
+// The style text comes from Prompt when it is set, otherwise from File. Prompt
+// wins so that a deployment whose defaults name a File can still override the
+// voice with inline text without also having to clear File.
+type PersonaConfig struct {
+	Enable bool `mapstructure:"enable"`
+	// Prompt is inline style text, with example exchanges if wanted.
+	Prompt string `mapstructure:"prompt"`
+	// File is a path to the style text. A relative path is resolved against
+	// the directory holding the settings file, so the file shipped next to it
+	// is found wherever the settings file is mounted from.
+	File string `mapstructure:"file"`
+	// Text is the style text in effect, filled in at load time from Prompt or
+	// File. It is not a setting.
+	Text string `mapstructure:"-"`
+}
+
+// resolve fills in Text. It reads File only when the persona is enabled and no
+// inline Prompt overrides it, so a disabled or overridden persona never fails
+// because of a missing file.
+func (p *PersonaConfig) resolve(configDir string) error {
+	p.Text = ""
+	if !p.Enable {
+		return nil
+	}
+	if strings.TrimSpace(p.Prompt) != "" {
+		p.Text = p.Prompt
+		return nil
+	}
+	if strings.TrimSpace(p.File) == "" {
+		return nil
+	}
+	path := p.File
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(configDir, path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("sreext.persona.file: %w", err)
+	}
+	defer f.Close()
+	// Read one byte past the limit so an oversize file is reported instead of
+	// being silently cut, possibly in the middle of an instruction.
+	raw, err := io.ReadAll(io.LimitReader(f, maxPersonaBytes+1))
+	if err != nil {
+		return fmt.Errorf("sreext.persona.file: %w", err)
+	}
+	if len(raw) > maxPersonaBytes {
+		return fmt.Errorf("sreext.persona.file %q is larger than %d bytes", p.File, maxPersonaBytes)
+	}
+	if !utf8.Valid(raw) {
+		return fmt.Errorf("sreext.persona.file %q is not valid UTF-8 text", p.File)
+	}
+	p.Text = string(raw)
+	return nil
+}
+
+// JiraConfig configures the read-only Jira lookup tools. Enable is the single
+// switch that adds or removes the tools; when false the contributor yields no
+// tools and analysis proceeds without Jira.
+type JiraConfig struct {
+	Enable bool `mapstructure:"enable"`
+	// CloudID identifies the Jira Cloud tenant. It may be set here for a
+	// static tenant, or left blank and read from SecretDir/cloud-id when the
+	// tenant id is provisioned alongside the access token.
+	CloudID string `mapstructure:"cloud_id"`
+	// SecretDir is the mounted directory holding the credential files
+	// (access-token and, optionally, cloud-id). The directory is read at call
+	// time so a rotated token is picked up without a restart.
+	SecretDir string `mapstructure:"secret_dir"`
+	// ProjectScope, when set, is prepended to every model-supplied JQL as
+	// `project = <scope> AND (<jql>)` so a search cannot range outside the
+	// operator-approved project. It must be a bare project key. Blank leaves
+	// the model's JQL unscoped.
+	ProjectScope string `mapstructure:"project_scope"`
+	// MaxComments bounds how many comments a single issue fetch returns so a
+	// large issue cannot blow up the model context. Zero selects the default.
+	MaxComments int `mapstructure:"max_comments"`
+	// AllowPrivate permits requests to private/loopback addresses, needed when
+	// the Jira endpoint is reached through an in-cluster proxy. For Jira Cloud
+	// (api.atlassian.com) it stays false.
+	AllowPrivate bool `mapstructure:"allow_private"`
+	// InsecureSkipVerify disables TLS verification; only for a trusted
+	// in-cluster proxy with a private CA. Default false.
+	InsecureSkipVerify bool `mapstructure:"insecure_skip_verify"`
+}
+
+// ArgoConfig configures the read-only Argo Workflows analysis tool. The Argo
+// Workflows server runs in server auth mode, which carries out requests under
+// its own service account, so no client credential is configured here.
+type ArgoConfig struct {
+	Enable bool `mapstructure:"enable"`
+	// Endpoint is the in-cluster Argo Workflows server origin, e.g.
+	// http://argo-workflows-server.argo:2746. It is reached over the cluster
+	// network; private-address access is always permitted for it.
+	Endpoint string `mapstructure:"endpoint"`
+	// InsecureSkipVerify disables TLS verification; set when the server serves
+	// a private CA. Default false.
+	InsecureSkipVerify bool `mapstructure:"insecure_skip_verify"`
+}
+
+// Validate reports every problem in an enabled capability, so a misconfigured
+// deployment is told what to fix instead of running with a tool that fails on
+// first use. A disabled capability is never checked: its fields are inert.
+func (r Root) Validate() error {
+	var problems []error
+	if n := len(r.Persona.Prompt); n > maxPersonaBytes {
+		problems = append(problems, fmt.Errorf("sreext.persona.prompt is %d bytes; the limit is %d", n, maxPersonaBytes))
+	}
+	if p := r.Persona; p.Enable && strings.TrimSpace(p.Prompt) == "" && strings.TrimSpace(p.Text) == "" {
+		problems = append(problems, errors.New("sreext.persona.enable is true but neither sreext.persona.prompt nor sreext.persona.file provides any text"))
+	}
+	if j := r.Jira; j.Enable {
+		if strings.TrimSpace(j.SecretDir) == "" {
+			problems = append(problems, errors.New("sreext.jira.secret_dir is required when sreext.jira.enable is true"))
+		}
+		if scope := strings.TrimSpace(j.ProjectScope); scope != "" && !jiraProjectScope.MatchString(scope) {
+			problems = append(problems, fmt.Errorf("sreext.jira.project_scope %q must be a bare Jira project key such as OPS", j.ProjectScope))
+		}
+		if j.MaxComments < 0 || j.MaxComments > maxCommentsLimit {
+			problems = append(problems, fmt.Errorf("sreext.jira.max_comments %d must be between 0 and %d", j.MaxComments, maxCommentsLimit))
+		}
+	}
+	if a := r.Argo; a.Enable {
+		if strings.TrimSpace(a.Endpoint) == "" {
+			problems = append(problems, errors.New("sreext.argo.endpoint is required when sreext.argo.enable is true"))
+		} else if _, err := providerhttp.NormalizeOrigin(a.Endpoint); err != nil {
+			problems = append(problems, fmt.Errorf("sreext.argo.endpoint must be an http(s) origin such as http://argo-workflows-server.argo:2746: %w", err))
+		}
+	}
+	return errors.Join(problems...)
+}
+
+var (
+	loadOnce sync.Once
+	loaded   Root
+	loadErr  error
+)
+
+// Load reads and caches the sreext settings once per process. A missing file or
+// a missing `sreext` key is not an error: it yields a zero Root so every
+// capability stays disabled. A malformed file, or an enabled capability with
+// unusable settings, is an error.
+func Load() (Root, error) {
+	loadOnce.Do(func() {
+		loaded, loadErr = loadFrom(configPath)
+	})
+	return loaded, loadErr
+}
+
+// loadFrom runs the read -> env-expand -> decode -> validate pipeline against
+// one path. It is separated from Load so tests can exercise it repeatedly
+// without consuming the process-wide sync.Once.
+func loadFrom(path string) (Root, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		// A missing file means nothing sreext-specific is configured; leave
+		// every capability disabled rather than failing the agent.
+		if os.IsNotExist(err) {
+			return Root{}, nil
+		}
+		return Root{}, fmt.Errorf("sreext config: read %q: %w", path, err)
+	}
+
+	// Expand ${VAR} on the raw document before parsing, so a value such as a
+	// secret directory can be supplied by the environment. Expanding the text
+	// keeps viper's decoding of non-string types (bool, int) intact, which an
+	// after-parse per-key override would disturb.
+	expanded := expandEnv(string(raw))
+
+	v := viper.New()
+	v.SetConfigType("yaml")
+	if err := v.ReadConfig(strings.NewReader(expanded)); err != nil {
+		return Root{}, fmt.Errorf("sreext config: parse %q: %w", path, err)
+	}
+
+	sub := v.Sub("sreext")
+	if sub == nil {
+		return Root{}, nil
+	}
+	var root Root
+	if err := sub.Unmarshal(&root, func(dc *mapstructure.DecoderConfig) {
+		dc.TagName = "mapstructure"
+		dc.ErrorUnused = true // a misspelled key must fail, not silently disable a tool
+	}); err != nil {
+		return Root{}, fmt.Errorf("sreext config: decode sreext block: %w", err)
+	}
+	if err := root.Persona.resolve(filepath.Dir(path)); err != nil {
+		return Root{}, fmt.Errorf("sreext config: %w", err)
+	}
+	if err := root.Validate(); err != nil {
+		return Root{}, fmt.Errorf("sreext config: %w", err)
+	}
+	return root, nil
+}

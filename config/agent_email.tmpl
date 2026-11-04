@@ -1,14 +1,14 @@
 <!DOCTYPE html>
 {{/*
-  Versus Agent — Email template (HTML)
+  HeoBot — Email template (HTML)
 */}}
 {{- $sevColors := dict "critical" "#C70039" "high" "#E67E22" "medium" "#F1C40F" "low" "#27AE60" "info" "#3498DB" -}}
 {{- $sev := lower (or .Severity "info") -}}
 {{- $sevColor := or (index $sevColors $sev) "#3498DB" -}}
 <html>
-<head><meta charset="UTF-8"><title>Versus Agent — {{ or .AlertName "AI-detected incident" }}</title></head>
+<head><meta charset="UTF-8"><title>HeoBot — {{ or .AlertName "AI-detected incident" }}</title></head>
 <body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; color:#222; max-width: 720px; margin: 0 auto; padding: 16px;">
-  <h2 style="margin:0 0 8px 0;">🤖 Versus Agent — {{ or .AlertName "AI-detected incident" }}</h2>
+  <h2 style="margin:0 0 8px 0;">🤖 HeoBot — {{ or .AlertName "AI-detected incident" }}</h2>
   <p style="margin:0 0 16px 0;">
     <span style="display:inline-block; padding:2px 8px; border-radius:4px; background:{{ $sevColor }}; color:#fff; font-weight:600;">
       {{ upper (or .Severity "INFO") }}

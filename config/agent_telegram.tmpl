@@ -1,5 +1,5 @@
 {{/*
-  Versus Agent — Telegram template (HTML parse_mode)
+  HeoBot — Telegram template (HTML parse_mode)
 
   parse_mode=HTML is rendered by text/template, which does NOT auto-escape.
   Every dynamic value is therefore piped through `escapeHTML` so miner
@@ -10,7 +10,7 @@
 {{- $sevIcons := dict "critical" "🔴" "high" "🟠" "medium" "🟡" "low" "🟢" "info" "ℹ️" -}}
 {{- $sev := lower (or .Severity "info") -}}
 {{- $sevIcon := or (index $sevIcons $sev) "ℹ️" -}}
-<b>🤖 Versus Agent — {{ escapeHTML (or .AlertName "AI-detected incident") }}</b>
+<b>🤖 HeoBot — {{ escapeHTML (or .AlertName "AI-detected incident") }}</b>
 
 <b>{{ $sevIcon }} Severity:</b> {{ escapeHTML (upper (or .Severity "INFO")) }}
 <b>Service:</b> {{ escapeHTML (or .ServiceName "_unknown") }}

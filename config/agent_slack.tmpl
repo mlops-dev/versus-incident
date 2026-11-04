@@ -1,5 +1,5 @@
 {{/*
-  Versus Agent — Slack template (mrkdwn)
+  HeoBot — Slack template (mrkdwn)
   Used when the incident originates from the AI SRE Agent (detect mode).
   Available fields: .AlertName .Summary .Severity .Category .Confidence
   .Suggestions .ServiceName .Source .PatternID .PatternTemplate
@@ -8,7 +8,7 @@
 {{- $sevIcons := dict "critical" "🔴" "high" "🟠" "medium" "🟡" "low" "🟢" "info" "ℹ️" -}}
 {{- $sev := lower (or .Severity "info") -}}
 {{- $sevIcon := or (index $sevIcons $sev) "ℹ️" -}}
-*🤖 Versus Agent — {{ or .AlertName "AI-detected incident" }}*
+*🤖 HeoBot — {{ or .AlertName "AI-detected incident" }}*
 *{{ $sevIcon }} Severity:* {{ upper (or .Severity "INFO") }}
 *Service:* {{ or .ServiceName "_unknown" }}
 {{- if .Source }}

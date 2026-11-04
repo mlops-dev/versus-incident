@@ -1,0 +1,4 @@
+replicaCount: 1
+gatewaySecret: "test-secret-do-not-use-in-prod"
+sreext:
+  argo: {enable: true, endpoint: "http://argo:2746"}

@@ -1,0 +1,9 @@
+sreext.yaml: \|
+secret_dir: "/mnt/secrets/jira"
+endpoint: "http://argo-workflows-server.argo:2746"
+mountPath: /app/config/sreext.yaml
+subPath: sreext.yaml
+name: sreext-jira
+secretName: jira-credential
+mountPath: /mnt/secrets/jira
+readOnly: true

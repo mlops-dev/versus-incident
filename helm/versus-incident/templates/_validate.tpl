@@ -98,6 +98,39 @@ Caught here:
   - agent.ai.enable=true with empty agent.ai.apiKey
   - detect mode without agent.ai.enable=true (silently dry-runs — surface it)
 */}}
+{{/*
+Validate the extension tools (sreext).
+The tools are read by the AI agents, so they need the agent and its AI enabled;
+rendering them otherwise would produce a configuration that silently does
+nothing. Each enabled tool must also carry the setting it cannot work without,
+so a gap fails at render time instead of on the first question to the bot.
+*/}}
+{{/*
+Validate the gateway secret source. Setting both the inline value and an
+existing Secret means the plaintext is still in values while another source is
+in use; fail so the inline copy is removed instead of silently ignored.
+*/}}
+{{- define "versus-incident.validateGatewaySecret" -}}
+{{- if and .Values.gatewaySecret .Values.gatewaySecretExistingSecret -}}
+  {{- fail "versus-incident: gatewaySecret and gatewaySecretExistingSecret are both set. Use one: the existing Secret keeps the value out of values; remove the inline gatewaySecret." -}}
+{{- end -}}
+{{- end -}}
+{{- define "versus-incident.validateSreext" -}}
+{{- $sreext := .Values.sreext | default dict -}}
+{{- $jira := $sreext.jira | default dict -}}
+{{- $argo := $sreext.argo | default dict -}}
+{{- if or $jira.enable $argo.enable -}}
+  {{- if not (and .Values.agent.enable .Values.agent.ai.enable) -}}
+    {{- fail "versus-incident: sreext.jira / sreext.argo are used by the AI agents. Set agent.enable=true and agent.ai.enable=true, or disable them." -}}
+  {{- end -}}
+{{- end -}}
+{{- if and $jira.enable (not $jira.secretName) -}}
+  {{- fail "versus-incident: sreext.jira.enable=true requires sreext.jira.secretName, an existing Secret with the key access-token." -}}
+{{- end -}}
+{{- if and $argo.enable (not $argo.endpoint) -}}
+  {{- fail "versus-incident: sreext.argo.enable=true requires sreext.argo.endpoint, e.g. http://argo-workflows-server.argo:2746." -}}
+{{- end -}}
+{{- end -}}
 {{- define "versus-incident.validateAgent" -}}
 {{- if .Values.agent.enable -}}
   {{- $mode := .Values.agent.mode | default "training" -}}
@@ -109,8 +142,11 @@ Caught here:
     {{- fail (printf "versus-incident: agent.enable=true with %d replicas. The OSS agent worker is single-writer to the pattern catalog and detect log; running multiple replicas will produce racing writes. Set replicaCount=1, or enable ha.enabled=true (enterprise) which partitions signal sources across replicas by hash-ownership." $replicas) -}}
   {{- end -}}
   {{- if .Values.agent.ai.enable -}}
-    {{- if not .Values.agent.ai.apiKey -}}
-      {{- fail "versus-incident: agent.ai.enable=true but agent.ai.apiKey is empty. Set the OpenAI API key (preferably via --set agent.ai.apiKey or an external secret)." -}}
+    {{- if and .Values.agent.ai.apiKey .Values.agent.ai.apiKeyExistingSecret -}}
+      {{- fail "versus-incident: agent.ai.apiKey and agent.ai.apiKeyExistingSecret are both set. Use one: the existing Secret keeps the key out of values; remove the inline apiKey." -}}
+    {{- end -}}
+    {{- if not (or .Values.agent.ai.apiKey .Values.agent.ai.apiKeyExistingSecret) -}}
+      {{- fail "versus-incident: agent.ai.enable=true but no API key is configured. Set agent.ai.apiKeyExistingSecret to an existing Secret (preferred), or agent.ai.apiKey." -}}
     {{- end -}}
   {{- end -}}
   {{- if and (eq $mode "detect") (not .Values.agent.ai.enable) -}}

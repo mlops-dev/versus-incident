@@ -202,6 +202,8 @@ agent:
     max_tokens: 4096
     max_calls_per_hour: 60
     cache_ttl: "1h"
+    # Per model request timeout (env: AGENT_AI_TIMEOUT), e.g. "120s". Empty keeps 30s.
+    timeout: ""
     analyze:
 
   new_service_grace: 24h

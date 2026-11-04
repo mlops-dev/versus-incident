@@ -1,0 +1,9 @@
+replicaCount: 1
+gatewaySecret: "test-secret-do-not-use-in-prod"
+agent:
+  enable: true
+  mode: detect
+  ai:
+    enable: true
+    apiKey: "inline-key"
+    apiKeyExistingSecret: "heobot-credentials"

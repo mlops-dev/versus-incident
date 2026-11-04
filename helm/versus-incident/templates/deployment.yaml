@@ -88,8 +88,8 @@ spec:
             - name: GATEWAY_SECRET
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "versus-incident.fullname" . }}-secrets
-                  key: gateway_secret
+                  name: {{ include "versus-incident.gatewaySecretName" . }}
+                  key: {{ include "versus-incident.gatewaySecretKey" . }}
 
             {{- /* HA / multi-instance identity. On a StatefulSet the
                    POD_NAME trailing ordinal (Downward API) is the authoritative
@@ -150,8 +150,8 @@ spec:
             - name: AGENT_AI_API_KEY
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "versus-incident.fullname" . }}-secrets
-                  key: agent_ai_api_key
+                  name: {{ include "versus-incident.agentAIKeySecretName" . }}
+                  key: {{ include "versus-incident.agentAIKeySecretKey" . }}
             {{- end }}
             {{- /* Analyze-tool credentials — injected from the Secret and
                    expanded into tools.yaml via ${VAR}, never rendered into
@@ -613,6 +613,17 @@ spec:
             - name: config-volume
               mountPath: /app/config/connectors.yaml
               subPath: connectors.yaml
+            - name: config-volume
+              mountPath: /app/config/sreext.yaml
+              subPath: sreext.yaml
+            {{- if (((.Values.sreext | default dict).jira) | default dict).enable }}
+            {{- /* A directory mount, not subPath: Kubernetes refreshes a mounted
+                   Secret in place but never a subPath file, and the access token
+                   is rotated upstream. */}}
+            - name: sreext-jira
+              mountPath: /mnt/secrets/jira
+              readOnly: true
+            {{- end }}
             {{- if .Values.agent.enable }}
             - name: config-volume
               mountPath: /app/config/agent_sources.yaml
@@ -658,6 +669,22 @@ spec:
         - name: config-volume
           configMap:
             name: {{ include "versus-incident.fullname" . }}-config
+        {{- if (((.Values.sreext | default dict).jira) | default dict).enable }}
+        {{- /* Only the keys the tool reads are projected: a shared Jira Secret
+               may also hold an OAuth client secret this pod must not see.
+               cloud-id is read from the Secret only when no static cloudId is
+               configured, so a Secret without that key still mounts. */}}
+        - name: sreext-jira
+          secret:
+            secretName: {{ .Values.sreext.jira.secretName }}
+            items:
+              - key: {{ .Values.sreext.jira.accessTokenKey | default "access-token" }}
+                path: access-token
+              {{- if not .Values.sreext.jira.cloudId }}
+              - key: {{ .Values.sreext.jira.cloudIdKey | default "cloud-id" }}
+                path: cloud-id
+              {{- end }}
+        {{- end }}
         - name: tmp
           emptyDir: {}
         {{- if eq (include "versus-incident.storageType" .) "file" }}

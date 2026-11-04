@@ -181,7 +181,13 @@ config:
 # all — the agent UI, detect log endpoints, and incident admin endpoints
 # return 404. This is the safest default; set a strong value (32+ random
 # bytes) before exposing the UI or admin endpoints.
+#
+# Prefer gatewaySecretExistingSecret: it reads the value from a Secret you
+# manage (e.g. synced by External Secrets) and keeps it out of values. Set
+# one of the two, not both.
 gatewaySecret: ""
+gatewaySecretExistingSecret: ""
+gatewaySecretExistingSecretKey: "gateway_secret"
 
 # Storage backend used by BOTH the agent (catalog, shadow log, detect log,
 # services, AI cache) and the incident service (history shown in the UI).
@@ -317,9 +323,13 @@ agent:
     # apiKey below must be the credential for the provider selected here.
     provider: openai
     baseUrl: ""
-    # API key for the selected provider. Stored in the chart Secret and
-    # exposed as the AGENT_AI_API_KEY env var.
+    # API key for the selected provider, exposed as the AGENT_AI_API_KEY env
+    # var. Prefer apiKeyExistingSecret: it reads the key from a Secret you
+    # manage (e.g. synced by External Secrets) and keeps it out of values.
+    # Set one of the two, not both.
     apiKey: ""
+    apiKeyExistingSecret: ""
+    apiKeyExistingSecretKey: "agent_ai_api_key"
     model: "gpt-4o-mini"
     # Randomness control. Set -1 to omit temperature entirely for
     # beta-limited / reasoning models (gpt-5.*, o-series) that fix it
@@ -328,6 +338,10 @@ agent:
     maxTokens: 512
     maxCallsPerHour: 60
     cacheTtl: "1h"
+    # Cap on one model request including reading the reply, e.g. "120s" (needs
+    # a unit). Empty keeps the 30s default, which cuts off slow or reasoning
+    # models mid-answer; raise it for those.
+    timeout: ""
     # AnalyzeAgent — powers POST /api/admin/incidents/:id/analyze and the
     # "Run analysis" button in the UI. Tool-calling (ReAct), read-only, never
     # emits a notification. Active whenever ai.enable=true; this block only
@@ -437,6 +451,47 @@ connectors:
       maxReplicas: 20
       timeout: "15s"
       auth: {mode: ""}
+
+# Extension tools and chat persona, rendered into config/sreext.yaml. Everything
+# is off by default. The tools are used by the AI agents, so enabling one needs
+# agent.enable=true and agent.ai.enable=true.
+sreext:
+  # Read-only Jira lookup: jira_fetch_issue and jira_search.
+  jira:
+    enable: false
+    # Jira Cloud tenant id. Leave empty to read it from the `cloud-id` key of
+    # the Secret below.
+    cloudId: ""
+    # Existing Secret holding the access token (and the cloud id when cloudId
+    # is empty). Only those keys are mounted, as a directory at
+    # /mnt/secrets/jira, so a rotated token is picked up without a restart and
+    # other keys in a shared Secret stay out of the pod.
+    secretName: ""
+    # Key names inside that Secret.
+    accessTokenKey: "access-token"
+    cloudIdKey: "cloud-id"
+    # Restrict every search to one Jira project key, e.g. OPS. Empty = no limit.
+    projectScope: ""
+    # Newest comments returned per issue. 0 = default (20), maximum 200.
+    maxComments: 0
+    # Only for a trusted in-cluster proxy in front of Jira.
+    allowPrivate: false
+    insecureSkipVerify: false
+  # Read-only Argo Workflows analysis: argo_workflow_analyze.
+  argo:
+    enable: false
+    # Argo Workflows server origin, e.g. http://argo-workflows-server.argo:2746
+    endpoint: ""
+    insecureSkipVerify: false
+  # Speaking style of the chat agent (tone only; facts still come from tools).
+  # Applied to chat only, at most 8 KiB. On by default with the HeoBot style
+  # shipped in the image; set enable=false for the plain default voice.
+  persona:
+    enable: true
+    # Style text file, relative to /app/config. The default ships in the image.
+    file: "persona/heobot.md"
+    # Inline style text. When set it is used instead of the file.
+    prompt: ""
 
 # Extra environment variables for the container, appended after everything the
 # chart wires itself. Use these to supply values referenced as ${VAR} from

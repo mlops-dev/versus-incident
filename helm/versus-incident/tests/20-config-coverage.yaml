@@ -142,6 +142,7 @@ agent:
     maxTokens: 4096
     maxCallsPerHour: 60
     cacheTtl: "1h"
+    timeout: "120s"
     analyze:
       model: "gpt-4o"
   sources:

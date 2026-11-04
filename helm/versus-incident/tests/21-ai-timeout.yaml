@@ -1,0 +1,14 @@
+# A raised model request timeout must reach config.yaml so a slow model is not
+# cut off at the 30s built-in default.
+replicaCount: 1
+gatewaySecret: "test-secret-do-not-use-in-prod"
+
+agent:
+  enable: true
+  mode: detect
+  ai:
+    enable: true
+    provider: openai
+    apiKey: "test-key"
+    model: "gemma"
+    timeout: "180s"

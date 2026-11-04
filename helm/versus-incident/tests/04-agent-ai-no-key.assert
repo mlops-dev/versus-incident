@@ -1,2 +1,2 @@
 # EXPECT_FAIL
-agent.ai.apiKey is empty
+no API key is configured

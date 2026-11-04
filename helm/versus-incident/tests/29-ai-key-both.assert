@@ -1,0 +1,2 @@
+# EXPECT_FAIL
+agent.ai.apiKey and agent.ai.apiKeyExistingSecret are both set

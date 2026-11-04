@@ -37,6 +37,13 @@ import (
 
 	"github.com/VersusControl/versus-incident/pkg/common"
 
+	// Blank imports register sreext runtime tool contributors through their
+	// package init; the agent picks them up when their configuration enables
+	// them, and they contribute nothing otherwise.
+	_ "github.com/VersusControl/versus-incident/pkg/sreext/persona"
+	_ "github.com/VersusControl/versus-incident/pkg/sreext/tools/jira"
+	_ "github.com/VersusControl/versus-incident/pkg/sreext/tools/platform"
+
 	"github.com/gofiber/fiber/v2"
 	"github.com/gofiber/fiber/v2/middleware/recover"
 )

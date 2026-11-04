@@ -84,7 +84,7 @@ function VersusChatLogo() {
     observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
     return () => observer.disconnect();
   }, []);
-  return <img src={theme === "dark" ? "/versus-logo-light.svg" : "/versus-logo-dark.svg"} alt="Versus" className="mx-auto h-10 w-10 object-contain" />;
+  return <img src={theme === "dark" ? "/versus-logo-light.svg" : "/versus-logo-dark.svg"} alt="HeoBot" className="mx-auto h-10 w-10 object-contain" />;
 }
 
 function trapDialogFocus(event: KeyboardEvent<HTMLElement>, onClose: () => void) {
@@ -790,7 +790,7 @@ export function ChatPage() {
               <>
                 <div ref={scroll.scrollRef} onScroll={scroll.onScroll} className="h-full overflow-y-auto overscroll-contain px-4" role="log" aria-label="Conversation">
                   <div className={clsx("mx-auto max-w-3xl", conversationStarted ? "pb-52 pt-8" : "min-h-full pb-44 pt-[18vh]") }>
-                    {!conversationStarted && <div className="mx-auto max-w-lg text-center"><VersusChatLogo /><h2 className="mt-3 text-base font-semibold text-ink-50">Versus DevOps Chat</h2><div className="mt-5 flex flex-wrap justify-center gap-2">{suggestions.map((suggestion) => <button key={suggestion} type="button" onClick={() => setDraft(suggestion)} className="rounded-control border border-ink-500/60 bg-surface px-3 py-2 text-left text-xs text-ink-200 hover:border-accent/60 hover:bg-accent-subtle">{suggestion}</button>)}</div></div>}
+                    {!conversationStarted && <div className="mx-auto max-w-lg text-center"><VersusChatLogo /><h2 className="mt-3 text-base font-semibold text-ink-50">HeoBot</h2><div className="mt-5 flex flex-wrap justify-center gap-2">{suggestions.map((suggestion) => <button key={suggestion} type="button" onClick={() => setDraft(suggestion)} className="rounded-control border border-ink-500/60 bg-surface px-3 py-2 text-left text-xs text-ink-200 hover:border-accent/60 hover:bg-accent-subtle">{suggestion}</button>)}</div></div>}
                     {selectedId && sessionQ.isLoading && <div className="flex justify-center py-20 text-ink-400"><LoaderCircle className="animate-spin" aria-label="Loading conversation" /></div>}
                     {sessionQ.isError && <RetryableError error={sessionQ.error} onRetry={() => sessionQ.refetch()} retrying={sessionQ.isFetching} context="Couldn't load this conversation" />}
                     {displayTurns.map((turn) => <TurnView key={turn.id} turn={turn} onEvidence={openEvidence} />)}

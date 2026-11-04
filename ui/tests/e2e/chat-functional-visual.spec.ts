@@ -266,7 +266,7 @@ test("session lifecycle, deep link, exact stream result, summary, and deletion",
   await page.getByRole("button", { name: "Open chat history" }).click();
   await page.getByRole("dialog", { name: "Thread history" }).getByRole("button", { name: "Delete thread" }).click();
   await expect(page).not.toHaveURL(/session=/);
-  await expect(page.getByRole("heading", { name: "Versus DevOps Chat" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "HeoBot" })).toBeVisible();
   expect(state.calls).toContain("delete");
 });
 
@@ -316,7 +316,7 @@ test("delete failures are actionable without a live run and successful retry cle
     await alert.getByRole("button", { name: "Retry" }).click();
     await expect.poll(() => state.calls.filter((call) => call === "delete").length).toBe(2);
     await expect(page).not.toHaveURL(/session=/);
-    await expect(page.getByRole("heading", { name: "Versus DevOps Chat" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "HeoBot" })).toBeVisible();
     await expect(alert).toHaveCount(0);
     await page.unrouteAll({ behavior: "wait" });
   }

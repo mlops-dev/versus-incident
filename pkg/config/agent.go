@@ -479,6 +479,12 @@ type AgentAIConfig struct {
 	// CacheTTL is how long an AI result for a pattern_id is cached to
 	// avoid re-asking about the same pattern. Default "1h".
 	CacheTTL string `mapstructure:"cache_ttl"`
+	// Timeout caps one model request end to end, including reading the
+	// response, e.g. "120s". It applies to every model call of detect, analyze
+	// and chat. A slow or reasoning model that needs longer than the default
+	// fails the request, so raise it for such models. Empty, "0", or an
+	// unparseable value (a bare "120" has no unit) keeps the 30s default.
+	Timeout string `mapstructure:"timeout"`
 
 	// Detect, Analyze, and Chat are per-task overrides. Empty fields fall back
 	// to the top-level defaults above, so a single shared block keeps

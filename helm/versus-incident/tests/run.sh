@@ -128,7 +128,7 @@ if command -v go >/dev/null 2>&1; then
   echo
   echo "==> chart/app config drift (go test)"
   # Deps are vendored above, so the test must run here rather than skip.
-  if ! (cd "$CHART_DIR/../.." && VERSUS_HELM_CHART_TESTS=1 go test ./pkg/config/ -run 'TestHelmChart' -count=1); then
+  if ! (cd "$CHART_DIR/../.." && VERSUS_HELM_CHART_TESTS=1 go test ./pkg/config/ ./pkg/sreext/config/ -run 'TestHelmChart' -count=1); then
     exit 1
   fi
 else

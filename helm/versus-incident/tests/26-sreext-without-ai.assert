@@ -1,0 +1,2 @@
+# EXPECT_FAIL
+agent.enable=true and agent.ai.enable=true

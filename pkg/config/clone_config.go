@@ -345,6 +345,7 @@ func cloneAgentConfig(src AgentConfig) AgentConfig {
 			MaxTokens:       src.AI.MaxTokens,
 			MaxCallsPerHour: src.AI.MaxCallsPerHour,
 			CacheTTL:        src.AI.CacheTTL,
+			Timeout:         src.AI.Timeout,
 			Detect:          cloneAgentAITaskConfig(src.AI.Detect),
 			Analyze:         cloneAgentAIAnalyzeConfig(src.AI.Analyze),
 			Chat:            cloneAgentAITaskConfig(src.AI.Chat),

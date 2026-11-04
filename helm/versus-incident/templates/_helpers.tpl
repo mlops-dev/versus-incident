@@ -134,6 +134,42 @@ postgres_dsn
 {{- end -}}
 
 {{/*
+Gateway secret reference. Prefer an existing Secret (for example one synced by
+External Secrets); otherwise the chart-managed Secret holds the inline
+gatewaySecret under "gateway_secret".
+*/}}
+{{- define "versus-incident.gatewaySecretName" -}}
+{{- if .Values.gatewaySecretExistingSecret -}}
+{{- .Values.gatewaySecretExistingSecret -}}
+{{- else -}}
+{{- printf "%s-secrets" (include "versus-incident.fullname" .) -}}
+{{- end -}}
+{{- end -}}
+{{- define "versus-incident.gatewaySecretKey" -}}
+{{- if .Values.gatewaySecretExistingSecret -}}
+{{- .Values.gatewaySecretExistingSecretKey | default "gateway_secret" -}}
+{{- else -}}
+gateway_secret
+{{- end -}}
+{{- end -}}
+{{/*
+Agent AI provider key reference, same rule as the gateway secret.
+*/}}
+{{- define "versus-incident.agentAIKeySecretName" -}}
+{{- if .Values.agent.ai.apiKeyExistingSecret -}}
+{{- .Values.agent.ai.apiKeyExistingSecret -}}
+{{- else -}}
+{{- printf "%s-secrets" (include "versus-incident.fullname" .) -}}
+{{- end -}}
+{{- end -}}
+{{- define "versus-incident.agentAIKeySecretKey" -}}
+{{- if .Values.agent.ai.apiKeyExistingSecret -}}
+{{- .Values.agent.ai.apiKeyExistingSecretKey | default "agent_ai_api_key" -}}
+{{- else -}}
+agent_ai_api_key
+{{- end -}}
+{{- end -}}
+{{/*
 Optional BYOK master key (VERSUS_ENTERPRISE_SECRET_KEY) Secret reference.
 */}}
 {{- define "versus-incident.enterpriseSecretKeyName" -}}

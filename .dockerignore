@@ -23,6 +23,8 @@ book.toml
 docs
 examples
 *.md
+# The chat persona text is read at runtime from the image.
+!config/persona/*.md
 
 # Local dev data, scratch, and secrets
 local

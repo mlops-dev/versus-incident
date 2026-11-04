@@ -1,6 +1,8 @@
 {{- include "versus-incident.validateRedis" . -}}
 {{- include "versus-incident.validateStorage" . -}}
 {{- include "versus-incident.validateAgent" . -}}
+{{- include "versus-incident.validateSreext" . -}}
+{{- include "versus-incident.validateGatewaySecret" . -}}
 {{- include "versus-incident.validateHA" . -}}
 apiVersion: v1
 kind: ConfigMap
@@ -308,6 +310,7 @@ data:
         max_tokens: {{ $ai.maxTokens | default 512 }}
         max_calls_per_hour: {{ $ai.maxCallsPerHour | default 60 }}
         cache_ttl: {{ $ai.cacheTtl | default "1h" | quote }}
+        timeout: {{ $ai.timeout | default "" | quote }}
         {{- if ($ai.analyze | default dict).model }}
         analyze:
           model: {{ $ai.analyze.model | quote }}
@@ -460,6 +463,28 @@ data:
         embedding_model: {{ $findRunbook.embeddingModel | default "" | quote }}
   {{- end }}
 
+  {{- $sreext := .Values.sreext | default dict }}
+  {{- $sreextJira := $sreext.jira | default dict }}
+  {{- $sreextArgo := $sreext.argo | default dict }}
+  {{- $sreextPersona := $sreext.persona | default dict }}
+  sreext.yaml: |
+    sreext:
+      jira:
+        enable: {{ dig "enable" false $sreextJira }}
+        cloud_id: {{ $sreextJira.cloudId | default "" | quote }}
+        secret_dir: {{ if $sreextJira.enable }}"/mnt/secrets/jira"{{ else }}""{{ end }}
+        project_scope: {{ $sreextJira.projectScope | default "" | quote }}
+        max_comments: {{ $sreextJira.maxComments | default 0 }}
+        allow_private: {{ dig "allowPrivate" false $sreextJira }}
+        insecure_skip_verify: {{ dig "insecureSkipVerify" false $sreextJira }}
+      argo:
+        enable: {{ dig "enable" false $sreextArgo }}
+        endpoint: {{ $sreextArgo.endpoint | default "" | quote }}
+        insecure_skip_verify: {{ dig "insecureSkipVerify" false $sreextArgo }}
+      persona:
+        enable: {{ dig "enable" true $sreextPersona }}
+        file: {{ $sreextPersona.file | default "" | toJson }}
+        prompt: {{ $sreextPersona.prompt | default "" | toJson }}
   {{- if .Values.templates.slack }}
   slack_message.tmpl: |
 {{ .Values.templates.slack | indent 4 }}

@@ -31,7 +31,7 @@ export function AgentRequiredRoute({ title, children }: { title: string; childre
             <div className="min-w-0">
               <h2 className="text-sm font-semibold text-ink-50">AI Agent is disabled</h2>
               <p className="mt-2 text-sm leading-6 text-ink-200">
-                Enable the AI Agent with <code>AGENT_ENABLE=true</code>, restart Versus, then check again.
+                Enable the AI Agent with <code>AGENT_ENABLE=true</code>, restart HeoBot, then check again.
               </p>
               <button type="button" className="btn mt-4" onClick={() => config.refetch()} disabled={config.isFetching}>
                 <RefreshCw size={13} className={config.isFetching ? "animate-spin" : undefined} aria-hidden />

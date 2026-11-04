@@ -1,0 +1,31 @@
+# Every sreext setting switched on. The Go test TestHelmChartSreextLoads renders
+# this file and loads the result through the real loader, so every field here
+# must be non-zero: it is how the chart is proven able to express each setting.
+replicaCount: 1
+gatewaySecret: "test-secret-do-not-use-in-prod"
+
+agent:
+  enable: true
+  mode: detect
+  ai:
+    enable: true
+    apiKey: "test-key"
+    model: "gemma"
+
+sreext:
+  jira:
+    enable: true
+    cloudId: "cloud-123"
+    secretName: "jira-credential"
+    projectScope: "OPS"
+    maxComments: 5
+    allowPrivate: true
+    insecureSkipVerify: true
+  argo:
+    enable: true
+    endpoint: "http://argo-workflows-server.argo:2746"
+    insecureSkipVerify: true
+  persona:
+    prompt: |
+      반말로 짧게 답한다. "응", '오키' 정도로 받는다.
+      비용 $5, 쉘은 $HOME, 백슬래시 \n 도 그대로.

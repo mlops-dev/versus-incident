@@ -1,0 +1,4 @@
+# With nothing configured the chart still ships sreext.yaml, all off, and adds no
+# credential volume.
+replicaCount: 1
+gatewaySecret: "test-secret-do-not-use-in-prod"

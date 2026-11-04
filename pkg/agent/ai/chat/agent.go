@@ -132,7 +132,7 @@ func (agent *Agent) buildRunner(ctx context.Context, chatModel model.ToolCalling
 	chatAgent, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
 		Name:          "chat",
 		Description:   "Read-only DevOps and SRE assistant for connected systems",
-		Instruction:   SystemPrompt(),
+		Instruction:   Instruction(),
 		Model:         chatModel,
 		MaxIterations: MaxToolIterations,
 		ToolsConfig: adk.ToolsConfig{ToolsNodeConfig: compose.ToolsNodeConfig{
