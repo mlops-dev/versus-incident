@@ -1,16 +1,17 @@
 import {
   useEffect,
+  useLayoutEffect,
+  useCallback,
   useMemo,
   useRef,
   useState,
-  type KeyboardEvent,
-  type PointerEvent,
+  useSyncExternalStore,
   type Ref,
   type ReactNode,
 } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useNavigate, useSearchParams } from "react-router-dom";
-import { useBrokenIssues, useKubernetesCluster, useKubernetesQuery } from "@/lib/useKubernetesCluster";
+import { notifyManager, useQueries, useQuery, useQueryClient, type Query } from "@tanstack/react-query";
+import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
+import { KubernetesFirstReadyContext, useBrokenIssues, useKubernetesCluster, useKubernetesQuery, useKubernetesCommitEvents } from "@/lib/useKubernetesCluster";
 import { KubernetesClusterProvider } from "@/components/KubernetesClusterProvider";
 import { KubernetesFleet } from "./KubernetesFleet";
 import {
@@ -18,6 +19,7 @@ import {
   AlertTriangle,
   Boxes,
   ChevronRight,
+  ChevronDown,
   Cpu,
   Database,
   ExternalLink,
@@ -25,6 +27,7 @@ import {
   History,
   Layers3,
   LayoutDashboard,
+  Loader2,
   Network,
   RefreshCw,
   Search,
@@ -33,15 +36,32 @@ import {
   Waypoints,
   X,
 } from "lucide-react";
-import { api, ApiError, type KubernetesChangesPage, type KubernetesDiagnosis, type KubernetesIndexStatus, type KubernetesOverview, type KubernetesResource, type KubernetesUsage } from "@/lib/api";
+import { api, ApiError, type KubernetesChangesPage, type KubernetesCrashEvent, type KubernetesIndexStatus, type KubernetesOverview, type KubernetesSyncHealthReport, type KubernetesResource, type KubernetesUsage } from "@/lib/api";
+import { kubernetesCatalogRefreshInterval } from "@/lib/kubernetesFirstSync";
+import { pendingKindNames } from "@/lib/kubernetesPending";
 import { PodLogViewer } from "@/components/PodLogViewer";
-import { CursorPagination, Pagination } from "@/components/Pagination";
-import { PeekPanel, PeekField } from "@/components/PeekPanel";
+import { ResourceLogsButton } from "@/components/ResourceLogsButton";
+import { canStreamLogs } from "@/lib/kubernetesLogTargets";
+import { NamespaceSelect } from "@/components/NamespaceSelect";
+import { CoverageMarker } from "@/components/CoverageMarker";
+import { CursorPagination } from "@/components/Pagination";
+import { PeekPanel } from "@/components/PeekPanel";
 import { RetryableError } from "@/components/RetryableError";
 import { SkCard } from "@/components/Skeleton";
+import { KubernetesSyncHealthSurface } from "@/components/KubernetesSyncHealth";
+import { KubernetesUnreadableNote } from "@/components/KubernetesUnreadableNote";
+import { KubernetesPreparingPanel } from "@/components/KubernetesPreparingPanel";
+import { KubernetesSyncStateIndicator } from "@/components/KubernetesSyncStateIndicator";
+import { kubernetesAccessLost, incompleteKubernetesSnapshot, kubernetesReadNeedsRecovery, kubernetesReportAuthorityLost, kubernetesQueryUsesKinds, kubernetesInventoryNotReady, kubernetesFailureCode } from "@/lib/kubernetesContinuity";
+import { clusterSyncEnvelope, firstReadyAt, isZeroTime, reportSyncHealth, syncFailureReport, syncHealth, syncPollIntervalMs, syncReportPollIntervalMs } from "@/lib/kubernetesSyncHealth";
+import { isNotConfiguredAnswer, reportProvesConfigured } from "@/lib/kubernetesConnector";
 import { TopBar } from "@/components/TopBar";
-import { useCursorPagination, usePagination, type CursorPaginationState } from "@/lib/pagination";
-import { projectedResourceYaml } from "@/lib/kubernetesProjection";
+import { useCursorPagination, type CursorPaginationState } from "@/lib/pagination";
+import { ResourceEvents, ResourceFacts, ResourceHeader, ResourceRelations, ResourceTimeline, ResourceYaml } from "./KubernetesResourceDetail";
+import { quantity as parseQuantity, resourceDetailTabs, type ResourceDetailTab } from "@/lib/kubernetesResourceDetail";
+import { ResourceMetrics } from "./KubernetesResourceMetrics";
+import "./KubernetesResourceDetail.css";
+import { CrashLogNavigationContext } from "@/lib/useKubernetesBreakLogs";
 import {
   KubernetesOverviewInsights,
   KubernetesOverviewTimeline,
@@ -50,21 +70,12 @@ import {
 } from "./KubernetesExplorerViews";
 import { kubernetesExplorerTabs, type KubernetesExplorerTab } from "./kubernetesExplorerTabs";
 import { StateBadge, ToolIcon } from "./AgentToolsPage";
-import { KubernetesWarnings } from "./KubernetesWarnings";
-import { failureWarnings, type KubernetesWarning } from "./kubernetesWarningItems";
+import { failureWarnings, timelineWarnings } from "./kubernetesWarningItems";
+import { historyCount } from "@/lib/kubernetesEvidence";
 
-type KubernetesDrawerTab = "overview" | "events" | "logs" | "yaml" | "related" | "metrics" | "diagnosis" | "timeline";
+type KubernetesDrawerTab = ResourceDetailTab;
 
-const drawerTabs: Array<{ id: KubernetesDrawerTab; label: string }> = [
-  { id: "overview", label: "Overview" },
-  { id: "events", label: "Events" },
-  { id: "logs", label: "Logs" },
-  { id: "yaml", label: "YAML" },
-  { id: "related", label: "Related" },
-  { id: "metrics", label: "Metrics" },
-  { id: "diagnosis", label: "Diagnosis" },
-  { id: "timeline", label: "Timeline" },
-];
+const drawerTabs = resourceDetailTabs;
 
 function parseExplorerTab(value: string | null): KubernetesExplorerTab {
   return kubernetesExplorerTabs.some((item) => item.id === value)
@@ -73,10 +84,14 @@ function parseExplorerTab(value: string | null): KubernetesExplorerTab {
 }
 
 function parseDrawerTab(value: string | null, resource: KubernetesResource | null): KubernetesDrawerTab {
-  if (value === "logs" && resource?.kind !== "Pod") return "overview";
+  if (!resource) return "overview";
   return drawerTabs.some((item) => item.id === value)
     ? (value as KubernetesDrawerTab)
     : "overview";
+}
+
+function resourceSelectionKey(resource: KubernetesResource) {
+  return `${resource.resource_id}/${resource.namespace ?? ""}/${resource.name}`;
 }
 
 function parseResourceSelection(search: string): KubernetesResource | null {
@@ -96,13 +111,22 @@ function parseResourceSelection(search: string): KubernetesResource | null {
   return { resource_id, kind, namespace: namespace || undefined, name };
 }
 
-function writeExplorerLocation(options: {
+type ExplorerLocation = {
   view?: KubernetesExplorerTab;
   resource?: KubernetesResource | null;
   drawerTab?: KubernetesDrawerTab;
-}) {
-  const query = new URLSearchParams(window.location.search);
+};
+
+// Builds the next explorer query from the router's current one. Writes go
+// through React Router so every reader (useSearchParams, useLocation) sees
+// the same URL.
+function explorerSearch(search: string, options: ExplorerLocation) {
+  const query = new URLSearchParams(search);
   if (options.view) {
+    if (options.view !== "timeline") {
+      query.delete("logs_from"); query.delete("logs_to");
+      query.delete("logs_mode"); query.delete("logs_pod"); query.delete("logs_container");
+    }
     if (options.view !== "timeline" && query.has("root_uid")) {
       query.delete("root_uid");
       query.delete("center");
@@ -113,7 +137,7 @@ function writeExplorerLocation(options: {
   }
   if (options.resource !== undefined) {
     if (options.resource) {
-      query.set("r", `${options.resource.resource_id}/${options.resource.namespace ?? ""}/${options.resource.name}`);
+      query.set("r", resourceSelectionKey(options.resource));
     } else {
       query.delete("r");
       query.delete("tab");
@@ -124,7 +148,7 @@ function writeExplorerLocation(options: {
     else query.set("tab", options.drawerTab);
   }
   const suffix = query.toString();
-  window.history.pushState(null, "", `${window.location.pathname}${suffix ? `?${suffix}` : ""}`);
+  return suffix ? `?${suffix}` : "";
 }
 
 const explorerTabIcons: Record<KubernetesExplorerTab, typeof Cpu> = {
@@ -137,6 +161,7 @@ const explorerTabIcons: Record<KubernetesExplorerTab, typeof Cpu> = {
   releases: Layers3,
   gitops: GitBranch,
   traffic: Waypoints,
+  agent: Activity,
 };
 
 
@@ -149,62 +174,46 @@ const workloadKinds = new Set([
   "Pod",
 ]);
 const workloadKindOptions = ["Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob", "Pod"];
-const kubernetesPageSize = 20;
 const usageWindowMilliseconds = 15 * 60 * 1000;
 const usagePollingMilliseconds = 15_000;
-const usageGapMilliseconds = usagePollingMilliseconds * 2.5;
 const usageSnapshotLimit = 61;
 const usagePodSampleLimit = 500;
-
-const quantityUnits: Record<string, number> = {
-  "": 1,
-  n: 1e-9,
-  u: 1e-6,
-  µ: 1e-6,
-  m: 1e-3,
-  k: 1e3,
-  K: 1e3,
-  M: 1e6,
-  G: 1e9,
-  T: 1e12,
-  P: 1e15,
-  E: 1e18,
-  Ki: 2 ** 10,
-  Mi: 2 ** 20,
-  Gi: 2 ** 30,
-  Ti: 2 ** 40,
-  Pi: 2 ** 50,
-  Ei: 2 ** 60,
-};
 
 function asArray<T>(value: T[] | null | undefined): T[] {
   return Array.isArray(value) ? value : [];
 }
 
-function readable(value: string): string {
-  return value
-    .replaceAll("_", " ")
-    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
-    .toLowerCase();
-}
+// A resource opened from a row carries the list projection, which holds the
+// identity and status fields but no container summary, so a Pod read from its
+// row would start with no container chips at all. The describe answer for the
+// same resource has them; adopt its container fields once it names that
+// resource, and keep whatever the row already knew.
+const logSummaryFields = [
+  "log_containers",
+  "log_container_states",
+  "main_container",
+] as const;
 
-function parseQuantity(value: string | undefined): number | null {
-  const input = value?.trim();
-  if (!input) return null;
-
-  const rational = input.match(/^([+-]?\d+)\/([+-]?\d+)$/);
-  if (rational) {
-    const denominator = Number(rational[2]);
-    const result = Number(rational[1]) / denominator;
-    return denominator !== 0 && Number.isFinite(result) ? result : null;
+function logViewResource(
+  selected: KubernetesResource,
+  described?: KubernetesResource,
+): KubernetesResource {
+  if (
+    !described ||
+    described.resource_id !== selected.resource_id ||
+    described.namespace !== selected.namespace ||
+    described.name !== selected.name ||
+    // A recreated Pod keeps its name and resource id but not its uid, so the
+    // describe answer can belong to the Pod that replaced the row's instance.
+    (selected.uid !== undefined && described.uid !== selected.uid)
+  )
+    return selected;
+  const summary: Record<string, unknown> = { ...selected.summary };
+  for (const field of logSummaryFields) {
+    const value = described.summary?.[field];
+    if (value !== undefined) summary[field] = value;
   }
-
-  const quantity = input.match(
-    /^([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)(n|u|µ|m|k|K|M|G|T|P|E|Ki|Mi|Gi|Ti|Pi|Ei)?$/,
-  );
-  if (!quantity) return null;
-  const result = Number(quantity[1]) * quantityUnits[quantity[2] ?? ""];
-  return Number.isFinite(result) ? result : null;
+  return { ...selected, uid: selected.uid ?? described.uid, summary };
 }
 
 function formatAmount(value: number, maximumFractionDigits = 2): string {
@@ -270,9 +279,28 @@ function usageAggregate(usage?: KubernetesUsage, overview?: KubernetesOverview) 
 export function KubernetesPage() {
   const [params, setParams] = useSearchParams();
   const [notice, setNotice] = useState("");
-  const catalog = useQuery({ queryKey: ["kubernetes-clusters"], queryFn: api.kubernetesClusters, retry: false, refetchInterval: (query) => query.state.data?.multiple ? 30_000 : false, refetchIntervalInBackground: false });
+  const catalog = useQuery({ queryKey: ["kubernetes-clusters"], queryFn: api.kubernetesClusters, retry: false, refetchInterval: (query) => kubernetesCatalogRefreshInterval(query.state.data), refetchIntervalInBackground: false });
   const cluster = params.get("cluster") || undefined;
   const missing = Boolean(catalog.data?.multiple && cluster && !catalog.data.clusters.some((entry) => entry.id === cluster));
+  // The fleet lists several clusters at once, so each row's sync state has to
+  // come from that cluster's own complete report rather than the catalog's
+  // eight-kind envelope. Only the fleet needs these reads.
+  const fleetClusters = useMemo(
+    () => catalog.data?.multiple && (!cluster || missing) ? catalog.data.clusters : [],
+    [catalog.data, cluster, missing],
+  );
+  const fleetReports = useQueries({
+    queries: fleetClusters.map((entry) => ({
+      queryKey: ["kubernetes-sync-health", entry.id],
+      queryFn: () => api.kubernetesClusterSyncHealth(entry.id),
+      retry: false,
+      refetchInterval: (query: { state: { data?: KubernetesSyncHealthReport } }) => syncReportPollIntervalMs(clusterSyncEnvelope(query.state.data)),
+    })),
+  });
+  const reports = useMemo(
+    () => Object.fromEntries(fleetClusters.map((entry, index) => [entry.id, fleetReports[index]?.data])),
+    [fleetClusters, fleetReports],
+  );
   useEffect(() => {
     if (!missing) return;
     setNotice("This cluster is no longer available.");
@@ -280,11 +308,22 @@ export function KubernetesPage() {
   }, [missing, setParams]);
   if (catalog.isPending) return <main className="min-w-0 flex-1 p-4"><SkCard lines={5} /></main>;
   if (catalog.isError) {
-    if (catalog.error instanceof ApiError && catalog.error.status === 503 && catalog.error.message === "Kubernetes connector is not configured") return <KubernetesDashboard />;
+    // A reader who may not list clusters has nothing to be shown. Every other
+    // catalog failure — no connector configured, a connector whose credential
+    // died, an unreachable registry — is answered by the dashboard, which asks
+    // the cluster's own report and names the state it finds. Replacing the page
+    // with a generic error would hide exactly the failure an operator needs to
+    // see, because a dead credential fails this list and every other read alike.
     if (catalog.error instanceof ApiError && [401, 403].includes(catalog.error.status)) return <main className="min-w-0 flex-1"><TopBar title="Kubernetes" /><div className="p-4"><RetryableError error={catalog.error} onRetry={() => catalog.refetch()} retrying={catalog.isFetching} context="Couldn't load Kubernetes overview" /></div></main>;
-    return <main className="min-w-0 flex-1 p-4"><RetryableError error={catalog.error} onRetry={() => catalog.refetch()} retrying={catalog.isFetching} context="Couldn't load clusters" /></main>;
+    return <KubernetesDashboard />;
   }
-  if (catalog.data.multiple && (!cluster || missing)) return <KubernetesFleet clusters={catalog.data.clusters} notice={notice || (params.get("notice") === "unavailable" ? "This cluster is no longer available." : undefined)} retry={() => void catalog.refetch()} retrying={catalog.isFetching} />;
+  if (catalog.data.multiple && (!cluster || missing)) return <KubernetesFleet
+    clusters={catalog.data.clusters}
+    reports={reports}
+    notice={notice || (params.get("notice") === "unavailable" ? "This cluster is no longer available." : undefined)}
+    retry={() => { void catalog.refetch(); for (const report of fleetReports) void report.refetch(); }}
+    retrying={catalog.isFetching}
+  />;
   const activeCluster = catalog.data.multiple ? cluster : undefined;
   return <KubernetesClusterProvider catalog={catalog.data} cluster={activeCluster}><KubernetesDashboard key={activeCluster ?? "_"} /></KubernetesClusterProvider>;
 }
@@ -293,18 +332,27 @@ function KubernetesDashboard() {
   const { client: api, key, cluster, multiple, clusters } = useKubernetesCluster();
   const useQuery = useKubernetesQuery;
   const navigate = useNavigate();
+  const location = useLocation();
+  // The URL is the only source of truth for the explorer view, the selected
+  // resource identity (r) and the drawer tab. Everything below is derived
+  // from the router location; each user action is exactly one navigate.
+  const urlQuery = useMemo(() => new URLSearchParams(location.search), [location.search]);
+  const view = parseExplorerTab(urlQuery.get("view"));
+  const selectionKey = urlQuery.get("r");
+  const urlResource = useMemo(() => parseResourceSelection(location.search), [location.search]);
+  // Only a cache of the full resource object (uid, summary) for the r the
+  // URL names; it is ignored unless the URL currently selects that key.
+  const [resourceCache, setResourceCache] = useState<{ key: string; resource: KubernetesResource } | null>(null);
+  const selected = useMemo(() => urlResource && selectionKey
+    ? resourceCache?.key === selectionKey ? resourceCache.resource : urlResource
+    : null, [urlResource, selectionKey, resourceCache]);
+  const drawerTab = parseDrawerTab(urlQuery.get("tab"), selected);
+  const writeExplorerLocation = useCallback((options: ExplorerLocation) => {
+    navigate({ pathname: location.pathname, search: explorerSearch(location.search, options) });
+  }, [navigate, location.pathname, location.search]);
   const queryClient = useQueryClient();
-  const [view, setView] = useState<KubernetesExplorerTab>(() =>
-    parseExplorerTab(new URLSearchParams(window.location.search).get("view")),
-  );
   const [name, setName] = useState("");
   const [workloadNamespace, setWorkloadNamespace] = useState("All");
-  const [selected, setSelected] = useState<KubernetesResource | null>(() =>
-    parseResourceSelection(window.location.search),
-  );
-  const [drawerTab, setDrawerTab] = useState<KubernetesDrawerTab>(() =>
-    parseDrawerTab(new URLSearchParams(window.location.search).get("tab"), parseResourceSelection(window.location.search)),
-  );
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteQuery, setPaletteQuery] = useState("");
   const [debouncedPaletteQuery, setDebouncedPaletteQuery] = useState("");
@@ -316,8 +364,6 @@ function KubernetesDashboard() {
       return [];
     }
   });
-  const [streamState, setStreamState] = useState<"connecting" | "live" | "reconnecting" | "resyncing">("connecting");
-  const [indexStatus, setIndexStatus] = useState<KubernetesIndexStatus | null>(null);
   const resourceFilterRef = useRef<HTMLInputElement>(null);
   const paletteInputRef = useRef<HTMLInputElement>(null);
   const gShortcutPending = useRef(false);
@@ -332,15 +378,222 @@ function KubernetesDashboard() {
   const overview = useQuery({
     queryKey: ["kubernetes-overview"],
     queryFn: api.kubernetesOverview,
+    enabled: !kubernetesReportAuthorityLost(queryClient.getQueryData(key("kubernetes-sync-health")))
+      && !kubernetesAccessLost(queryClient.getQueryState(key("kubernetes-sync-health"))?.error),
     retry: false,
+    // Follow the first sync closely, and keep asking while the sync cannot
+    // finish so the blocking surface and its Retry clear on their own.
+    refetchInterval: (query) => {
+      const error = query.state.error;
+      if (isNotConfiguredAnswer(error) || error instanceof ApiError && [401, 403, 404].includes(error.status)) return false;
+      return query.state.status === "error" ? 5000 : syncPollIntervalMs(query.state.data?.sync);
+    },
   });
-  const connectorMissing = overview.error instanceof ApiError
-    && overview.error.status === 503
-    && overview.error.message === "Kubernetes connector is not configured";
+  const overviewWarming = kubernetesInventoryNotReady(overview.error);
+  const overviewNotConfigured = isNotConfiguredAnswer(overview.error);
   const overviewAccessDenied = overview.error instanceof ApiError && [401, 403].includes(overview.error.status);
   const clusterUnavailable = multiple && overview.error instanceof ApiError && overview.error.status === 404;
-  const clusterQueriesEnabled = !overview.isPending && !connectorMissing && (!multiple || !overviewAccessDenied) && !clusterUnavailable;
+  /**
+   * The one authority for the blocking gate: every kind the index knows for
+   * this cluster, each with its own state. The per-view `sync` envelope only
+   * covers the kinds a view asked for, so a failing kind outside that set would
+   * otherwise neither block the views nor be named in the surface.
+   *
+   * It is also asked whenever the overview says "not configured", because this
+   * is the one route that answers for a cluster whose credential died: a
+   * deployment with no connector never gets a report, so a report is the
+   * positive evidence that separates the two answers worded the same way.
+   */
+  const syncReport = useQuery({
+    queryKey: ["kubernetes-sync-health"],
+    queryFn: api.kubernetesSyncHealth,
+    // An upstream cycle denial must leave the authority report reachable even
+    // when the concurrently fetched overview is forbidden. Inventory stays fenced.
+    enabled: (query) => !clusterUnavailable && (!overviewAccessDenied || kubernetesReportAuthorityLost(query.state.data)),
+    retry: false,
+    refetchInterval: (query) => {
+      const error = query.state.error;
+      // A denial/missing route from the app itself is not an upstream recovery signal.
+      if (isNotConfiguredAnswer(error) || error instanceof ApiError && [401, 403, 404].includes(error.status)) return false;
+      return syncReportPollIntervalMs(clusterSyncEnvelope(query.state.data));
+    },
+  });
+  /**
+   * A cluster is configured when its report answers. So the setup card is owed
+   * only to an answer that says nothing is configured *and* a report route that
+   * agrees nothing is configured: a dead credential fails the overview with the
+   * same words but still answers the report, and that cluster shows its failure
+   * instead of setup instructions for a product nobody connected.
+   */
+  const connectorConfigured = reportProvesConfigured(syncReport);
+  const connectorMissing = overviewNotConfigured && !connectorConfigured && !syncReport.isPending;
+  // The overview calls it not configured and the report has not spoken yet.
+  // Neither screen is honest until it does.
+  const connectorUndecided = overviewNotConfigured && syncReport.isPending;
+  const clusterReachable = !overview.isPending && !connectorMissing && !connectorUndecided && (!multiple || !overviewAccessDenied) && !clusterUnavailable;
+  // One classification for the whole explorer. The blocking surface, the top
+  // bar and every cluster query read it, so no view can render partial data.
+  /**
+   * What a failed report still knows about the cluster. A cached report is never
+   * preferred over a failing one: it keeps saying ready while every read answers
+   * 502, which leaves the indicator green and the strip empty. The failure body
+   * carries the durable facts instead, so the failure can be named over the data
+   * that is on screen rather than the screen going blank.
+   */
+  const reportFailure = useMemo(
+    () => syncFailureReport(syncReport.isError && syncReport.error instanceof ApiError ? syncReport.error.body : undefined),
+    [syncReport.isError, syncReport.error],
+  );
+  const classifiedHealth = useMemo(
+    () => {
+      if (syncReport.isError) {
+        const age = reportFailure.ageSeconds ?? syncReport.data?.age_s ?? 0;
+        return syncHealth({
+          sync: { state: "error", age_s: age, partial: true },
+          kinds: reportFailure.class ? { Cluster: { state: "error", partial: true, records: 0, error: reportFailure.class } } : null,
+          firstReadyAt: reportFailure.firstReadyAt ?? firstReadyAt(syncReport.data),
+        });
+      }
+      const envelope = clusterSyncEnvelope(syncReport.data);
+      if (!envelope) {
+        // Sync health has exactly one authority. While it is unknown the cluster
+        // stays closed: a view-scoped envelope can read healthy while a kind
+        // outside that view is failing, which is the failure this gate exists to
+        // prevent.
+        return syncHealth({ sync: clusterReachable ? { state: "syncing", age_s: 0, partial: false } : undefined, kinds: null });
+      }
+      // Read progress and aggregate readiness from the same authoritative report.
+      return reportSyncHealth(syncReport.data);
+    },
+    [clusterReachable, reportFailure, syncReport.data, syncReport.isError],
+  );
+  const published = useRef<string | undefined>(undefined);
+  published.current = classifiedHealth.firstReadyAt ?? published.current;
+  const health = { ...classifiedHealth, firstReadyAt: published.current };
+  const authorityLost = kubernetesAccessLost(overview.error) || kubernetesAccessLost(syncReport.error)
+    || kubernetesReportAuthorityLost(syncReport.data);
+  // A report can announce narrower Kubernetes permissions before view refetches.
+  const authorityScope = JSON.stringify(syncReport.data?.unreadable?.map((row) => row.kind).sort() ?? []);
+  const [acceptedAuthority, setAcceptedAuthority] = useState(authorityScope);
+  const scopeChanged = acceptedAuthority !== authorityScope;
+  const authorityFenced = useRef(false);
+  useLayoutEffect(() => {
+    if (!authorityLost && !scopeChanged) {
+      if (syncReport.isSuccess) authorityFenced.current = false;
+      return;
+    }
+    if (authorityLost && authorityFenced.current && !scopeChanged) return;
+    const deniedKinds = new Set<string>(JSON.parse(authorityScope) as string[]);
+    const filters = {
+      queryKey: key(),
+      predicate: (query: Query) => query.queryKey[2] !== "kubernetes-sync-health"
+        && (authorityLost || kubernetesQueryUsesKinds(query.queryKey.slice(2), query.state.fetchStatus === "fetching" ? undefined : query.state.data, deniedKinds)),
+    };
+    // Cancellation fences the query's retryer before eviction, even when its
+    // transport ignores AbortSignal and resolves after reauthorization.
+    void queryClient.cancelQueries(filters);
+    queryClient.removeQueries({ ...filters, predicate: query => query.queryKey[2] !== "kubernetes-overview" && filters.predicate(query) });
+    if (authorityLost) {
+      authorityFenced.current = true;
+      setResourceCache(null);
+      setSelectedNode(null);
+      setUsageHistory({ namespace: "", snapshots: [] });
+      setRecentResources([]);
+      setPaletteOpen(false);
+      try { localStorage.removeItem(cluster ? `versus.k8s.recent.${cluster}` : "versus.k8s.recent"); } catch { /* Storage may be disabled. */ }
+      if (selected) writeExplorerLocation({ resource: null });
+      // Preserve the neutral actionable failure, never its protected data.
+      // A successful old overview is reset while disabled until reauthorization.
+      if (overview.isError) queryClient.getQueryCache().find({ queryKey: key("kubernetes-overview"), exact: true })?.setState({ data: undefined });
+      else void queryClient.resetQueries({ queryKey: key("kubernetes-overview"), exact: true });
+    } else if (selected && deniedKinds.has(selected.kind)) {
+      setResourceCache(null);
+      writeExplorerLocation({ resource: null });
+    }
+    if (scopeChanged) setAcceptedAuthority(authorityScope);
+  }, [authorityLost, scopeChanged, authorityScope, cluster, key, queryClient, syncReport.isSuccess, selected, writeExplorerLocation, overview.isError]);
+  /**
+   * The gate opens on the first publication, not on the current state. Before
+   * this cluster has ever published, a non-ready report closes every view
+   * because there is nothing to show; afterwards a background resync, a partial
+   * cycle or a stale snapshot keeps the last data on screen. Only failures and
+   * degraded data need a strip; routine syncing uses the existing top bar.
+   */
+  const clusterQueriesEnabled = !authorityLost && clusterReachable && (health.state === "ready" || health.firstReadyAt !== undefined);
+  const [exhaustedReads, setExhaustedReads] = useState<ReadonlySet<string>>(new Set());
+  useEffect(() => {
+    setExhaustedReads(new Set());
+    if (!clusterQueriesEnabled || !health.firstReadyAt) return;
+    // A pre-publication response may finish after readiness, even as a malformed
+    // empty success or typed not-ready error. Recheck only those scoped reads at
+    // most once a second; settled data, faults and denials do not keep polling.
+    const attempts = new WeakMap<Query, number>();
+    const filters = {
+      queryKey: key(),
+      predicate: (query: Query) => query.isActive() && query.state.fetchStatus === "idle"
+        && !["kubernetes-overview", "kubernetes-sync-health"].includes(String(query.queryKey[2]))
+        && kubernetesReadNeedsRecovery(query.state.data, query.state.error)
+        && (attempts.get(query) ?? 0) < 5,
+    };
+    const retryEligible = () => {
+      const admitted = new Set(queryClient.getQueryCache().findAll(filters));
+      for (const query of admitted) attempts.set(query, (attempts.get(query) ?? 0) + 1);
+      void queryClient.invalidateQueries({ ...filters, predicate: query => admitted.has(query) }, { cancelRefetch: false });
+    };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const schedule = () => {
+      const exhausted = new Set(queryClient.getQueryCache().findAll({ queryKey: key(),
+        predicate: query => query.isActive() && query.state.fetchStatus === "idle"
+          && (attempts.get(query) ?? 0) >= 5 && kubernetesReadNeedsRecovery(query.state.data, query.state.error),
+      }).map(query => JSON.stringify(query.queryKey)));
+      setExhaustedReads(previous => previous.size === exhausted.size && [...previous].every(value => exhausted.has(value)) ? previous : exhausted);
+      if (!queryClient.getQueryCache().findAll(filters).length) {
+        clearTimeout(timer);
+        timer = undefined;
+      } else if (timer === undefined) {
+        timer = setTimeout(() => {
+          timer = undefined;
+          retryEligible();
+          schedule();
+        }, 1_000);
+      }
+    };
+    retryEligible();
+    // Query observers can update the cache during a child render. Defer the
+    // exhaustion state update until that render finishes, and fence unmounts.
+    let disposed = false;
+    let scheduled = false;
+    const unsubscribe = queryClient.getQueryCache().subscribe(() => {
+      if (scheduled) return;
+      scheduled = true;
+      queueMicrotask(() => {
+        scheduled = false;
+        if (!disposed) schedule();
+      });
+    });
+    schedule();
+    return () => {
+      disposed = true;
+      unsubscribe();
+      clearTimeout(timer);
+    };
+  }, [clusterQueriesEnabled, health.firstReadyAt, key, queryClient]);
   const brokenIssues = useBrokenIssues(view === "overview" && clusterQueriesEnabled && !overviewAccessDenied);
+  const overviewChangesKey = useMemo(() => key("kubernetes-changes", "overview", overview.data?.cluster_id), [key, overview.data?.cluster_id]);
+  const subscribeOverviewChanges = useCallback((notify: () => void) => {
+    let active = true;
+    // Query construction in a child render also emits cache events. Match
+    // query observers' deferred notifications instead of updating the parent
+    // synchronously, and retire queued notifications when unsubscribing.
+    const notifyAfterRender = notifyManager.batchCalls(() => { if (active) notify(); });
+    const unsubscribe = queryClient.getQueryCache().subscribe(notifyAfterRender);
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [queryClient]);
+  const getOverviewChanges = useCallback(() => queryClient.getQueryData<KubernetesChangesPage>(overviewChangesKey), [queryClient, overviewChangesKey]);
+  const overviewChanges = useSyncExternalStore(subscribeOverviewChanges, getOverviewChanges, getOverviewChanges);
 
   useEffect(() => {
     if (!clusterUnavailable) return;
@@ -361,16 +614,18 @@ function KubernetesDashboard() {
   const workloadPaging = useCursorPagination(`workloads:${workloadNamespace}:${name.trim()}:${workloadKind}`);
   const workloads = useQuery({
     queryKey: ["kubernetes-workloads", workloadNamespace, name.trim(), workloadKind, workloadPaging.cursor],
-    queryFn: () => api.kubernetesWorkloads({
+    queryFn: ({ signal }) => api.kubernetesWorkloads({
       namespace: workloadNamespace === "All" ? undefined : workloadNamespace,
       kind: workloadKind === "All" ? undefined : workloadKind,
       q: name.trim() || undefined,
       limit: 20,
       cursor: workloadPaging.cursor,
-    }),
+    }, signal),
     enabled: clusterQueriesEnabled,
     retry: false,
-  });
+  }, syncReport.isSuccess && !authorityLost && !scopeChanged
+    && !syncReport.data?.unreadable?.some(row => workloadKindOptions.includes(row.kind))
+    ? firstReadyAt(syncReport.data) : undefined);
   const nodePaging = useCursorPagination("nodes");
   const nodes = useQuery({
     queryKey: ["kubernetes-nodes", nodePaging.cursor],
@@ -419,25 +674,19 @@ function KubernetesDashboard() {
     enabled: workloadDetailEnabled,
     retry: false,
   });
-  const diagnosis = useQuery({
-    queryKey: ["kubernetes-diagnosis", selected?.resource_id, selected?.namespace, selected?.name],
-    queryFn: () => api.kubernetesDiagnose(selected!.resource_id, selected!.namespace ?? "", selected!.name),
-    enabled: clusterQueriesEnabled && selected !== null && drawerTab === "diagnosis" && workloadKinds.has(selected.kind),
-    retry: false,
-  });
-  const drawerChanges = useQuery({
-    queryKey: ["kubernetes-drawer-changes", selected?.kind, selected?.namespace, selected?.name],
-    queryFn: () => api.kubernetesChanges({
-      since: new Date(Date.now() - 24 * 60 * 60_000).toISOString(),
-      until: new Date().toISOString(),
-      namespace: selected!.namespace,
-      kind: selected!.kind,
-      name: selected!.name,
-      limit: 100,
-    }),
-    enabled: clusterQueriesEnabled && selected !== null && drawerTab === "timeline",
-    retry: false,
-  });
+  const [previousLogRequest, setPreviousLogRequest] = useState<{ id: string; container: string; podUID?: string }>();
+  const crashLogNavigation = useRef<((event: KubernetesCrashEvent) => boolean) | null>(null);
+  const openCrashLogs = (crash: KubernetesCrashEvent) => {
+    // The timeline's own URL write removes r and tab, which closes the drawer.
+    if (crashLogNavigation.current?.(crash)) { setPreviousLogRequest(undefined); return; }
+    if (selected?.kind !== "Pod" && !["Deployment", "StatefulSet"].includes(selected?.kind ?? "")) {
+      selectResource({ resource_id: "core~v1~pods", kind: "Pod", namespace: crash.namespace, name: crash.pod, uid: crash.pod_uid }, "logs");
+      setPreviousLogRequest({ id: crash.id, container: crash.container, podUID: crash.pod_uid });
+      return;
+    }
+    setPreviousLogRequest({ id: crash.id, container: crash.container, podUID: crash.pod_uid });
+    selectDrawerTab("logs");
+  };
   const paletteResults = useQuery({
     queryKey: ["kubernetes-palette", debouncedPaletteQuery],
     queryFn: () => api.kubernetesSearch("", debouncedPaletteQuery, 20),
@@ -450,27 +699,16 @@ function KubernetesDashboard() {
     return () => window.clearTimeout(timer);
   }, [paletteQuery]);
 
+  // Drop a drawer tab the URL cannot honour (no resource, or an obsolete
+  // tab). Validity comes only from the r and tab in this same URL.
   useEffect(() => {
-    const onPopState = () => {
-      const query = new URLSearchParams(window.location.search);
-      const resource = parseResourceSelection(window.location.search);
-      setView(parseExplorerTab(query.get("view")));
-      setSelected(resource);
-      setDrawerTab(parseDrawerTab(query.get("tab"), resource));
-    };
-    window.addEventListener("popstate", onPopState);
-    return () => window.removeEventListener("popstate", onPopState);
-  }, []);
-
-  useEffect(() => {
-    const query = new URLSearchParams(window.location.search);
+    const query = new URLSearchParams(location.search);
     const requested = query.get("tab");
-    if (requested && parseDrawerTab(requested, selected) === "overview") {
-      query.delete("tab");
-      const suffix = query.toString();
-      window.history.replaceState(null, "", `${window.location.pathname}${suffix ? `?${suffix}` : ""}${window.location.hash}`);
-    }
-  }, [selected, drawerTab]);
+    if (!requested || parseDrawerTab(requested, parseResourceSelection(location.search)) !== "overview") return;
+    query.delete("tab");
+    const suffix = query.toString();
+    navigate({ pathname: location.pathname, search: suffix ? `?${suffix}` : "", hash: location.hash }, { replace: true });
+  }, [location.pathname, location.search, location.hash, navigate]);
 
   useEffect(() => {
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
@@ -484,7 +722,6 @@ function KubernetesDashboard() {
       if (editing) return;
       if (event.key === "/") {
         event.preventDefault();
-        setView("resources");
         writeExplorerLocation({ view: "resources" });
         window.requestAnimationFrame(() => resourceFilterRef.current?.focus());
         return;
@@ -494,7 +731,6 @@ function KubernetesDashboard() {
         const next = tabs[event.key.toLowerCase()];
         if (next) {
           event.preventDefault();
-          setView(next);
           writeExplorerLocation({ view: next });
         }
         gShortcutPending.current = false;
@@ -505,7 +741,7 @@ function KubernetesDashboard() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [writeExplorerLocation]);
 
   useEffect(() => {
     if (paletteOpen) window.requestAnimationFrame(() => paletteInputRef.current?.focus());
@@ -523,74 +759,20 @@ function KubernetesDashboard() {
     return () => window.removeEventListener("keydown", dismiss, true);
   }, [paletteOpen]);
 
-  useEffect(() => {
-    if (!clusterQueriesEnabled) return;
-    const controller = new AbortController();
-    let disposed = false;
-    let reconnectTimer: number | undefined;
-    let invalidateTimer: number | undefined;
-    let backoffMilliseconds = 1000;
-    const invalidateSnapshots = () => {
-      if (invalidateTimer) return;
-      invalidateTimer = window.setTimeout(() => {
-        invalidateTimer = undefined;
-        for (const queryKey of [["kubernetes-overview"], ["kubernetes-graph"], ["kubernetes-namespaces"], ["kubernetes-workloads"], ["kubernetes-nodes"], ["kubernetes-issues"], ["kubernetes-top"], ["kubernetes-diagnosis"], ["kubernetes-drawer-changes"], ["kubernetes-changes"]]) {
-          void queryClient.invalidateQueries({ queryKey: key(...queryKey) });
-        }
-      }, 750);
-    };
-    const run = async () => {
-      while (!disposed) {
-        try {
-          setStreamState("connecting");
-          await api.kubernetesStream(({ event, data }) => {
-            if (event === "sync") {
-              try {
-                setIndexStatus(JSON.parse(data) as KubernetesIndexStatus);
-                setStreamState("live");
-                backoffMilliseconds = 1000;
-              } catch {
-                setStreamState("resyncing");
-              }
-            } else if (event === "records") {
-              setStreamState("live");
-              invalidateSnapshots();
-            } else if (event === "resync") {
-              setStreamState("resyncing");
-              invalidateSnapshots();
-            }
-          }, controller.signal);
-          if (!disposed) setStreamState("reconnecting");
-        } catch (failure) {
-          if (disposed) return;
-          if (multiple && failure instanceof ApiError && failure.status === 404) {
-            void queryClient.cancelQueries({ queryKey: key() });
-            queryClient.removeQueries({ queryKey: key() });
-            void queryClient.invalidateQueries({ queryKey: ["kubernetes-clusters"] });
-            navigate("/agent/kubernetes?notice=unavailable", { replace: true });
-            return;
-          }
-          setStreamState("reconnecting");
-        }
-        if (disposed) return;
-        await new Promise<void>((resolve) => {
-          reconnectTimer = window.setTimeout(resolve, backoffMilliseconds);
-        });
-        backoffMilliseconds = Math.min(backoffMilliseconds * 2, 30_000);
-      }
-    };
-    void run();
-    return () => {
-      disposed = true;
-      controller.abort();
-      if (reconnectTimer) window.clearTimeout(reconnectTimer);
-      if (invalidateTimer) window.clearTimeout(invalidateTimer);
-    };
-  }, [queryClient, clusterQueriesEnabled, api, key, multiple, navigate]);
+  const { streamState, sync: commitSync } = useKubernetesCommitEvents(clusterReachable && !authorityLost);
+  const reportedSyncReason = syncReport.isError ? kubernetesFailureCode(syncReport.error) ?? reportFailure.class
+    ?? (syncReport.error instanceof ApiError && syncReport.error.status === 504 ? "request_timeout" : undefined)
+    : health.state === "failed" || health.state === "degraded" ? health.problems.map(problem => problem.error).join(" ") || syncReport.data?.class
+      : commitSync?.reason;
+  const indexStatus: KubernetesIndexStatus | null = syncReport.data ? {
+    state: syncReport.data.state, age_s: syncReport.data.age_s,
+    partial: syncReport.data.partial,
+    kinds: syncReport.data.kinds,
+  } : null;
 
-  const selectResource = (resource: KubernetesResource, initialTab?: "timeline") => {
-    setSelected(resource);
-    setDrawerTab(initialTab ?? "overview");
+  const selectResource = (resource: KubernetesResource, initialTab?: "timeline" | "logs") => {
+    setPreviousLogRequest(undefined);
+    setResourceCache({ key: resourceSelectionKey(resource), resource });
     writeExplorerLocation({ resource, drawerTab: initialTab ?? "overview" });
     const recent = `${resource.kind}:${resource.namespace ? `${resource.namespace}/` : ""}${resource.name}`;
     setRecentResources((current) => {
@@ -601,24 +783,32 @@ function KubernetesDashboard() {
     setPaletteOpen(false);
   };
   const closeResource = () => {
-    setSelected(null);
-    setDrawerTab("overview");
+    setPreviousLogRequest(undefined);
     writeExplorerLocation({ resource: null });
   };
   const selectView = (next: KubernetesExplorerTab) => {
-    setView(next);
     writeExplorerLocation({ view: next });
   };
   const selectDrawerTab = (next: KubernetesDrawerTab) => {
-    const available = parseDrawerTab(next, selected);
-    setDrawerTab(available);
-    if (selected) writeExplorerLocation({ resource: selected, drawerTab: available });
+    if (selected) writeExplorerLocation({ resource: selected, drawerTab: parseDrawerTab(next, selected) });
   };
-  const visibleDrawerTabs = drawerTabs.filter((item) => item.id !== "logs" || selected?.kind === "Pod");
+  const visibleDrawerTabs = drawerTabs;
   const visibleResources = asArray(workloads.data?.items);
   const nodeItems = asArray(nodes.data?.items);
   const selectedNodePods = asArray(nodePods.data?.items);
-  const workloadCounts = workloads.data?.counts ?? {};
+  const pendingWorkloadKinds = pendingKindNames(workloads.data?.sync?.pending);
+  const unknownWorkloadCounts = workloadKindOptions.filter(kind =>
+    typeof workloads.data?.counts?.[kind] !== "number"
+    || pendingWorkloadKinds.has(kind)
+    ||
+    syncReport.data?.unreadable?.some(row => row.kind === kind)
+    || workloads.data?.partial_failures?.some(failure =>
+      ["forbidden", "unauthorized", "namespace_scope", "credential_unavailable"].includes(failure.class)
+      && (!failure.resource_id || kubernetesQueryUsesKinds([failure.resource_id], undefined, new Set([kind])))));
+  const workloadCounts = Object.fromEntries(Object.entries(workloads.data?.counts ?? {}).filter(([kind]) => !unknownWorkloadCounts.includes(kind)));
+  const workloadRecoveryExhausted = exhaustedReads.has(JSON.stringify(key("kubernetes-workloads", workloadNamespace, name.trim(), workloadKind, workloadPaging.cursor)));
+  const workloadWarming = !workloadRecoveryExhausted && (workloads.unpublished || kubernetesReadNeedsRecovery(workloads.data, workloads.error));
+  const workloadCursorExpired = Boolean(workloadPaging.cursor && workloads.error instanceof ApiError && workloads.error.status === 400);
   const workloadTotal = workloadKindOptions.reduce((sum, kind) => sum + (workloadCounts[kind] ?? 0), 0);
 
   useEffect(() => {
@@ -675,6 +865,7 @@ function KubernetesDashboard() {
   );
   const refreshAll = () => {
     overview.refetch();
+    syncReport.refetch();
     if (!clusterQueriesEnabled) return;
     usage.refetch();
     workloads.refetch();
@@ -690,27 +881,33 @@ function KubernetesDashboard() {
   const nodesUnavailable = overview.data
     ? categoryUnavailable(overview.data, ["core~v1~nodes"])
     : false;
+  // When the reader may not list nodes, say so instead of blaming the nodes.
+  const allocatableReason = nodesUnavailable && asArray(overview.data?.partial_failures).some((failure) => failure.resource_id === "core~v1~nodes" && ["forbidden", "unauthorized"].includes(failure.class))
+    ? nodeAccessReason
+    : undefined;
   const usageAccessDenied = usage.error instanceof ApiError && [401, 403].includes(usage.error.status);
   const workloadsAccessDenied = overviewAccessDenied || workloads.error instanceof ApiError && [401, 403].includes(workloads.error.status);
   const nodesAccessDenied = overviewAccessDenied || nodes.error instanceof ApiError && [401, 403].includes(nodes.error.status);
   const aggregateUsage = usageAggregate(usageAccessDenied ? undefined : usage.data, overview.data);
-  const overviewWarningMessages = overview.data
-    ? [
-        ...(overview.data.partial_failures?.length
-          ? [
-              `Partial cluster visibility: ${[
-                ...new Set(
-                  overview.data.partial_failures.map((failure) => failure.class),
-                ),
-              ].join(", ")}`,
-            ]
-          : []),
-        ...(overview.data.truncated
-          ? ["Overview reached its collection bound. Some categories are omitted."]
-          : []),
-      ]
-    : [];
+  // The sync strip's age sentence describes the data in front of the reader. A
+  // cold reload has none — every read fails at once — so the page says whether
+  // anything was actually loaded for that sentence to be about.
+  const dataOnScreen = !authorityLost && overview.data !== undefined;
+  // The coverage marker explains data that is on screen. While the sync is not
+  // healthy nothing is on screen, and the blocking surface names the failures.
+  const overviewWarningMessages = view === "overview" && clusterQueriesEnabled ? [
+    ...failureWarnings(overview.data?.partial_failures).map((warning) => warning.content),
+    ...timelineWarnings(overviewAccessDenied ? undefined : brokenIssues.data, overviewAccessDenied ? undefined : overviewChanges).map((warning) => warning.content),
+  ] : [];
   if (clusterUnavailable) return <p role="status" className="p-4 text-sm text-sev-warning">This cluster is no longer available.</p>;
+  if (connectorUndecided) {
+    return (
+      <main className="min-w-0 flex-1 overflow-auto">
+        <TopBar title="Kubernetes" />
+        <div aria-label="Checking whether a connector is configured" className="mx-auto max-w-7xl p-4 sm:p-6"><SkCard lines={4} /></div>
+      </main>
+    );
+  }
   if (connectorMissing) {
     return (
       <main className="min-w-0 flex-1 overflow-auto">
@@ -724,7 +921,7 @@ function KubernetesDashboard() {
               <p className="mt-3 text-sm text-ink-300">Kubernetes connector is not configured.</p>
               <div className="mt-4 flex flex-wrap gap-2">
                 <a className="btn" href="https://docs.versusincident.com/#/agent/connectors/kubernetes" target="_blank" rel="noopener noreferrer">Documentation <ExternalLink size={13} aria-hidden="true" /></a>
-                <button type="button" className="btn" onClick={() => overview.refetch()} disabled={overview.isFetching}><RefreshCw size={13} aria-hidden="true" className={overview.isFetching ? "animate-spin" : undefined} />Check connection</button>
+                <button type="button" className="btn" onClick={refreshAll} disabled={overview.isFetching}><RefreshCw size={13} aria-hidden="true" className={overview.isFetching ? "animate-spin" : undefined} />Check connection</button>
               </div>
             </div>
           </article>
@@ -733,6 +930,8 @@ function KubernetesDashboard() {
     );
   }
   return (
+    <KubernetesFirstReadyContext.Provider value={health.firstReadyAt}>
+    <CrashLogNavigationContext.Provider value={crashLogNavigation}>
     <main className="relative min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto">
       <TopBar
         title="Kubernetes"
@@ -741,15 +940,20 @@ function KubernetesDashboard() {
             {multiple && <><Link to="/agent/kubernetes" className="btn">Clusters</Link><select aria-label="Cluster" className="input h-8 w-32 min-w-0 py-0 text-xs sm:w-48" value={cluster} onChange={(event) => {
               const next = new URLSearchParams(window.location.search);
               next.set("cluster", event.target.value);
-              for (const parameter of ["r", "tab", "namespace", "root_uid", "center"]) next.delete(parameter);
+              for (const parameter of ["r", "tab", "namespace", "root_uid", "occurrence_id", "crash_id", "center"]) next.delete(parameter);
               navigate(`/agent/kubernetes?${next}`);
             }}>{clusters.map((entry) => <option key={entry.id} value={entry.id}>{entry.display_name || entry.id}</option>)}</select></>}
-            <span role="status" aria-live="polite" title={indexStatus ? `Index ${indexStatus.state}${indexStatus.partial ? ", partial" : ""}` : "Kubernetes index status unavailable"} className={`hidden text-2xs sm:inline ${streamState === "live" ? "text-sev-ok" : "text-ink-400"}`}>
-              {streamState === "live" ? `Live${indexStatus ? ` (${Math.round(indexStatus.age_s)}s)` : ""}` : streamState === "resyncing" ? "Resyncing" : streamState === "connecting" ? "Connecting" : "Reconnecting"}
-            </span>
-            {overviewWarningMessages.length > 0 && (
-              <OverviewWarningIndicator messages={overviewWarningMessages} />
-            )}
+            <KubernetesSyncStateIndicator
+              state={syncReport.isPending ? "loading" : health.state}
+              firstReadyAt={health.firstReadyAt}
+              streamState={streamState}
+              syncReason={reportedSyncReason}
+              syncState={commitSync?.state}
+              ageSeconds={syncReport.isError ? reportFailure.ageSeconds : indexStatus?.age_s}
+              lastSyncedAt={overview.data?.observed_at}
+              title={syncReport.data && !syncReport.isError ? `Cluster sync ${health.state} across ${syncReport.data.total_kinds} resource types` : "Kubernetes index status unavailable"}
+            />
+            <CoverageMarker reasons={overviewWarningMessages} />
             <button
               type="button"
               onClick={refreshAll}
@@ -766,7 +970,7 @@ function KubernetesDashboard() {
           </div>
         }
       />
-      <div className="mx-auto min-w-0 max-w-7xl space-y-3 overflow-x-hidden p-3 sm:space-y-5 sm:p-6">
+      <div className="kubernetes-explorer-content mx-auto min-w-0 max-w-7xl space-y-3 overflow-x-hidden p-3 sm:space-y-5 sm:p-6" data-drawer={clusterReachable && selected !== null ? "open" : undefined}>
         {multiple && <nav aria-label="Cluster breadcrumb" className="flex min-w-0 items-center gap-2 text-xs text-ink-400"><Link to="/agent/kubernetes" className="text-link">Clusters</Link><ChevronRight size={12} className="shrink-0" /><span className="truncate text-ink-200">{clusters.find((entry) => entry.id === cluster)?.display_name || cluster}</span></nav>}
         <nav role="tablist" aria-label="Kubernetes views" className="flex min-w-0 gap-1 overflow-x-auto rounded-card border border-ink-500/60 bg-surface p-1 shadow-card" onKeyDown={(event) => {
           if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
@@ -789,12 +993,24 @@ function KubernetesDashboard() {
           })}
         </nav>
         <div role="tabpanel" id="kubernetes-view-panel" aria-labelledby={`kubernetes-tab-${view}`} className="space-y-3 sm:space-y-5">
-        {view === "overview" && overview.isPending && !overview.data && (
+        {(overview.isPending || overviewWarming && !overview.data && Boolean(health.firstReadyAt)) && (
           <div aria-label="Loading Kubernetes overview">
             <SkCard lines={4} />
           </div>
         )}
-        {view === "overview" && overview.isError && (!overview.data || overviewAccessDenied) && (
+        {/* The sync state is named on every view and on every failure, with or
+            without an overview: a read that cannot answer must never leave the
+            tab blank. */}
+        {!overview.isPending && syncReport.isPending && <div role="status" aria-label="Loading cluster sync status"><SkCard lines={4} /></div>}
+        {!overview.isPending && <KubernetesUnreadableNote kinds={health.unreadable} />}
+        {(!overview.isPending || authorityLost) && !syncReport.isPending && <KubernetesSyncHealthSurface
+          health={health}
+          onRetry={refreshAll}
+          retrying={overview.isRefetching}
+          dataOnScreen={dataOnScreen}
+          cluster={clusters.find((entry) => entry.id === cluster)?.display_name || cluster || overview.data?.cluster_id}
+        />}
+        {view === "overview" && overview.isError && !overviewWarming && (!overview.data || overviewAccessDenied) && (
           <RetryableError
             error={overview.error}
             onRetry={() => overview.refetch()}
@@ -803,7 +1019,7 @@ function KubernetesDashboard() {
           />
         )}
 
-        {view === "overview" && overview.data && (
+        {view === "overview" && clusterQueriesEnabled && overview.data && (
           <>
             <section
               aria-label="Cluster health"
@@ -812,8 +1028,9 @@ function KubernetesDashboard() {
               <span aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 h-0.5 bg-gradient-to-r from-accent via-accent/40 to-transparent" />
               <ClusterHealthHeader
                 overview={overview.data}
-                broken={brokenIssues.error instanceof ApiError && [401, 403].includes(brokenIssues.error.status) ? undefined : brokenIssues.data?.broken?.total}
-                sync={brokenIssues.error instanceof ApiError && [401, 403].includes(brokenIssues.error.status) ? undefined : brokenIssues.data?.sync}
+                broken={brokenIssues.data && !incompleteKubernetesSnapshot(brokenIssues.data) ? brokenIssues.data.broken?.total : brokenIssues.data?.items.length ? brokenIssues.data.broken?.total : undefined}
+                countCapped={brokenIssues.data?.count_capped}
+                sync={{ state: health.state, age_s: health.ageSeconds ?? NaN, partial: health.state !== "ready" }}
                 onOpenIssues={() => selectView("issues")}
               />
             </section>
@@ -830,7 +1047,9 @@ function KubernetesDashboard() {
                   aggregateUsage.cpu,
                   podsUnavailable ? undefined : overview.data.requested_cpu,
                   nodesUnavailable ? undefined : overview.data.allocatable_cpu,
+                  allocatableReason,
                 )}
+                unavailable={allocatableReason ? { Allocatable: allocatableReason } : undefined}
                 values={[
                   [
                     "Requested",
@@ -856,7 +1075,9 @@ function KubernetesDashboard() {
                   aggregateUsage.memory,
                   podsUnavailable ? undefined : overview.data.requested_memory,
                   nodesUnavailable ? undefined : overview.data.allocatable_memory,
+                  allocatableReason,
                 )}
+                unavailable={allocatableReason ? { Allocatable: allocatableReason } : undefined}
                 values={[
                   [
                     "Requested",
@@ -908,7 +1129,7 @@ function KubernetesDashboard() {
         )}
 
         {view === "overview" && clusterQueriesEnabled && <>
-        {overview.data && <KubernetesOverviewInsights overview={overview.data} indexStatus={indexStatus} indexLive={streamState === "live" && !overview.isError} unavailable={overviewAccessDenied} onSelectView={selectView} />}
+        {overview.data && <KubernetesOverviewInsights overview={overview.data} indexStatus={indexStatus} unavailable={overviewAccessDenied} onSelectView={selectView} />}
         </>}
         {view === "resources" && clusterQueriesEnabled && (
         <div className="min-w-0 w-full">
@@ -917,11 +1138,11 @@ function KubernetesDashboard() {
             icon={<Boxes size={16} />}
             trailing={
               <span className="text-xs text-ink-400">
-                {workloadsAccessDenied ? "Inventory unavailable" : `${workloadTotal} total`}
+                {workloadsAccessDenied ? "Inventory unavailable" : !workloads.data ? workloads.isPending || workloadWarming ? "Loading inventory" : "Inventory unavailable" : workloads.data.counts && !unknownWorkloadCounts.length ? `${workloadTotal} total` : "Count unavailable"}
               </span>
             }
           >
-            <div className="grid gap-2 border-b border-ink-700 p-3 sm:grid-cols-[minmax(0,1fr)_14rem]">
+            <div className="kubernetes-list-toolbar grid gap-2 border-b border-ink-700 p-3">
               <div className="relative min-w-0 flex-1">
                 <Search
                   size={14}
@@ -939,41 +1160,49 @@ function KubernetesDashboard() {
               </div>
               <label className="text-2xs text-ink-400">
                 <span className="sr-only">Workload namespace</span>
-                <input
-                  aria-label="Workload namespace"
-                  className="input h-full w-full"
-                  value={workloadNamespace === "All" ? "" : workloadNamespace}
-                  onChange={(event) => setWorkloadNamespace(event.target.value || "All")}
-                  placeholder="All namespaces"
-                />
+                <NamespaceSelect label="Workload namespace" value={workloadNamespace === "All" ? "" : workloadNamespace} onChange={(namespace) => setWorkloadNamespace(namespace || "All")} />
               </label>
             </div>
-            <KindTabs label="Workload kind" kinds={workloadKindOptions} counts={workloadsAccessDenied ? {} : workloadCounts} selected={workloadKind} onSelect={setWorkloadKind} />
-            {workloads.isPending && !workloads.data && (
+            <KindTabs label="Workload kind" kinds={workloadKindOptions} counts={workloadsAccessDenied ? {} : workloadCounts} allKnown={!unknownWorkloadCounts.length} selected={workloadKind} onSelect={setWorkloadKind} />
+            {workloadCursorExpired && <p role="status" className="px-4 py-2 text-xs text-sev-warning">This inventory page expired or its filters changed. Restart paging.<button type="button" className="ml-2 text-link" onClick={workloadPaging.resetPage}>Restart inventory paging</button></p>}
+            {workloads.data && workloads.isError && !workloadsAccessDenied && !workloadCursorExpired && <p role="status" className="px-4 py-2 text-xs text-sev-warning">Resource inventory refresh is unavailable. Showing the last authorized observation.</p>}
+            {(workloads.isPending || workloadWarming && !workloads.data) && (
               <div className="p-4">
                 <SkCard lines={4} />
               </div>
             )}
-            {(workloadsAccessDenied || workloads.isError && !workloads.data) && (
+            {workloads.data?.sync?.state === "syncing" && !health.firstReadyAt && (
+              <div className="p-3">
+                <KubernetesPreparingPanel progress={workloads.data.sync.progress} />
+              </div>
+            )}
+            {(workloadsAccessDenied || !workloads.data && !workloads.isPending && !workloadWarming && !workloadCursorExpired) && (
               <p role="status" className="p-4 text-sm text-sev-warning">
                 Resource inventory is unavailable.
+                {workloadRecoveryExhausted && <button type="button" className="ml-2 text-link" onClick={() => void workloads.refetch()}>Retry inventory</button>}
               </p>
             )}
-            {workloads.data && !workloadsAccessDenied && (
+            {/* The rows already in hand survive a background resync: once this
+                cluster has published, only a cluster that never has anything to
+                show is replaced by the preparing surface. */}
+            {workloads.data && (Boolean(health.firstReadyAt) || workloads.data.sync?.state !== "syncing") && !workloadsAccessDenied && (
                 <div className="overflow-hidden">
+                  <div
+                    role="list"
+                    className="max-h-[min(45vh,32rem)] divide-y divide-ink-700 overflow-y-auto"
+                  >
                   {visibleResources.length > 0 && (
-                    <div className="hidden grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_7rem_minmax(7rem,1fr)_1.5rem] gap-3 border-b border-ink-700 bg-ink-900/40 px-4 py-2 text-2xs font-medium uppercase text-ink-400 sm:grid">
+                    <div className="kubernetes-workload-head kubernetes-workload-shell sticky top-0 z-10 border-b border-ink-700 bg-surface-raised text-2xs font-medium uppercase text-ink-400">
+                    <div className="kubernetes-list-head px-4 py-2">
                       <span>Name</span>
                       <span>Namespace</span>
                       <span>Kind</span>
                       <span>Readiness / status</span>
                       <span className="sr-only">Select</span>
                     </div>
+                    <span aria-hidden="true" />
+                    </div>
                   )}
-                  <div
-                    role="list"
-                    className="max-h-[min(45vh,32rem)] divide-y divide-ink-700 overflow-y-auto"
-                  >
                     {visibleResources.map((item) => (
                       <ResourceRow
                         key={`${item.resource_id}:${item.namespace}:${item.name}`}
@@ -984,6 +1213,7 @@ function KubernetesDashboard() {
                           selected?.name === item.name
                         }
                         onSelect={() => selectResource(item)}
+                        onLogs={selectResource}
                       />
                     ))}
                   </div>
@@ -995,15 +1225,6 @@ function KubernetesDashboard() {
                   <CursorPagination state={workloadPaging} next={workloads.data?.next} />
                 </div>
               )}
-            {!workloadsAccessDenied && (workloads.data?.truncated ||
-            workloads.data?.partial_failures?.length) ? (
-              <p
-                role="status"
-                className="min-w-0 break-words border-t border-ink-700 px-4 py-2 text-xs text-sev-warning"
-              >
-                Inventory is bounded or partially available.
-              </p>
-            ) : null}
             <PartialFailuresDisclosure failures={workloadsAccessDenied ? undefined : workloads.data?.partial_failures} />
           </SectionFrame>
 
@@ -1032,6 +1253,7 @@ function KubernetesDashboard() {
               pagination={nodePodPaging}
               next={nodePods.data?.continue}
               onClose={() => setSelectedNode(null)}
+              onLogs={selectResource}
             />
           ) : (
             <>
@@ -1062,21 +1284,6 @@ function KubernetesDashboard() {
                   <CursorPagination state={nodePaging} next={nodes.data.continue} />
                 </div>
               )}
-              {!nodesAccessDenied && (nodes.data?.truncated ||
-                nodes.data?.partial_failures?.length) && (
-                <p
-                  role="status"
-                  className="min-w-0 break-words border-t border-ink-700 px-4 py-2 text-xs text-sev-warning"
-                >
-                  Node inventory is partial
-                  {nodes.data.partial_failures?.some(
-                    (failure) => failure.class === "forbidden",
-                  )
-                    ? " because nodes are forbidden"
-                    : ""}
-                  .
-                </p>
-              )}
               <PartialFailuresDisclosure failures={nodesAccessDenied ? undefined : asArray(nodes.data?.partial_failures)} />
             </>
           )}
@@ -1089,58 +1296,82 @@ function KubernetesDashboard() {
       </div>
 
       <PeekPanel
-        open={clusterQueriesEnabled && selected !== null}
+        open={clusterReachable && !authorityLost && selected !== null}
         onClose={closeResource}
         size="wide"
+        appearance="resource"
         expandable
-        footer={selected && (
-          <button type="button" className="btn btn-primary" onClick={() => {
+        headingLabel={selected ? `${selected.kind} ${selected.namespace ? `${selected.namespace}/` : ""}${selected.name}` : undefined}
+        headerActions={clusterQueriesEnabled && selected && (
+          <button type="button" aria-label="Investigate" title="Investigate" className="btn btn-primary" onClick={() => {
             if (!selected) return;
             const query = new URLSearchParams({ provider: "kubernetes", cluster: cluster ?? overview.data?.cluster_id ?? "", resource_id: selected.resource_id, name: selected.name, include_changes: "true" });
             if (selected.namespace) query.set("namespace", selected.namespace);
-            if (selected.uid) query.set("uid", selected.uid);
+            const uid = detail.data?.resource.uid ?? selected.uid;
+            if (uid) query.set("uid", uid);
             navigate(`/agent/chat?${query}`);
           }}>
-            <Activity size={14} aria-hidden="true" /> Investigate
+            <Activity size={14} aria-hidden="true" /><span className="hidden sm:inline">Investigate</span>
           </button>
         )}
         title={
-          selected
-            ? `${selected.kind} ${selected.namespace ? `${selected.namespace}/` : ""}${selected.name}`
+          selected && clusterQueriesEnabled
+            ? <ResourceHeader resource={!detail.isError && detail.data?.resource || selected} workload={!workloadDetail.isError ? workloadDetail.data : undefined} />
             : "Resource detail"
         }
       >
-        {clusterQueriesEnabled && selected && <div className="space-y-4">
-          <div role="tablist" aria-label="Resource detail views" className="flex gap-1 overflow-x-auto border-b border-ink-700" onKeyDown={(event) => {
+        {!clusterQueriesEnabled && !syncReport.isPending && selected && <div className="p-3"><KubernetesSyncHealthSurface
+          health={health}
+          onRetry={refreshAll}
+          retrying={overview.isRefetching}
+          dataOnScreen={dataOnScreen}
+          cluster={clusters.find((entry) => entry.id === cluster)?.display_name || cluster || overview.data?.cluster_id}
+        /></div>}
+        {clusterQueriesEnabled && selected && <div className="resource-detail-content" data-workload={["Deployment", "StatefulSet"].includes(selected.kind)}>
+          <div className="resource-navigation">
+          <div role="tablist" aria-label="Resource detail views" className="resource-tabs flex min-w-0 gap-0 overflow-x-auto border-b border-ink-700" onKeyDown={(event) => {
             if (!["ArrowRight", "ArrowLeft", "Home", "End"].includes(event.key)) return;
             event.preventDefault();
             const focused = event.target instanceof HTMLElement ? event.target.closest('[role="tab"]')?.id : undefined;
-            const current = visibleDrawerTabs.findIndex((item) => focused ? focused === `kubernetes-drawer-tab-${item.id}` : item.id === drawerTab);
+            const keyboardTabs = window.matchMedia?.("(max-width: 639px)").matches && ["Deployment", "StatefulSet"].includes(selected.kind) ? visibleDrawerTabs.slice(0, 3) : visibleDrawerTabs;
+            const current = keyboardTabs.findIndex((item) => focused ? focused === `kubernetes-drawer-tab-${item.id}` : item.id === drawerTab);
             const offset = event.key === "ArrowRight" ? 1 : -1;
-            const next = visibleDrawerTabs[event.key === "Home" ? 0 : event.key === "End" ? visibleDrawerTabs.length - 1 : (current + offset + visibleDrawerTabs.length) % visibleDrawerTabs.length];
+            const next = keyboardTabs[event.key === "Home" ? 0 : event.key === "End" ? keyboardTabs.length - 1 : (current + offset + keyboardTabs.length) % keyboardTabs.length];
             selectDrawerTab(next.id);
             window.requestAnimationFrame(() => document.getElementById(`kubernetes-drawer-tab-${next.id}`)?.focus());
           }}>
-            {visibleDrawerTabs.map((item) => <button type="button" id={`kubernetes-drawer-tab-${item.id}`} role="tab" aria-controls="kubernetes-drawer-panel" aria-selected={drawerTab === item.id} tabIndex={drawerTab === item.id ? 0 : -1} onClick={() => selectDrawerTab(item.id)} className={`shrink-0 border-b-2 px-2.5 py-2 text-xs ${drawerTab === item.id ? "border-accent text-ink-50" : "border-transparent text-ink-300 hover:text-ink-100"}`} key={item.id}>{item.label}</button>)}
+            {visibleDrawerTabs.map((item) => <button type="button" id={`kubernetes-drawer-tab-${item.id}`} role="tab" aria-controls="kubernetes-drawer-panel" aria-selected={drawerTab === item.id} tabIndex={drawerTab === item.id ? 0 : -1} onClick={() => selectDrawerTab(item.id)} className={`min-w-0 border-b-2 px-2 py-2 text-xs sm:shrink-0 sm:px-2.5 ${drawerTab === item.id ? "border-accent text-ink-50" : "border-transparent text-ink-300 hover:text-ink-100"}`} key={item.id}>{item.label}</button>)}
           </div>
-          <div role="tabpanel" id="kubernetes-drawer-panel" aria-labelledby={`kubernetes-drawer-tab-${drawerTab}`}>
-          {detail.isPending && <SkCard lines={5} />}
+          {["Deployment", "StatefulSet"].includes(selected.kind) && <details className="resource-more-tabs"><summary aria-label="More resource tabs" aria-haspopup="menu" className={["yaml", "related", "timeline"].includes(drawerTab) ? "text-link" : ""}>More tabs <ChevronDown size={12} aria-hidden="true" /></summary><div role="menu" aria-label="More resource views" onKeyDown={(event) => {
+            if (event.key === "Escape") { event.preventDefault(); const details = event.currentTarget.closest("details"); details?.removeAttribute("open"); details?.querySelector("summary")?.focus(); return; }
+            if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+            event.preventDefault();
+            const items = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
+            const index = items.findIndex((item) => item === document.activeElement);
+            const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1 : (index + (event.key === "ArrowUp" ? -1 : 1) + items.length) % items.length;
+            items[next]?.focus();
+          }}>{visibleDrawerTabs.slice(3).map((item) => <button type="button" role="menuitem" key={item.id} onClick={(event) => { selectDrawerTab(item.id); const details = event.currentTarget.closest("details"); details?.removeAttribute("open"); details?.querySelector("summary")?.focus(); }}>{item.label}</button>)}</div></details>}
+          </div>
+          <div role="tabpanel" className="resource-tabpanel" data-view={drawerTab} id="kubernetes-drawer-panel" aria-labelledby={`kubernetes-drawer-tab-${drawerTab}`}>
+          {(detail.isPending || (workloadDetailEnabled && workloadDetail.isPending)) && <ResourcePreparing resource={selected} readingRelated={!detail.isPending} />}
           {detail.isError && <RetryableError error={detail.error} onRetry={() => detail.refetch()} retrying={detail.isRefetching} context="Couldn't load resource detail" />}
-          {detail.data && drawerTab === "overview" && <>
-            <ResourceDetail resource={detail.data.resource} related={detail.data.related_resources} eventCount={detail.data.events?.length ?? 0} workload={workloadDetail.data} />
-            {workloadDetail.data && <><LiveMetricsSection samples={liveMetrics}/><WorkloadSnapshot workload={workloadDetail.data} metricsStatus={overview.data?.metrics_status}/></>}
+          {detail.data && !detail.isError && <>
+            <div hidden={drawerTab !== "overview"} className="resource-overview space-y-4">
+              <ResourceMetrics resource={detail.data.resource} workload={workloadDetail.isError ? undefined : workloadDetail.data} liveSamples={liveMetrics} onCrash={openCrashLogs} />
+              <ResourceFacts resource={detail.data.resource} workload={workloadDetail.isError ? undefined : workloadDetail.data} onOpen={selectResource} />
+            </div>
+            {drawerTab === "events" && <ResourceEvents events={detail.data.events ?? []} />}
+            {drawerTab === "yaml" && <ResourceYaml resource={detail.data.resource} />}
+            {drawerTab === "related" && <ResourceRelations resource={detail.data.resource} related={detail.data.related_resources} onOpen={selectResource} />}
+            {drawerTab === "timeline" && <ResourceTimeline resource={detail.data.resource} onCrash={openCrashLogs} />}
           </>}
-          {drawerTab === "events" && <DrawerEvents events={detail.data?.events ?? []} loading={detail.isPending} />}
-          {drawerTab === "logs" && selected.kind === "Pod" && detail.data && !detail.isError && <PodLogViewer key={`${selected.namespace}/${selected.name}`} resource={detail.data.resource} />}
-          {drawerTab === "yaml" && detail.data && <section aria-label="Projected YAML"><p className="mb-2 text-2xs uppercase text-ink-400">Projected view, read-only</p><pre className="max-h-[65vh] overflow-auto whitespace-pre-wrap break-words rounded-control border border-ink-700 bg-ink-950 p-3 font-mono text-xs leading-5 text-ink-200">{projectedResourceYaml(detail.data.resource)}</pre></section>}
-          {drawerTab === "related" && detail.data && <ResourceRelated related={detail.data.related_resources} />}
-          {drawerTab === "metrics" && (workloadDetail.data ? <><LiveMetricsSection samples={liveMetrics}/><WorkloadSnapshot workload={workloadDetail.data} metricsStatus={overview.data?.metrics_status}/></> : <p role="status" className="text-sm text-ink-400">Metrics snapshots are not available for this resource kind.</p>)}
-          {drawerTab === "diagnosis" && <DiagnosisPanel data={diagnosis.data} pending={diagnosis.isPending} failed={diagnosis.isError} supported={workloadKinds.has(selected.kind)} onSelectResource={selectResource} />}
-          {drawerTab === "timeline" && <DrawerTimelinePanel data={drawerChanges.data} pending={drawerChanges.isPending} failed={drawerChanges.isError} />}
+          {/* Logs read straight from the list row, so the tab paints without
+              waiting for the describe call to finish. */}
+          {canStreamLogs(selected) ? <div hidden={drawerTab !== "overview" && drawerTab !== "logs"} className="resource-log-slot" data-full={drawerTab === "logs"}><PodLogViewer key={`${cluster}:${selected.resource_id}/${selected.namespace}/${selected.name}/${selected.uid ?? ""}`} resource={logViewResource(selected, detail.data?.resource)} compact={drawerTab !== "logs"} onOpenFull={() => selectDrawerTab("logs")} previousRequest={previousLogRequest} /></div> : drawerTab === "logs" && <p className="text-xs text-ink-400">Live logs are available for Pods, Deployments and StatefulSets.</p>}
           </div>
         </div>}
       </PeekPanel>
-      {paletteOpen && <CommandPalette
+      {clusterQueriesEnabled && paletteOpen && <CommandPalette
         inputRef={paletteInputRef}
         query={paletteQuery}
         onQueryChange={setPaletteQuery}
@@ -1154,6 +1385,8 @@ function KubernetesDashboard() {
         onClose={() => setPaletteOpen(false)}
       />}
     </main>
+    </CrashLogNavigationContext.Provider>
+    </KubernetesFirstReadyContext.Provider>
   );
 }
 
@@ -1163,7 +1396,6 @@ function CommandPalette({
   onQueryChange,
   results,
   loading,
-  partial,
   recent,
   onRecent,
   onSelectResource,
@@ -1192,53 +1424,11 @@ function CommandPalette({
         {loading && <p role="status" className="p-4 text-xs text-ink-400">Searching discovered resources.</p>}
         {results.map((resource) => <button type="button" role="option" aria-selected="false" className="flex w-full items-center justify-between gap-3 border-b border-ink-700 px-4 py-3 text-left hover:bg-ink-800" onClick={() => onSelectResource(resource)} key={`${resource.resource_id}:${resource.namespace}:${resource.name}`}><span className="min-w-0"><span className="block truncate text-sm text-ink-100">{resource.name}</span><span className="block truncate text-2xs text-ink-400">{resource.kind} {resource.namespace || "Cluster scope"}</span></span><span className="pill">Open</span></button>)}
         {query.trim() && !loading && results.length === 0 && <p role="status" className="p-4 text-xs text-ink-400">No matching resources found.</p>}
-        {partial && <p role="status" className="border-t border-ink-700 px-4 py-2 text-2xs text-sev-warning">Search results are bounded or partial.</p>}
       </div>
       <p className="border-t border-ink-700 px-4 py-2 text-2xs text-ink-400">Search uses projected names and metadata only.</p>
     </section>
   </div>;
 }
-
-  function DrawerEvents({ events, loading }: { events: KubernetesResource[]; loading: boolean }) {
-    if (loading) return <p role="status" className="text-xs text-ink-400">Loading object-scoped events.</p>;
-    if (events.length === 0) return <p role="status" className="text-xs text-ink-400">No object-scoped events were returned.</p>;
-    return <section aria-label="Object-scoped events" className="divide-y divide-ink-700">{events.map((event) => <article className="py-3" key={`${event.uid ?? event.name}:${event.name}`}><h3 className="text-xs font-medium text-ink-100">{String(event.summary?.reason ?? event.name)}</h3><p className="mt-1 break-words text-xs leading-5 text-ink-300">{String(event.summary?.message ?? "Event message unavailable")}</p><p className="mt-1 text-2xs text-ink-400">{event.summary?.count ? `Count ${String(event.summary.count)}; ` : ""}{String(event.summary?.lastTimestamp ?? "Time unavailable")}</p></article>)}</section>;
-  }
-
-  function ResourceRelated({ related }: { related?: Array<{ resource_id?: string; kind: string; namespace?: string; name: string }> | null }) {
-    const items = asArray(related);
-    return <section aria-label="Related resources"><h3 className="text-xs font-semibold text-ink-100">Projected relationships</h3>{items.length === 0 ? <p role="status" className="mt-3 text-xs text-ink-400">No related resource references were projected.</p> : <div className="mt-3 divide-y divide-ink-700">{items.map((item) => <div className="flex min-w-0 items-center justify-between gap-3 py-3" key={`${item.resource_id}:${item.namespace}:${item.kind}:${item.name}`}><span className="min-w-0"><span className="block truncate text-xs text-ink-100">{item.name}</span><span className="block truncate text-2xs text-ink-400">{item.namespace || "Cluster scope"}</span></span><span className="pill">{item.kind}</span></div>)}</div>}</section>;
-  }
-
-  function DiagnosisPanel({ data, pending, failed, supported, onSelectResource }: { data?: KubernetesDiagnosis; pending: boolean; failed: boolean; supported: boolean; onSelectResource: (resource: KubernetesResource, drawerTab?: "timeline") => void }) {
-    if (!supported) return <DrawerUnavailable title="Diagnosis" contract="GET /api/admin/kubernetes/diagnose/:resourceId/:name (workload kinds only)" />;
-    if (pending) return <p role="status" className="text-xs text-ink-400">Loading diagnosis evidence.</p>;
-    if (failed) return <p role="status" className="text-xs text-sev-warning">Diagnosis evidence is unavailable.</p>;
-    if (!data) return <p role="status" className="text-xs text-ink-400">No diagnosis evidence was returned.</p>;
-    return <section aria-label="Diagnosis evidence" className="space-y-4">
-      <p className="text-xs text-ink-300">Evidence only: {data.sync.state}{data.sync.partial ? ", partial" : ""}</p>
-      <dl className="grid grid-cols-2 gap-3"><PeekField label="Workload">{data.workload.kind} {data.workload.name}</PeekField><PeekField label="Ready">{data.workload.ready ?? "Unavailable"} / {data.workload.desired ?? "Unavailable"}</PeekField><PeekField label="Generation">{data.workload.generation ?? "Unavailable"}</PeekField><PeekField label="Observed generation">{data.workload.observed_generation ?? "Unavailable"}</PeekField></dl>
-      <section aria-label="Diagnosis change citations"><div className="flex items-center justify-between gap-3"><h3 className="text-xs font-semibold text-ink-100">Recent changes (1h)</h3><button type="button" className="btn" onClick={() => onSelectResource({ resource_id: data.workload.resource_id, kind: data.workload.kind, namespace: data.workload.namespace, name: data.workload.name }, "timeline")}>Open timeline</button></div>{data.changes.length === 0 ? <p className="mt-2 text-xs text-ink-400">No projected changes were recorded for this workload.</p> : <ol className="mt-2 divide-y divide-ink-700">{data.changes.map((change) => <li key={change.id}><button type="button" className="flex w-full items-center justify-between gap-3 py-2 text-left hover:bg-ink-800/50" onClick={() => onSelectResource({ resource_id: data.workload.resource_id, kind: data.workload.kind, namespace: data.workload.namespace, name: data.workload.name }, "timeline")}><span className="min-w-0"><span className="block truncate text-xs text-ink-100">{change.type.replaceAll("_", " ")}</span><span className="block truncate text-2xs text-ink-400">{change.fields?.map((field) => field.path).join(", ") || "Object changed"}</span></span><time className="shrink-0 text-2xs text-ink-400">{new Date(change.at).toLocaleString()}</time></button></li>)}</ol>}</section>
-      <section aria-label="Diagnosis neighborhood citations"><h3 className="text-xs font-semibold text-ink-100">Related resources</h3>{data.neighborhood.nodes.filter((node) => node.kind !== data.workload.kind || node.namespace !== data.workload.namespace || node.name !== data.workload.name).length === 0 ? <p className="mt-2 text-xs text-ink-400">No adjacent resources were projected.</p> : <ul className="mt-2 divide-y divide-ink-700">{data.neighborhood.nodes.filter((node) => node.kind !== data.workload.kind || node.namespace !== data.workload.namespace || node.name !== data.workload.name).map((node) => {
-        const resource_id = ({ Pod: "core~v1~pods", Node: "core~v1~nodes", Namespace: "core~v1~namespaces", Service: "core~v1~services", ConfigMap: "core~v1~configmaps", Secret: "core~v1~secrets", PersistentVolumeClaim: "core~v1~persistentvolumeclaims", Deployment: "apps~v1~deployments", ReplicaSet: "apps~v1~replicasets", StatefulSet: "apps~v1~statefulsets", DaemonSet: "apps~v1~daemonsets", Job: "batch~v1~jobs", CronJob: "batch~v1~cronjobs", Ingress: "networking.k8s.io~v1~ingresses", HorizontalPodAutoscaler: "autoscaling~v2~horizontalpodautoscalers", HTTPRoute: "gateway.networking.k8s.io~v1~httproutes", Gateway: "gateway.networking.k8s.io~v1~gateways" } as Record<string, string>)[node.kind];
-        return <li key={node.id}><button type="button" disabled={!resource_id} className="flex w-full items-center justify-between gap-3 py-2 text-left hover:bg-ink-800/50 disabled:cursor-default" onClick={() => resource_id && onSelectResource({ resource_id, kind: node.kind, namespace: node.namespace, name: node.name })}><span className="min-w-0"><span className="block truncate text-xs text-ink-100">{node.namespace ? `${node.namespace}/` : ""}{node.name}</span><span className="block text-2xs text-ink-400">{node.kind}</span></span><span className="text-2xs text-link">Open resource</span></button></li>;
-      })}</ul>}{Object.values(data.neighborhood.omitted).some((count) => count > 0) && <p role="status" className="mt-2 text-2xs text-sev-warning">The neighborhood response omitted projected resources.</p>}</section>
-      {data.warning_events?.length ? <div><h3 className="text-xs font-semibold text-ink-100">Warning events</h3><ul className="mt-2 divide-y divide-ink-700">{data.warning_events.map((event) => <li className="py-2 text-xs" key={`${event.uid}:${event.name}`}><span className="font-medium text-ink-100">{String(event.summary?.reason ?? event.name)}</span><span className="ml-2 text-ink-400">{String(event.summary?.count ?? 1)} occurrences</span></li>)}</ul></div> : <p className="text-xs text-ink-400">No warning events were returned.</p>}
-      {data.worst_pod_logs && <div><h3 className="text-xs font-semibold text-ink-100">Scrubbed pod log evidence for {data.worst_pod_logs.pod}</h3><pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap break-words border border-ink-700 bg-ink-950 p-3 font-mono text-2xs leading-5 text-ink-200">{data.worst_pod_logs.text}</pre></div>}
-      {(data.omitted_categories?.length || data.partial_failures?.length || data.truncated) ? <p role="status" className="text-xs text-sev-warning">Partial evidence: {[...asArray(data.omitted_categories), ...asArray(data.partial_failures).map((item) => item.resource_id ? `${item.resource_id} (${item.class})` : item.class)].join(", ") || "response truncated"}</p> : null}
-    </section>;
-  }
-
-  function DrawerUnavailable({ title, contract }: { title: string; contract: string }) {
-    return <section aria-label={`${title} unavailable`} className="space-y-2"><h3 className="text-sm font-semibold text-ink-100">{title}</h3><p role="status" className="text-xs text-ink-400">This view is unavailable until its backend contract is registered.</p><p className="break-words font-mono text-2xs text-ink-500">{contract}</p></section>;
-  }
-
-  function DrawerTimelinePanel({ data, pending, failed }: { data?: KubernetesChangesPage; pending: boolean; failed: boolean }) {
-    if (pending) return <p role="status" className="text-xs text-ink-400">Loading resource change history.</p>;
-    if (failed) return <p role="status" className="text-xs text-sev-warning">Resource change history is unavailable.</p>;
-    if (!data || data.items.length === 0) return <p role="status" className="text-xs text-ink-400">No projected changes were recorded for this resource.</p>;
-    return <section aria-label="Resource change history" className="space-y-3"><ol className="divide-y divide-ink-700">{data.items.map((change) => <li className="py-3" key={change.id}><div className="flex flex-wrap items-center justify-between gap-2"><span className="pill pill-accent">{change.type.replaceAll("_", " ")}</span><time className="text-2xs text-ink-400">{new Date(change.at).toLocaleString()}</time></div>{change.fields?.map((field) => <p className="mt-2 break-words font-mono text-2xs text-ink-300" key={`${change.id}:${field.path}`}>{field.path}: {field.from || "∅"} → {field.to || "∅"}</p>)}</li>)}</ol>{data.gaps?.length ? <p role="status" className="text-xs text-sev-warning">History has {data.gaps.length} recorded gap(s).</p> : null}</section>;
-  }
 
   function SectionFrame({
   title,
@@ -1252,7 +1442,7 @@ function CommandPalette({
   children: ReactNode;
 }) {
   return (
-    <section className="rise-in card min-w-0 overflow-hidden" aria-label={title}>
+    <section className="rise-in card kubernetes-list-surface min-w-0 overflow-hidden" aria-label={title}>
       <header className="card-header min-w-0">
         <h2 className="card-title flex min-w-0 items-center gap-2">
           <span className="inline-flex size-7 shrink-0 items-center justify-center rounded-control bg-accent/10 text-link [&>svg]:size-3.5">
@@ -1273,12 +1463,14 @@ function KindTabs({
   counts = {},
   selected,
   onSelect,
+  allKnown = true,
 }: {
   label: string;
   kinds: string[];
   counts?: Record<string, number>;
   selected: string;
   onSelect: (kind: string) => void;
+  allKnown?: boolean;
 }) {
   const options = ["All", ...kinds];
   return (
@@ -1315,7 +1507,7 @@ function KindTabs({
               key={kind}
             >
               {kind}
-              <span aria-hidden="true" className="ml-1 tabular-nums text-ink-400">{kind === "All" ? kinds.reduce((sum, item) => sum + (counts[item] ?? 0), 0) : counts[kind] ?? 0}</span>
+              {(kind === "All" ? allKnown && Object.keys(counts).length > 0 : counts[kind] !== undefined) && <span aria-hidden="true" className="ml-1 tabular-nums text-ink-400">{kind === "All" ? kinds.reduce((sum, item) => sum + (counts[item] ?? 0), 0) : counts[kind]}</span>}
             </button>
           );
         })}
@@ -1361,26 +1553,30 @@ function capacityPercent(
   return Number.isFinite(percent) ? percent : null;
 }
 
+const nodeAccessReason = "Needs node read access (list nodes)";
+
 function capacityMeters(
   resource: "CPU" | "Memory",
   usage: string | undefined,
   requested: string | undefined,
   allocatable: string | undefined,
+  allocatableReason?: string,
 ): CapacityMeterValue[] {
   const total = parseQuantity(allocatable);
   const allocatableMissing = total === null || total <= 0;
+  const noAllocatable = allocatableReason ?? "Needs allocatable capacity";
   return [
     {
       label: "In use",
       name: `${resource} in use`,
       percent: capacityPercent(usage, allocatable),
-      missing: allocatableMissing ? "Needs allocatable capacity" : "Needs usage metrics",
+      missing: allocatableMissing ? noAllocatable : "Needs usage metrics",
     },
     {
       label: "Reserved by requests",
       name: `${resource} reserved by requests`,
       percent: capacityPercent(requested, allocatable),
-      missing: allocatableMissing ? "Needs allocatable capacity" : "Needs pod requests",
+      missing: allocatableMissing ? noAllocatable : "Needs pod requests",
     },
   ];
 }
@@ -1429,6 +1625,7 @@ function CapacityMeter({ meter }: { meter: CapacityMeterValue }) {
 function ClusterHealthHeader({
   overview,
   broken,
+  countCapped,
   sync,
   onOpenIssues,
 }: {
@@ -1443,16 +1640,11 @@ function ClusterHealthHeader({
   };
   onOpenIssues: () => void;
   broken?: number;
+  countCapped?: boolean;
   sync?: { state: string; age_s: number; partial: boolean };
 }) {
-  const { cluster } = useKubernetesCluster();
-  const warnings: KubernetesWarning[] = failureWarnings(overview.partial_failures);
-  for (const category of [...new Set(overview.omitted_categories ?? [])].sort()) {
-    if (!overview.partial_failures?.some((failure) => failure.resource_id === category)) warnings.push({ id: `omitted:${category}`, content: `Coverage unavailable: ${category}.` });
-  }
-  if (overview.truncated) warnings.push({ id: "overview-cap", content: "Overview inventory is bounded; coverage is incomplete." });
-  const partial = overview.truncated || Boolean(warnings.length) || Boolean(sync?.partial);
-  const syncLabel = !partial && sync?.state === "ready" ? `Synced ${Math.round(sync.age_s)}s` : sync?.state === "ready" || sync?.state === "stale" ? `Snapshot ${Math.round(sync.age_s)}s ago` : "Sync unknown";
+  const partial = Boolean(failureWarnings(overview.partial_failures).length) || Boolean(sync?.partial);
+  const syncLabel = sync?.state === "failed" ? "Sync failed" : sync?.state === "degraded" ? "Sync degraded" : !isZeroTime(overview.observed_at) ? `Snapshot ${Math.max(0, Math.round((Date.now() - Date.parse(overview.observed_at)) / 1000))}s ago` : "Snapshot unavailable";
   const observed = Date.parse(overview.observed_at);
   return (
     <header className="relative grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2 px-3 py-2 sm:flex sm:flex-wrap sm:justify-between sm:px-4 sm:py-3">
@@ -1469,13 +1661,13 @@ function ClusterHealthHeader({
           </h2>
           <p className="mt-0.5 text-2xs text-ink-400">
             {Number.isFinite(observed)
-              ? `Snapshot ${new Date(observed).toLocaleTimeString([], { hour12: false })}`
+              ? isZeroTime(overview.observed_at) ? "Snapshot unavailable" : `Snapshot ${new Date(observed).toLocaleTimeString([], { hour12: false })}`
               : "Snapshot time not reported"}
           </p>
         </div>
       </div>
       <div className="grid grid-cols-[auto_auto] items-center gap-x-2 gap-y-1 sm:flex sm:flex-wrap sm:gap-2">
-      <button type="button" className={`pill ${broken ? "pill-bad" : ""}`} onClick={onOpenIssues}>{broken === undefined ? "Broken unknown" : `${broken} broken`}</button>
+      <button type="button" className={`pill ${broken ? "pill-bad" : ""}`} onClick={onOpenIssues}>{broken === undefined ? "Broken unknown" : `${historyCount(broken, countCapped)} broken`}</button>
       <button type="button" className="pill pill-warn col-start-1 row-start-2" onClick={onOpenIssues}>{overview.warnings} warnings</button>
       <button type="button" className="col-start-2 row-span-2 row-start-1 inline-flex size-8 items-center justify-center rounded-control hover:bg-ink-600 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent sm:btn sm:w-auto" aria-label="Review issues" title="Review issues" onClick={onOpenIssues}>
         <AlertTriangle size={13} aria-hidden="true" className="text-sev-warning" />
@@ -1483,7 +1675,6 @@ function ClusterHealthHeader({
         <ChevronRight size={13} aria-hidden="true" className="hidden sm:block" />
       </button>
       </div>
-      {warnings.length > 0 && <div className="col-span-2"><KubernetesWarnings warnings={warnings} scope={JSON.stringify([cluster])} /></div>}
     </header>
   );
 }
@@ -1494,12 +1685,14 @@ function CapacityPanel({
   values,
   meters,
   formatter,
+  unavailable,
 }: {
   icon: typeof Cpu;
   title: string;
   values: Array<[string, string | undefined]>;
   meters: CapacityMeterValue[];
   formatter: (value: string | undefined) => string;
+  unavailable?: Record<string, string>;
 }) {
   return (
     <section className="rise-in card relative overflow-hidden transition-colors duration-200 hover:border-ink-400/60">
@@ -1519,12 +1712,13 @@ function CapacityPanel({
       </div>
       <dl className="grid grid-cols-2 divide-x divide-y divide-ink-700 sm:grid-cols-4 sm:divide-y-0">
         {values.map(([label, value]) => {
-          const formatted = formatter(value);
+          const formatted = value === undefined && unavailable?.[label] ? unavailable[label] : formatter(value);
+          const missing = formatted === "Unavailable" || formatted === unavailable?.[label];
           return (
             <div className="min-w-0 p-3" key={label}>
               <dt className="text-2xs uppercase tracking-wider text-ink-400">{label}</dt>
               <dd
-                className={`mt-1 truncate text-sm font-semibold tabular-nums ${formatted === "Unavailable" ? "text-ink-400" : "text-ink-100"}`}
+                className={`mt-1 truncate text-sm font-semibold tabular-nums ${missing ? "text-ink-400" : "text-ink-100"}`}
                 title={formatted}
               >
                 {formatted}
@@ -1537,14 +1731,46 @@ function CapacityPanel({
   );
 }
 
+// The drawer's own waiting state: it names what is being read from the list row
+// instead of showing a bare skeleton, and only appears once the read has taken
+// long enough to be worth reporting.
+function ResourcePreparing({ resource, readingRelated }: { resource: KubernetesResource; readingRelated: boolean }) {
+  const [visible, setVisible] = useState(false);
+  const [seconds, setSeconds] = useState(0);
+  useEffect(() => {
+    const reveal = setTimeout(() => setVisible(true), 300);
+    const tick = setInterval(() => setSeconds((value) => value + 1), 1000);
+    return () => { clearTimeout(reveal); clearInterval(tick); };
+  }, []);
+  if (!visible) return null;
+  const step = readingRelated ? "Reading related resources" : "Reading resource";
+  return (
+    <section data-resource-preparing aria-label={`Preparing ${resource.kind} ${resource.name}`} className="card p-4">
+      <div className="flex min-w-0 items-center gap-3">
+        <Loader2 size={16} aria-hidden="true" className="shrink-0 animate-spin text-link motion-reduce:animate-none" />
+        <div className="min-w-0">
+          <p className="truncate text-sm font-medium text-ink-100" title={resource.name}>{resource.name}</p>
+          <p className="truncate text-2xs text-ink-400">{resource.kind}{resource.namespace ? ` in ${resource.namespace}` : ""}</p>
+        </div>
+      </div>
+      <p role="status" className="mt-3 flex flex-wrap items-center gap-x-2 text-xs text-ink-300">
+        <span>{step}</span>
+        {seconds >= 2 && <span className="tabular-nums text-ink-400">{seconds}s</span>}
+      </p>
+    </section>
+  );
+}
+
 function ResourceRow({
   item,
   selected,
   onSelect,
+  onLogs,
 }: {
   item: KubernetesResource;
   selected: boolean;
   onSelect: () => void;
+  onLogs?: (resource: KubernetesResource, tab: "logs") => void;
 }) {
   const condition = asArray(item.conditions).find(
     (entry) => entry.type === "Ready" || entry.status === "False",
@@ -1552,27 +1778,27 @@ function ResourceRow({
   const unhealthy = condition?.status === "False";
   const status = workloadStatus(item);
   return (
-    <div role="listitem">
+    <div role="listitem" className="kubernetes-workload-shell min-w-0 items-center">
       <button
         type="button"
         onClick={onSelect}
         aria-label={`Select ${item.kind} ${item.namespace ? `${item.namespace}/` : ""}${item.name}`}
-        className={`grid w-full grid-cols-[minmax(0,1fr)_auto] items-center gap-3 px-4 py-3 text-left hover:bg-ink-800/60 sm:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_7rem_minmax(7rem,1fr)_1.5rem] ${selected ? "bg-ink-800" : ""}`}
+        className={`kubernetes-list-row kubernetes-list-row--workload w-full min-w-0 flex-1 px-4 py-3 text-left hover:bg-ink-800/60 ${selected ? "bg-ink-800" : ""}`}
       >
         <div className="min-w-0">
           <span className="block truncate text-sm font-medium text-ink-50">
             {item.name}
           </span>
-          <p className="mt-1 truncate text-2xs text-ink-400 sm:hidden">
+          <p className="kubernetes-list-inline-meta mt-1 truncate text-2xs text-ink-400">
             {item.namespace || "cluster scope"}
           </p>
         </div>
-        <span className="hidden truncate text-xs text-ink-300 sm:block">
+        <span className="kubernetes-list-namespace truncate text-xs text-ink-300">
           {item.namespace || "cluster scope"}
         </span>
         <span className="pill w-fit">{item.kind}</span>
         <span
-          className={`col-span-2 flex min-w-0 items-center gap-1.5 text-xs sm:col-span-1 ${unhealthy ? "text-sev-warning" : "text-ink-300"}`}
+          className={`kubernetes-list-status flex min-w-0 items-center gap-1.5 text-xs ${unhealthy ? "text-sev-warning" : "text-ink-300"}`}
         >
           {unhealthy && (
             <AlertTriangle size={13} className="shrink-0" aria-hidden="true" />
@@ -1581,39 +1807,11 @@ function ResourceRow({
         </span>
         <ChevronRight
           size={14}
-          className="hidden text-ink-500 sm:block"
+          className="kubernetes-list-chevron text-ink-500"
           aria-hidden="true"
         />
       </button>
-    </div>
-  );
-}
-
-function OverviewWarningIndicator({ messages }: { messages: string[] }) {
-  return (
-    <div className="group relative">
-      <button
-        type="button"
-        aria-label={`${messages.length} Kubernetes overview ${messages.length === 1 ? "warning" : "warnings"}`}
-        aria-describedby="kubernetes-overview-warnings"
-        className="inline-flex size-9 items-center justify-center rounded-control text-sev-warning hover:bg-sev-warning/10 focus-visible:bg-sev-warning/10"
-      >
-        <AlertTriangle size={16} />
-      </button>
-      <div
-        id="kubernetes-overview-warnings"
-        role="tooltip"
-        className="pointer-events-none absolute right-0 top-full z-tooltip mt-1 hidden w-72 max-w-[calc(100vw-1rem)] border border-ink-600 bg-ink-900 p-3 text-xs text-ink-100 shadow-xl group-hover:block group-focus-within:block"
-      >
-        <p className="font-semibold text-sev-warning">Cluster visibility warning</p>
-        <ul className="mt-2 space-y-1.5">
-          {messages.map((message) => (
-            <li className="break-words" key={message}>
-              {message}
-            </li>
-          ))}
-        </ul>
-      </div>
+      <div className="flex min-w-0 justify-center">{onLogs && <ResourceLogsButton resource={item} onSelect={onLogs} />}</div>
     </div>
   );
 }
@@ -1678,7 +1876,7 @@ function NodeRow({
         type="button"
         aria-label={`View pods on ${node.name}`}
         onClick={onSelect}
-        className="grid w-full min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-3 px-4 py-3 text-left hover:bg-ink-800/60 sm:grid-cols-[minmax(0,1.4fr)_minmax(7rem,0.7fr)_minmax(8rem,1fr)_minmax(8rem,1fr)_1rem]"
+        className="kubernetes-list-row kubernetes-list-row--nodes w-full min-w-0 px-4 py-3 text-left hover:bg-ink-800/60"
       >
         <span
           className="truncate text-sm font-medium text-ink-50"
@@ -1695,21 +1893,21 @@ function NodeRow({
         >
           {status}
         </span>
-        <span className="hidden truncate text-xs text-ink-300 sm:block">
+        <span className="kubernetes-list-metric truncate text-xs text-ink-300">
           {formatCPU(
             typeof summary.allocatable_cpu === "string"
               ? summary.allocatable_cpu
               : undefined,
           )}
         </span>
-        <span className="hidden truncate text-xs text-ink-300 sm:block">
+        <span className="kubernetes-list-metric truncate text-xs text-ink-300">
           {formatMemory(
             typeof summary.allocatable_memory === "string"
               ? summary.allocatable_memory
               : undefined,
           )}
         </span>
-        <ChevronRight size={14} className="text-ink-500" aria-hidden="true" />
+        <ChevronRight size={14} className="kubernetes-list-chevron text-ink-500" aria-hidden="true" />
       </button>
     </div>
   );
@@ -1719,12 +1917,12 @@ function NodePods({
   node,
   isPending,
   isError,
-  truncated,
   partialFailures,
   items,
   pagination,
   next,
   onClose,
+  onLogs,
 }: {
   node: KubernetesResource;
   isPending: boolean;
@@ -1735,6 +1933,7 @@ function NodePods({
   pagination: CursorPaginationState;
   next?: string;
   onClose: () => void;
+  onLogs: (resource: KubernetesResource, tab: "logs") => void;
 }) {
   return (
     <div className="min-w-0">
@@ -1775,6 +1974,7 @@ function NodePods({
               <NodePodRow
                 pod={pod}
                 key={`${pod.namespace ?? ""}:${pod.name}`}
+                onLogs={onLogs}
               />
             ))}
           </div>
@@ -1784,24 +1984,12 @@ function NodePods({
           <CursorPagination state={pagination} next={next} />
         </>
       )}
-      {truncated || partialFailures?.length ? (
-        <p
-          role="status"
-          className="min-w-0 break-words border-t border-ink-700 px-4 py-2 text-xs text-sev-warning"
-        >
-          Scheduled pod inventory is partial
-          {partialFailures?.some((failure) => failure.class === "forbidden")
-            ? " because some pods are forbidden"
-            : ""}
-          .
-        </p>
-      ) : null}
       <PartialFailuresDisclosure failures={asArray(partialFailures)} />
     </div>
   );
 }
 
-function NodePodRow({ pod }: { pod: KubernetesResource }) {
+function NodePodRow({ pod, onLogs }: { pod: KubernetesResource; onLogs: (resource: KubernetesResource, tab: "logs") => void }) {
   const summary = pod.summary ?? {};
   const phase =
     typeof summary.phase === "string" ? summary.phase : workloadStatus(pod);
@@ -1812,25 +2000,27 @@ function NodePodRow({ pod }: { pod: KubernetesResource }) {
   return (
     <div
       role="listitem"
-      className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] gap-3 px-4 py-3 text-xs sm:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)_7rem_6rem]"
+      className="flex min-w-0 items-center"
     >
-      <span
-        className="truncate text-ink-300"
-        title={pod.namespace || "cluster scope"}
-      >
-        {pod.namespace || "cluster scope"}
-      </span>
-      <span className="truncate font-medium text-ink-100" title={pod.name}>
-        {pod.name}
-      </span>
-      <span className="text-ink-300">{phase}</span>
-      <span className="text-right tabular-nums text-ink-300">{restarts}</span>
+      <div className="kubernetes-list-row kubernetes-list-row--pods min-w-0 flex-1 px-4 py-3 text-xs">
+        <span
+          className="truncate text-ink-300"
+          title={pod.namespace || "cluster scope"}
+        >
+          {pod.namespace || "cluster scope"}
+        </span>
+        <span className="truncate font-medium text-ink-100" title={pod.name}>
+          {pod.name}
+        </span>
+        <span className="text-ink-300">{phase}</span>
+        <span className="text-right tabular-nums text-ink-300">{restarts}</span>
+      </div>
+      <div className="px-2"><ResourceLogsButton resource={pod} onSelect={onLogs} /></div>
     </div>
   );
 }
 
 type Workload = Awaited<ReturnType<typeof api.kubernetesWorkload>>;
-type WorkloadUsage = NonNullable<Workload["usage"]>[number];
 type LiveMetricSample = {
   observedAt: number;
   cpu: number | null;
@@ -1866,8 +2056,8 @@ function workloadMetricSamples(
     .flatMap((snapshot) => {
       let cpu = 0;
       let memory = 0;
-      let hasCPU = false;
-      let hasMemory = false;
+      let cpuSamples = 0;
+      let memorySamples = 0;
       const matchedPodNames = new Set<string>();
       for (const pod of snapshot.pods) {
         if (
@@ -1880,552 +2070,19 @@ function workloadMetricSamples(
         const podMemory = parseQuantity(pod.memory);
         if (podCPU !== null) {
           cpu += podCPU;
-          hasCPU = true;
+          cpuSamples++;
         }
         if (podMemory !== null) {
           memory += podMemory;
-          hasMemory = true;
+          memorySamples++;
         }
       }
       if (matchedPodNames.size !== podNames.size) return [];
       const sample = {
         observedAt: snapshot.observedAt,
-        cpu: hasCPU ? cpu : null,
-        memory: hasMemory ? memory : null,
+        cpu: cpuSamples === podNames.size ? cpu : null,
+        memory: memorySamples === podNames.size ? memory : null,
       };
       return sample.cpu !== null || sample.memory !== null ? [sample] : [];
     });
-}
-
-function metricPath(
-  samples: LiveMetricSample[],
-  field: "cpu" | "memory",
-  windowStart: number,
-  now: number,
-  maximum: number,
-): string {
-  const values = samples.map((sample) => sample[field]);
-  let previousIndex: number | null = null;
-  return values
-    .map((value, index) => {
-      if (value === null) {
-        previousIndex = null;
-        return "";
-      }
-      const x =
-        40 +
-        Math.max(
-          0,
-          Math.min(
-            1,
-            (samples[index].observedAt - windowStart) /
-              Math.max(1, now - windowStart),
-          ),
-        ) *
-          490;
-      const y = 120 - (value / maximum) * 95;
-      const contiguous =
-        previousIndex !== null &&
-        samples[index].observedAt - samples[previousIndex].observedAt <=
-          usageGapMilliseconds;
-      const command = contiguous ? "L" : "M";
-      previousIndex = index;
-      return `${command} ${x.toFixed(1)} ${y.toFixed(1)}`;
-    })
-    .filter(Boolean)
-    .join(" ");
-}
-
-function hasRenderableMetricPath(
-  samples: LiveMetricSample[],
-  field: "cpu" | "memory",
-): boolean {
-  return samples.some(
-    (sample, index) =>
-      index > 0 &&
-      sample[field] !== null &&
-      samples[index - 1][field] !== null &&
-      sample.observedAt - samples[index - 1].observedAt <=
-        usageGapMilliseconds,
-  );
-}
-
-function LiveMetricsChart({
-  samples,
-  field,
-}: {
-  samples: LiveMetricSample[];
-  field: "cpu" | "memory";
-}) {
-  const validSamples = samples.filter((sample) => sample[field] !== null);
-  const [activeObservedAt, setActiveObservedAt] = useState<number | null>(null);
-  const now = samples.at(-1)!.observedAt;
-  const windowStart = Math.max(
-    now - usageWindowMilliseconds,
-    samples[0].observedAt,
-  );
-  const maximum = Math.max(...validSamples.map((sample) => sample[field] ?? 0));
-  const scaleMaximum = Math.max(1, maximum);
-  const first = new Date(windowStart).toLocaleTimeString();
-  const last = new Date(now).toLocaleTimeString();
-  const span = now - windowStart;
-  const spanMinutes = Math.max(0, span / 60_000);
-  const title = field === "cpu" ? "CPU" : "Memory";
-  const formatter = field === "cpu" ? formatCPU : formatMemory;
-  const label =
-    span >= usageWindowMilliseconds
-      ? `Workload ${title} collected over the rolling 15-minute window`
-      : `Workload ${title} collected since ${first}`;
-  const activeIndex =
-    activeObservedAt === null
-      ? -1
-      : validSamples.findIndex(
-          (sample) => sample.observedAt === activeObservedAt,
-        );
-  const active = activeIndex < 0 ? null : validSamples[activeIndex];
-  const activeX =
-    active === null ? 40 : 40 +
-    Math.max(
-      0,
-      Math.min(
-        1,
-        (active.observedAt - windowStart) / Math.max(1, now - windowStart),
-      ),
-    ) *
-      490;
-  const activeValue = active?.[field] ?? null;
-  const activeY = activeValue === null ? 120 : 120 - (activeValue / scaleMaximum) * 95;
-  const setNearest = (clientX: number, currentTarget: SVGSVGElement) => {
-    const bounds = currentTarget.getBoundingClientRect();
-    const viewBoxX = (clientX - bounds.left) / Math.max(1, bounds.width) * 560;
-    const ratio = Math.max(0, Math.min(1, (viewBoxX - 40) / 490));
-    const targetTime = windowStart + ratio * (now - windowStart);
-    let nearest = 0;
-    for (let index = 1; index < validSamples.length; index++) {
-      if (Math.abs(validSamples[index].observedAt - targetTime) < Math.abs(validSamples[nearest].observedAt - targetTime)) nearest = index;
-    }
-    setActiveObservedAt(validSamples[nearest].observedAt);
-  };
-  const moveSelection = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight" && event.key !== "Home" && event.key !== "End") return;
-    event.preventDefault();
-    if (event.key === "Home") setActiveObservedAt(validSamples[0].observedAt);
-    else if (event.key === "End")
-      setActiveObservedAt(validSamples.at(-1)!.observedAt);
-    else {
-      const currentIndex = Math.max(0, activeIndex);
-      const nextIndex = Math.max(
-        0,
-        Math.min(
-          validSamples.length - 1,
-          currentIndex + (event.key === "ArrowRight" ? 1 : -1),
-        ),
-      );
-      setActiveObservedAt(validSamples[nextIndex].observedAt);
-    }
-  };
-  const activeDescription = active && activeValue !== null
-    ? `${new Date(active.observedAt).toLocaleTimeString()}: ${formatter(String(activeValue))}`
-    : "Use arrow keys or hover over the chart to inspect samples.";
-  return (
-    <section className="min-w-0" aria-label={`${title} usage chart`}>
-      <h4 className="text-2xs font-medium uppercase text-ink-400">{title}</h4>
-      <div className="mt-2 min-w-0 overflow-x-auto" tabIndex={0} onFocus={() => setActiveObservedAt((current) => current ?? validSamples.at(-1)!.observedAt)} onBlur={() => setActiveObservedAt(null)} onKeyDown={moveSelection} aria-label={`${label}. ${validSamples.length} samples over ${formatAmount(spanMinutes, 1)} minutes.`} aria-describedby={`live-${field}-metric-value`}>
-      <span id={`live-${field}-metric-value`} className="sr-only" aria-live="polite">{activeDescription}</span>
-      <svg
-        role="img"
-        aria-label={label}
-        viewBox="0 0 560 155"
-        className="h-auto min-w-[28rem] text-ink-400"
-        onPointerMove={(event: PointerEvent<SVGSVGElement>) => setNearest(event.clientX, event.currentTarget)}
-        onPointerLeave={() => setActiveObservedAt(null)}
-      >
-        <title>{label}</title>
-        <g stroke="currentColor" strokeOpacity="0.25">
-          <line x1="40" y1="25" x2="530" y2="25" />
-          <line x1="40" y1="72.5" x2="530" y2="72.5" />
-          <line x1="40" y1="120" x2="530" y2="120" />
-        </g>
-        <g fill="currentColor" fontSize="10">
-          <text x="40" y="145">
-            {first}
-          </text>
-          <text x="530" y="145" textAnchor="end">
-            Now: {last}
-          </text>
-          <text x="526" y="19" textAnchor="end">
-            {formatter(String(maximum))}
-          </text>
-        </g>
-        <path
-          data-series={field}
-          d={metricPath(samples, field, windowStart, now, scaleMaximum)}
-          fill="none"
-          stroke={field === "cpu" ? "rgb(56 189 248)" : "rgb(74 222 128)"}
-          strokeWidth="2"
-        />
-        {validSamples.map((sample) => {
-          const x =
-            40 +
-            Math.max(
-              0,
-              Math.min(
-                1,
-                (sample.observedAt - windowStart) /
-                  Math.max(1, now - windowStart),
-              ),
-            ) *
-              490;
-          return (
-            <g key={sample.observedAt}>
-              <circle cx={x} cy={120 - (sample[field]! / scaleMaximum) * 95} r="2.5" fill={field === "cpu" ? "rgb(56 189 248)" : "rgb(74 222 128)"} />
-            </g>
-          );
-        })}
-        {active && activeValue !== null && <><line data-testid={`${field}-crosshair`} x1={activeX} y1="25" x2={activeX} y2="120" stroke="currentColor" strokeDasharray="3 3" />
-        <circle data-testid={`${field}-active-point`} cx={activeX} cy={activeY} r="5" fill={field === "cpu" ? "rgb(56 189 248)" : "rgb(74 222 128)"} stroke="rgb(15 23 42)" strokeWidth="2" />
-        <g data-testid={`${field}-tooltip`}>
-          <rect x={Math.max(42, Math.min(390, activeX - 65))} y="2" width="138" height="20" rx="3" fill="rgb(15 23 42)" />
-          <text x={Math.max(48, Math.min(396, activeX - 59))} y="16" fill="rgb(226 232 240)" fontSize="10">{activeDescription}</text>
-        </g></>}
-      </svg>
-      </div>
-    </section>
-  );
-}
-
-function LiveMetricsSection({ samples }: { samples: LiveMetricSample[] }) {
-  return (
-    <section
-      className="mt-5 border-t border-ink-700 pt-4"
-      aria-label="Live workload metrics"
-    >
-      <h3 className="text-xs font-semibold text-ink-100">
-        Live workload usage
-      </h3>
-      <div className="mt-3 grid min-w-0 gap-5">
-        {(["cpu", "memory"] as const).map((field) => hasRenderableMetricPath(samples, field) ? <LiveMetricsChart samples={samples} field={field} key={field} /> : <section aria-label={`${field === "cpu" ? "CPU" : "Memory"} usage chart`} key={field}><h4 className="text-2xs font-medium uppercase text-ink-400">{field === "cpu" ? "CPU" : "Memory"}</h4><p role="status" className="mt-2 text-xs text-ink-400">Collecting 15-minute history.</p></section>)}
-      </div>
-    </section>
-  );
-}
-
-function metricMaximum(rows: WorkloadUsage[], field: "cpu" | "memory"): number {
-  return rows.reduce(
-    (maximum, row) => Math.max(maximum, parseQuantity(row[field]) ?? 0),
-    0,
-  );
-}
-
-function configuredLimit(
-  workload: Workload,
-  field: "cpu" | "memory",
-): number | null {
-  const containers = asArray(workload.containers);
-  if (containers.length === 0) return null;
-  const limits = containers.map((container) =>
-    parseQuantity(container.limits?.[field]),
-  );
-  if (limits.some((limit) => limit === null)) return null;
-  const total = limits.reduce<number>((sum, limit) => sum + (limit ?? 0), 0);
-  return total > 0 ? total : null;
-}
-
-function MetricBar({
-  row,
-  field,
-  maximum,
-}: {
-  row: WorkloadUsage;
-  field: "cpu" | "memory";
-  maximum: number;
-}) {
-  const amount = parseQuantity(row[field]);
-  const formatted =
-    field === "cpu" ? formatCPU(row.cpu) : formatMemory(row.memory);
-  const width =
-    amount !== null && maximum > 0
-      ? Math.max(0, Math.min(100, (amount / maximum) * 100))
-      : 0;
-  return (
-    <div className="grid grid-cols-[minmax(5rem,0.8fr)_minmax(6rem,1.5fr)_auto] items-center gap-2 py-1.5">
-      <span className="truncate text-xs text-ink-200" title={row.name}>
-        {row.name}
-      </span>
-      <div className="h-2 overflow-hidden rounded-control bg-ink-700">
-        {amount !== null && (
-          <div
-            role="progressbar"
-            aria-label={`${row.name} ${field} usage`}
-            aria-valuemin={0}
-            aria-valuemax={maximum}
-            aria-valuenow={Math.max(0, Math.min(amount, maximum))}
-            aria-valuetext={formatted}
-            className="h-full rounded-control bg-accent"
-            style={{ width: `${width}%` }}
-          />
-        )}
-      </div>
-      <span className="min-w-16 text-right text-2xs tabular-nums text-ink-300">
-        {formatted}
-      </span>
-    </div>
-  );
-}
-
-function WorkloadSnapshot({
-  workload,
-  metricsStatus,
-}: {
-  workload: Workload;
-  metricsStatus?: "available" | "stale" | "unavailable" | null;
-}) {
-  const usage = asArray(workload.usage);
-  const pods = asArray(workload.pods);
-  const resetKey = `${workload.kind}:${workload.namespace ?? ""}:${workload.name}`;
-  const usagePagination = usePagination(usage, {
-    pageSize: kubernetesPageSize,
-    resetKey,
-  });
-  const podPagination = usePagination(pods, {
-    pageSize: kubernetesPageSize,
-    resetKey,
-  });
-  const cpuLimit = configuredLimit(workload, "cpu");
-  const memoryLimit = configuredLimit(workload, "memory");
-  const cpuMaximum = cpuLimit ?? metricMaximum(usage, "cpu");
-  const memoryMaximum = memoryLimit ?? metricMaximum(usage, "memory");
-  const normalization = `CPU normalized ${cpuLimit === null ? "within this workload" : "against configured per-pod limits"}; memory normalized ${memoryLimit === null ? "within this workload" : "against configured per-pod limits"}.`;
-
-  return (
-    <div className="mt-5 space-y-5">
-      <section
-        className="border-t border-ink-700 pt-4"
-        aria-label={
-          usage.length > 0
-            ? `Current workload metrics snapshot. ${normalization}`
-            : "Current workload metrics snapshot"
-        }
-      >
-        <h3 className="text-xs font-semibold text-ink-100">
-          Current metrics snapshot
-        </h3>
-        {usage.length > 0 ? (
-          <div className="mt-3 grid gap-4 lg:grid-cols-2">
-            <div>
-              <h4 className="text-2xs font-medium uppercase text-ink-400">
-                CPU
-              </h4>
-              <div className="mt-1 divide-y divide-ink-700">
-                {usagePagination.pageItems.map((row) => (
-                  <MetricBar
-                    row={row}
-                    field="cpu"
-                    maximum={cpuMaximum}
-                    key={`cpu:${row.namespace}:${row.name}`}
-                  />
-                ))}
-              </div>
-            </div>
-            <div>
-              <h4 className="text-2xs font-medium uppercase text-ink-400">
-                Memory
-              </h4>
-              <div className="mt-1 divide-y divide-ink-700">
-                {usagePagination.pageItems.map((row) => (
-                  <MetricBar
-                    row={row}
-                    field="memory"
-                    maximum={memoryMaximum}
-                    key={`memory:${row.namespace}:${row.name}`}
-                  />
-                ))}
-              </div>
-            </div>
-          </div>
-        ) : (
-          <p role="status" className="mt-3 text-xs text-ink-400">
-            {metricsStatus === "available" || metricsStatus === "stale"
-              ? "No current pod samples for this workload."
-              : "Metrics API unavailable."}
-          </p>
-        )}
-        <Pagination state={usagePagination} />
-      </section>
-      {pods.length > 0 && (
-        <section
-          className="border-t border-ink-700 pt-4"
-          aria-label="Related pods"
-        >
-          <h3 className="text-xs font-semibold text-ink-100">Related pods</h3>
-          <div className="mt-3 overflow-x-auto" tabIndex={0}>
-            <div className="min-w-[28rem]">
-              <div className="grid grid-cols-[minmax(0,1.4fr)_minmax(5rem,0.7fr)_minmax(7rem,1fr)_5rem] gap-3 border-b border-ink-700 pb-2 text-2xs font-medium uppercase text-ink-400">
-                <span>Pod</span>
-                <span>Status</span>
-                <span>Node</span>
-                <span className="text-right">Restarts</span>
-              </div>
-              <div className="divide-y divide-ink-700">
-                {podPagination.pageItems.map((pod) => (
-                  <div
-                    className="grid grid-cols-[minmax(0,1.4fr)_minmax(5rem,0.7fr)_minmax(7rem,1fr)_5rem] gap-3 py-2 text-xs"
-                    key={pod.name}
-                  >
-                    <span
-                      className="truncate font-medium text-ink-100"
-                      title={pod.name}
-                    >
-                      {pod.name}
-                    </span>
-                    <span className="truncate text-ink-300">
-                      {pod.phase || "Unknown"}
-                    </span>
-                    <span className="truncate text-ink-300" title={pod.node}>
-                      {pod.node || "Unassigned"}
-                    </span>
-                    <span className="text-right tabular-nums text-ink-300">
-                      {pod.restart_count}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            </div>
-          </div>
-          <Pagination state={podPagination} />
-        </section>
-      )}
-    </div>
-  );
-}
-
-const workloadSummaryKeys = new Set([
-  "desired",
-  "ready",
-  "available",
-  "unavailable",
-  "updatestrategy",
-  "generation",
-]);
-
-function ResourceDetail({
-  resource,
-  related,
-  eventCount,
-  workload,
-}: {
-  resource: KubernetesResource;
-  related?: Array<{
-    resource_id?: string;
-    kind: string;
-    namespace?: string;
-    name: string;
-  }> | null;
-  eventCount: number;
-  workload?: Awaited<ReturnType<typeof api.kubernetesWorkload>>;
-}) {
-  const summary = Object.entries(resource.summary ?? {}).filter(
-    ([key, value]) =>
-      (value === null ||
-        ["string", "number", "boolean"].includes(typeof value)) &&
-      (!workload ||
-        !workloadSummaryKeys.has(key.replaceAll("_", "").toLowerCase())),
-  );
-  return (
-    <div className="space-y-5">
-      <dl className="grid grid-cols-2 gap-3">
-        <PeekField label="Kind">{resource.kind}</PeekField>
-        <PeekField label="Namespace">
-          {resource.namespace || "Cluster scope"}
-        </PeekField>
-        <PeekField label="API version">
-          {resource.api_version || "Unavailable"}
-        </PeekField>
-        <PeekField label="Events">{eventCount}</PeekField>
-      </dl>
-      {workload && (
-        <section className="border-y border-ink-700 py-4">
-          <h3 className="text-xs font-semibold text-ink-100">
-            Workload status
-          </h3>
-          <dl className="mt-3 grid grid-cols-2 gap-3">
-            <PeekField label="Desired">{workload.desired ?? "n/a"}</PeekField>
-            <PeekField label="Ready">{workload.ready ?? "n/a"}</PeekField>
-            <PeekField label="Available">
-              {workload.available ?? "n/a"}
-            </PeekField>
-            <PeekField label="Unavailable">
-              {workload.unavailable ?? "n/a"}
-            </PeekField>
-            <PeekField label="Strategy">
-              {workload.update_strategy ?? "n/a"}
-            </PeekField>
-            <PeekField label="Generation">
-              {workload.generation ?? "n/a"}
-            </PeekField>
-          </dl>
-        </section>
-      )}
-      {summary.length > 0 && (
-        <section>
-          <h3 className="text-xs font-semibold text-ink-100">Information</h3>
-          <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-3">
-            {summary.map(([key, value]) => (
-              <PeekField label={readable(key)} key={key}>
-                {value === null ? "n/a" : String(value)}
-              </PeekField>
-            ))}
-          </dl>
-        </section>
-      )}
-      {asArray(resource.conditions).length > 0 && (
-        <section className="border-t border-ink-700 pt-4">
-          <h3 className="text-xs font-semibold text-ink-100">Conditions</h3>
-          <div className="mt-2 divide-y divide-ink-700">
-            {asArray(resource.conditions).map((condition) => (
-              <div
-                className="flex items-center justify-between gap-3 py-2 text-xs"
-                key={condition.type}
-              >
-                <span className="text-ink-200">{condition.type}</span>
-                <span
-                  className={
-                    condition.status === "True"
-                      ? "text-sev-ok"
-                      : "text-sev-warning"
-                  }
-                >
-                  {condition.status}
-                  {condition.reason ? `: ${condition.reason}` : ""}
-                </span>
-              </div>
-            ))}
-          </div>
-        </section>
-      )}
-      {asArray(related).length > 0 && (
-        <section className="border-t border-ink-700 pt-4">
-          <h3 className="text-xs font-semibold text-ink-100">
-            Related resources
-          </h3>
-          <div className="mt-2 space-y-2">
-            {asArray(related).map((item) => (
-              <div
-                className="flex items-center justify-between gap-3 text-xs"
-                key={`${item.resource_id}:${item.namespace}:${item.name}`}
-              >
-                <span className="truncate text-ink-200">{item.name}</span>
-                <span className="pill">{item.kind}</span>
-              </div>
-            ))}
-          </div>
-        </section>
-      )}
-      {resource.projection_truncated?.length ? (
-        <p role="status" className="text-xs text-sev-warning">
-          Projection truncated: {resource.projection_truncated.join(", ")}
-        </p>
-      ) : null}
-    </div>
-  );
 }

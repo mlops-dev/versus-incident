@@ -7,11 +7,139 @@ import (
 	"testing"
 	"time"
 
+	"github.com/VersusControl/versus-incident/pkg/kubernetes/breaklogs"
 	kubebreaks "github.com/VersusControl/versus-incident/pkg/kubernetes/breaks"
 	kubechanges "github.com/VersusControl/versus-incident/pkg/kubernetes/changes"
 	kubegraph "github.com/VersusControl/versus-incident/pkg/kubernetes/graph"
 	kubeindex "github.com/VersusControl/versus-incident/pkg/kubernetes/index"
 )
+
+func TestPodDetailsProjectOnlyValidAddressAndQoS(t *testing.T) {
+	service := NewService(nil, Scope{}, 0)
+	for _, test := range []struct{ ip, qos, wantIP, wantQoS string }{
+		{"10.0.0.1", "Burstable", "10.0.0.1", "Burstable"},
+		{"2001:db8::1", "Guaranteed", "2001:db8::1", "Guaranteed"},
+		{"not-an-address-secret", "secret", "", ""},
+		{"fe80::1%eth0", "BestEffort", "", "BestEffort"},
+	} {
+		summary := service.projectResource(ResourceDefinition{Kind: "Pod"}, map[string]any{"kind": "Pod", "metadata": map[string]any{"name": "api"}, "status": map[string]any{"podIP": test.ip, "qosClass": test.qos}}).Summary
+		if summaryString(summary, "pod_ip") != test.wantIP || summaryString(summary, "qos_class") != test.wantQoS {
+			t.Fatalf("unsafe Pod details: %+v", summary)
+		}
+	}
+}
+
+func TestRunningTimestampAndFullLogContainerCatalog(t *testing.T) {
+	started := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	service := NewService(nil, Scope{}, 0)
+	containers := []any{}
+	statuses := []any{}
+	for i := 0; i < 12; i++ {
+		name := "app-" + strconv.Itoa(i)
+		containers = append(containers, map[string]any{"name": name})
+		statuses = append(statuses, map[string]any{"name": name, "state": map[string]any{"running": map[string]any{"startedAt": started.Format(time.RFC3339Nano)}}})
+	}
+
+	raw := map[string]any{"kind": "Pod", "metadata": map[string]any{"name": "api", "uid": "pod", "annotations": map[string]any{"kubectl.kubernetes.io/default-container": "app-10"}}, "spec": map[string]any{"containers": containers}, "status": map[string]any{"containerStatuses": statuses}}
+	projected := service.projectResource(ResourceDefinition{Kind: "Pod"}, raw)
+	record := indexRecord(projected)
+	if len(record.Containers) != 8 || len(record.LogContainers) != 12 || record.MainContainer != "app-10" || !record.LogContainers[10].StartedAt.Equal(started) {
+		t.Fatalf("log catalog or uptime lost: %+v", record)
+	}
+	encoded, _ := json.Marshal(projected.Summary["log_container_states"])
+	var decoded any
+	if json.Unmarshal(encoded, &decoded) != nil || len(indexedLogContainers(decoded)) != 12 || !indexedLogContainers(decoded)[10].StartedAt.Equal(started) {
+		t.Fatal("timestamp lost in JSON round trip")
+	}
+}
+
+func TestTerminatedIncarnationStartsSurviveProjectionAndPinning(t *testing.T) {
+	start := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
+	end := start.Add(time.Second)
+	for _, current := range []bool{false, true} {
+		terminated := map[string]any{"startedAt": start.Format(time.RFC3339Nano), "finishedAt": end.Format(time.RFC3339Nano), "reason": "Error", "exitCode": float64(1)}
+		state := map[string]any{"waiting": map[string]any{"reason": "CrashLoopBackOff"}}
+		if current {
+			state = map[string]any{"terminated": terminated}
+		}
+		items := projectCrashContainers(map[string]any{"containerStatuses": []any{map[string]any{"name": "app", "restartCount": float64(8), "state": state, "lastState": map[string]any{"terminated": terminated}}}})
+		encoded, err := json.Marshal(items)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var decoded any
+		if err := json.Unmarshal(encoded, &decoded); err != nil {
+			t.Fatal(err)
+		}
+		containers := indexedContainers(decoded)
+		pods := verifiedBreakPods(kubeindex.Snapshot{Kinds: map[string]kubeindex.KindStatus{"Pod": {State: "ready"}}, Records: []kubeindex.Record{{Kind: "Pod", Namespace: "shop", Name: "api-0", UID: "pod", CreatedAt: start.Add(-time.Hour), Containers: containers}}})
+		if len(pods) != 1 {
+			t.Fatalf("missing pinned pod: %+v", pods)
+		}
+		for _, at := range []time.Time{start.Add(time.Millisecond), end.Add(500 * time.Millisecond)} {
+			if _, _, ok := breaklogs.ResolveLinkedLine(pods, breaklogs.LinkedLine{At: at, Pod: "api-0", Container: "app"}); !ok {
+				t.Fatalf("verified terminated incarnation rejected (current=%v) at %v: %+v", current, at, pods)
+			}
+		}
+		for _, at := range []time.Time{start.Add(-time.Nanosecond), end.Add(time.Second)} {
+			if _, _, ok := breaklogs.ResolveLinkedLine(pods, breaklogs.LinkedLine{At: at, Pod: "api-0", Container: "app"}); ok {
+				t.Fatalf("unproven incarnation accepted (current=%v) at %v", current, at)
+			}
+		}
+	}
+}
+
+func TestLinkedPinnedIncarnationFillsOnlyMatchingStatusBounds(t *testing.T) {
+	start := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
+	end := start.Add(time.Second)
+	for _, later := range []bool{false, true} {
+		pinned := []breaklogs.ManifestPod{{Namespace: "shop", Name: "api-0", UID: "pod", CreatedAt: start.Add(-time.Hour), Containers: []breaklogs.ManifestContainer{{Name: "app", Restarts: 8, TerminationAt: end}}}}
+		current := kubeindex.ContainerState{Name: "app", RestartCount: 8, PreviousStartedAt: start, TerminatedAt: end}
+		if later {
+			current.RestartCount++
+			current.PreviousStartedAt = start.Add(time.Minute)
+			current.TerminatedAt = end.Add(time.Minute)
+		}
+		pods := supplementLinkedPods(pinned, nil, []kubeindex.Record{{UID: "pod", Containers: []kubeindex.ContainerState{current}}}, end.Add(time.Minute))
+		_, _, ok := breaklogs.ResolveLinkedLine(pods, breaklogs.LinkedLine{At: start.Add(time.Millisecond), Pod: "api-0", Container: "app"})
+		if ok == later {
+			t.Fatalf("pinned incarnation enriched from wrong restart or matching bound omitted: later=%v pods=%+v", later, pods)
+		}
+	}
+}
+
+func TestEventSourceProjectionSafeFallbacks(t *testing.T) {
+	service := NewService(nil, Scope{}, 0)
+	for _, test := range []struct {
+		source                                   map[string]any
+		component, host, wantComponent, wantHost string
+	}{
+		{map[string]any{"component": "kubelet", "host": "node-1"}, "fallback", "fallback", "kubelet", "node-1"},
+		{nil, "deployment-controller", "controller-1", "deployment-controller", "controller-1"},
+		{nil, "kubernetes.io/kubelet", "node-1", "kubernetes.io/kubelet", "node-1"},
+		{map[string]any{"component": "bad\ncomponent", "host": "bad/host"}, "ignored", "ignored", "", ""},
+	} {
+		summary := service.projectResource(ResourceDefinition{Kind: "Event"}, map[string]any{"kind": "Event", "metadata": map[string]any{"name": "event"}, "source": test.source, "reportingController": test.component, "reportingInstance": test.host}).Summary
+		if summaryString(summary, "source_component") != test.wantComponent || summaryString(summary, "source_host") != test.wantHost {
+			t.Fatalf("unsafe event source: %+v", summary)
+		}
+	}
+}
+
+func TestProjectedCreatedAtSurvivesSummaryLoss(t *testing.T) {
+	created := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	service := NewService(nil, Scope{ClusterID: "cluster"}, 0)
+	projected := service.projectResource(ResourceDefinition{Kind: "Pod"}, map[string]any{"kind": "Pod", "metadata": map[string]any{"name": "api", "uid": "pod", "creationTimestamp": created.Format(time.RFC3339Nano)}})
+	projected.Summary = nil
+	encoded, err := json.Marshal(projected)
+	if err != nil || json.Unmarshal(encoded, &projected) != nil {
+		t.Fatal("projection round trip failed", err)
+	}
+	record := indexRecord(projected)
+	if !record.CreatedAt.Equal(created) || !recordProjection(record).CreatedAt.Equal(created) {
+		t.Fatalf("typed creation provenance lost: %+v", record)
+	}
+}
 
 func TestNativeDeploymentOmittedZeroAvailability(t *testing.T) {
 	service := NewService(nil, Scope{ClusterID: "cluster"}, 0)
@@ -125,7 +253,7 @@ func TestProjectCrashEvidenceRoundTrip(t *testing.T) {
 	}
 	job := map[string]any{}
 	projectBreakSummary("Job", nil, map[string]any{"conditions": conditions}, job)
-	if safeIndexedSummary(job)["job_failed_reason"] != "Evicted" {
+	if indexed, _ := safeIndexedSummary(job); indexed["job_failed_reason"] != "Evicted" {
 		t.Fatal("job condition lost")
 	}
 	if podStatusReason("OutOf secret value") != "" {

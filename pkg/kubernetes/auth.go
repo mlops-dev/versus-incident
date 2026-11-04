@@ -9,13 +9,19 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
 	"os"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 const maxCredentialFileBytes = int64(1 << 20)
+
+var errSelfSubjectReviewUnsupported = errors.New("kubernetes: self subject review unsupported")
 
 // CredentialSource supplies request and TLS credentials without exposing them
 // through connector configuration or status DTOs.
@@ -30,32 +36,54 @@ type credentialSource struct {
 }
 
 type expiringBearerSource struct {
-	lockOnce  sync.Once
-	lock      chan struct{}
-	refresh   func(context.Context) (string, time.Time, error)
-	now       func() time.Time
-	skew      time.Duration
-	header    string
-	expires   time.Time
-	principal string
+	lockOnce          sync.Once
+	lock              chan struct{}
+	refresh           func(context.Context) (string, time.Time, error)
+	now               func() time.Time
+	skew              time.Duration
+	header            string
+	expires           time.Time
+	principal         string
+	principalVerified bool
+	retryAt           time.Time
+	failures          int
 }
 
-func (source *expiringBearerSource) credentialPrincipal() string { return source.principal }
+func (source *expiringBearerSource) credentialPrincipal() string {
+	if !source.principalVerified {
+		return ""
+	}
+	return source.principal
+}
 
 type credentialEpoch struct {
-	mu          sync.Mutex
-	ctx         context.Context
-	cancel      context.CancelFunc
-	initialized bool
-	fingerprint [32]byte
-	principal   [32]byte
-	known       bool
-	retired     bool
+	certificate            *tls.Certificate
+	requestGeneration      atomic.Uint64
+	history                atomic.Value
+	reviewPrincipal        string
+	reviewFingerprint      [32]byte
+	reviewUnsupported      bool
+	unsupportedFingerprint [32]byte
+	mu                     sync.Mutex
+	ctx                    context.Context
+	cancel                 context.CancelFunc
+	initialized            bool
+	fingerprint            [32]byte
+	principal              [32]byte
+	known                  bool
+	retired                bool
+	renewal                bool
 }
 
 type credentialEpochContextKey struct{}
 
 func (service *Service) captureCredentialID() string {
+	return service.captureCredentialIDAtGeneration(service.client.authGeneration.Load())
+}
+
+// Recovery generations fence process-local reads, not persistent identity.
+// Generation zero retains the existing initial-boot storage key format.
+func (service *Service) captureCredentialIDAtGeneration(generation uint64) string {
 	epoch := service.identity
 	epoch.mu.Lock()
 	defer epoch.mu.Unlock()
@@ -71,7 +99,7 @@ func (service *Service) captureCredentialID() string {
 	if service.client.base != nil {
 		endpoint = service.client.base.String()
 	}
-	encoded, _ := json.Marshal([]string{"capture-scope-v1", endpoint, service.configuredCredentialID, mode, hex.EncodeToString(identity[:])})
+	encoded, _ := json.Marshal([]string{"capture-scope-v1", endpoint, service.configuredCredentialID, mode, hex.EncodeToString(identity[:]), strconv.FormatUint(generation, 10)})
 	digest := sha256.Sum256(encoded)
 	return hex.EncodeToString(digest[:])
 }
@@ -112,19 +140,40 @@ func (service *Service) validateCredential(ctx context.Context) error {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return err
 		}
-		epoch.retired = true
-		epoch.cancel()
+		if errors.Is(err, ErrUnauthorized) || errors.Is(err, ErrForbidden) {
+			epoch.retired = true
+			epoch.cancel()
+		}
 		return ErrCredentialUnavailable
 	}
 	return service.acceptCredentialLocked(ctx, header)
 }
 
 func (service *Service) acceptCredential(ctx context.Context, header string) error {
+	_, _, err := service.acceptCredentialForRequest(ctx, header)
+	return err
+}
+
+func (service *Service) acceptCredentialForRequest(ctx context.Context, header string) (uint64, *tls.Certificate, error) {
 	epoch := service.identity
 	epoch.mu.Lock()
 	defer epoch.mu.Unlock()
-	return service.acceptCredentialLocked(ctx, header)
+	if err := service.acceptCredentialLocked(ctx, header); err != nil {
+		return 0, nil, err
+	}
+	return epoch.requestGeneration.Load(), epoch.certificate, nil
 }
+
+// commitConflictError reports that a listing could not be committed because the
+// credential epoch changed while it was being read. The listing was not wrong;
+// it belongs to a retired identity, so the next cycle has to read it again.
+type commitConflictError struct{ cause error }
+
+func (err commitConflictError) Error() string {
+	return "kubernetes: credential epoch changed before commit"
+}
+func (err commitConflictError) Unwrap() error { return err.cause }
+func (err commitConflictError) Class() string { return "commit_conflict" }
 
 func (service *Service) commitCredential(ctx context.Context, commit func() error) error {
 	if err := ctx.Err(); err != nil {
@@ -134,7 +183,7 @@ func (service *Service) commitCredential(ctx context.Context, commit func() erro
 	epoch.mu.Lock()
 	defer epoch.mu.Unlock()
 	if epoch.retired || epoch.ctx.Err() != nil {
-		return ErrCredentialUnavailable
+		return commitConflictError{cause: ErrCredentialUnavailable}
 	}
 	if service.client != nil && service.client.credentials != nil {
 		header, err := service.client.credentials.Authorization(ctx)
@@ -149,7 +198,7 @@ func (service *Service) commitCredential(ctx context.Context, commit func() erro
 		service.client.authMu.Lock()
 		defer service.client.authMu.Unlock()
 		if epoch.ctx.Err() != nil {
-			return ErrCredentialUnavailable
+			return commitConflictError{cause: ErrCredentialUnavailable}
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -196,6 +245,38 @@ func (service *Service) acceptCredentialLocked(ctx context.Context, header strin
 	} else if source, ok := service.client.credentials.(interface{ credentialPrincipal() string }); ok {
 		principal = source.credentialPrincipal()
 	}
+	// A Kubernetes-authenticated UserInfo includes groups, UID and extras.
+	// A same subject or provider display name alone cannot prove equivalence.
+	if epoch.reviewPrincipal != "" && subtle.ConstantTimeCompare(fingerprint[:], epoch.reviewFingerprint[:]) == 1 {
+		principal = epoch.reviewPrincipal
+	} else if !epoch.reviewUnsupported || subtle.ConstantTimeCompare(fingerprint[:], epoch.unsupportedFingerprint[:]) != 1 {
+		reviewed, reviewErr := service.client.selfSubjectPrincipal(ctx, header, certificate)
+		if reviewErr != nil {
+			if errors.Is(reviewErr, errSelfSubjectReviewUnsupported) {
+				epoch.reviewUnsupported, epoch.unsupportedFingerprint = true, fingerprint
+			}
+			if errors.Is(reviewErr, ErrUnauthorized) {
+				epoch.retired = true
+				epoch.cancel()
+				return reviewErr
+			}
+			if epoch.reviewPrincipal != "" || ctx.Err() != nil {
+				return reviewErr
+			}
+			// A server without identity-review support can still collect under
+			// a byte-bound epoch. It cannot coalesce an unproved bearer change.
+		}
+		if reviewed != "" {
+			principal = reviewed
+			epoch.reviewPrincipal, epoch.reviewFingerprint = reviewed, fingerprint
+		} else if epoch.reviewPrincipal != "" {
+			// A previously authenticated principal must not be silently replaced
+			// by a weaker provider hint when review becomes unavailable.
+			return ErrCredentialUnavailable
+		}
+	} else if epoch.reviewPrincipal != "" {
+		return ErrCredentialUnavailable
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -208,14 +289,128 @@ func (service *Service) acceptCredentialLocked(ctx context.Context, header strin
 	sameFingerprint := subtle.ConstantTimeCompare(fingerprint[:], epoch.fingerprint[:]) == 1
 	samePrincipal := subtle.ConstantTimeCompare(principalHash[:], epoch.principal[:]) == 1
 	if epoch.initialized && ((!sameFingerprint && !(known && epoch.known && samePrincipal)) || known != epoch.known || !samePrincipal) {
+		epoch.renewal = true
 		epoch.retired = true
 		epoch.cancel()
 		return ErrCredentialUnavailable
 	}
+	if !epoch.initialized || !sameFingerprint {
+		epoch.requestGeneration.Add(1)
+	}
 	epoch.initialized, epoch.fingerprint, epoch.principal, epoch.known = true, fingerprint, principalHash, known
+	epoch.certificate = certificate
+	history := fingerprint
+	if known {
+		history = principalHash
+	}
+	epoch.history.Store(hex.EncodeToString(history[:]))
 	return ctx.Err()
 }
 
+func (client *Client) certificateHTTP(certificate *tls.Certificate, bases ...*http.Client) (*http.Client, func(), error) {
+	if client == nil {
+		return nil, nil, ErrCredentialUnavailable
+	}
+	base := client.http
+	if len(bases) > 0 {
+		base = bases[0]
+	}
+	if base == nil {
+		return nil, nil, ErrCredentialUnavailable
+	}
+	if certificate == nil || len(certificate.Certificate) == 0 {
+		return base, func() {}, nil
+	}
+	transport, ok := base.Transport.(*http.Transport)
+	if !ok {
+		return nil, nil, ErrCredentialUnavailable
+	}
+	pinned := transport.Clone()
+	if pinned.TLSClientConfig == nil {
+		pinned.TLSClientConfig = &tls.Config{}
+	} else {
+		pinned.TLSClientConfig = pinned.TLSClientConfig.Clone()
+	}
+	pinned.TLSClientConfig.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) { return certificate, nil }
+	pinned.TLSClientConfig.Certificates = nil
+	pinned.DisableKeepAlives = true
+	httpClient := *base
+	httpClient.Transport = pinned
+	return &httpClient, pinned.CloseIdleConnections, nil
+}
+
+func (client *Client) selfSubjectPrincipal(ctx context.Context, header string, certificate *tls.Certificate) (string, error) {
+	if client == nil || client.http == nil {
+		return "", nil
+	}
+	target, err := client.requestURL("/apis/authentication.k8s.io/v1/selfsubjectreviews")
+	if err != nil {
+		return "", err
+	}
+	ctx, cancel := context.WithTimeout(ctx, min(client.timeout, 5*time.Second))
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, target, strings.NewReader(`{"apiVersion":"authentication.k8s.io/v1","kind":"SelfSubjectReview"}`))
+	if err != nil {
+		return "", ErrCredentialUnavailable
+	}
+	request.Header.Set("Authorization", header)
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Accept", "application/json")
+	reviewer, closeTransport, err := client.certificateHTTP(certificate)
+	if err != nil {
+		return "", err
+	}
+	defer closeTransport()
+	response, err := reviewer.Do(request)
+	if err != nil {
+		return "", ErrCredentialUnavailable
+	}
+	defer response.Body.Close()
+	switch response.StatusCode {
+	case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusForbidden:
+		return "", errSelfSubjectReviewUnsupported
+	case http.StatusUnauthorized:
+		return "", ErrUnauthorized
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return "", ErrCredentialUnavailable
+	}
+	raw, err := io.ReadAll(io.LimitReader(response.Body, 64<<10+1))
+	if err != nil || len(raw) > 64<<10 {
+		return "", ErrCredentialUnavailable
+	}
+	var result struct {
+		APIVersion string `json:"apiVersion"`
+		Kind       string `json:"kind"`
+		Status     struct {
+			UserInfo struct {
+				Username string              `json:"username"`
+				UID      string              `json:"uid"`
+				Groups   []string            `json:"groups"`
+				Extra    map[string][]string `json:"extra"`
+			} `json:"userInfo"`
+		} `json:"status"`
+	}
+	if json.Unmarshal(raw, &result) != nil || result.APIVersion != "authentication.k8s.io/v1" || result.Kind != "SelfSubjectReview" || result.Status.UserInfo.Username == "" {
+		return "", ErrCredentialUnavailable
+	}
+	user := result.Status.UserInfo
+	if user.Username == "system:anonymous" {
+		return "", ErrUnauthorized
+	}
+	// This standard field identifies the token, not its authenticated
+	// principal; retaining it would rebuild on every projected-token renewal.
+	delete(user.Extra, "authentication.kubernetes.io/credential-id")
+	sort.Strings(user.Groups)
+	for key := range user.Extra {
+		sort.Strings(user.Extra[key])
+	}
+	identity, err := json.Marshal(user)
+	if err != nil {
+		return "", ErrCredentialUnavailable
+	}
+	return "self-subject-review:" + string(identity), nil
+}
 func (source *expiringBearerSource) Authorization(ctx context.Context) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -231,6 +426,9 @@ func (source *expiringBearerSource) Authorization(ctx context.Context) (string, 
 	}
 	defer func() { source.lock <- struct{}{} }()
 	now := source.now()
+	if now.Before(source.retryAt) {
+		return "", ErrCredentialUnavailable
+	}
 	if source.header != "" && now.Add(source.skew).Before(source.expires) {
 		return source.header, nil
 	}
@@ -239,6 +437,8 @@ func (source *expiringBearerSource) Authorization(ctx context.Context) (string, 
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return "", err
 		}
+		source.failures++
+		source.retryAt = now.Add(time.Second * time.Duration(1<<min(source.failures-1, 6)))
 		return "", ErrCredentialUnavailable
 	}
 	header, err := bearerHeader(token)
@@ -247,7 +447,21 @@ func (source *expiringBearerSource) Authorization(ctx context.Context) (string, 
 	}
 	source.header = header
 	source.expires = expires
+	source.retryAt, source.failures = time.Time{}, 0
 	return header, nil
+}
+
+// rejectBearer invalidates only the token that actually received the rejection.
+// Waiting for an in-progress refresh cannot invalidate its newer result.
+func (source *expiringBearerSource) rejectBearer(header string) bool {
+	source.lockOnce.Do(func() { source.lock = make(chan struct{}, 1); source.lock <- struct{}{} })
+	<-source.lock
+	defer func() { source.lock <- struct{}{} }()
+	if header == "" || subtle.ConstantTimeCompare([]byte(header), []byte(source.header)) != 1 {
+		return false
+	}
+	source.header, source.expires = "", time.Time{}
+	return true
 }
 
 func (source *expiringBearerSource) ClientCertificate(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
@@ -294,6 +508,12 @@ func (source *tokenFileSource) Authorization(ctx context.Context) (string, error
 		return "", ErrCredentialUnavailable
 	}
 	return bearerHeader(string(data))
+}
+
+func (source *tokenFileSource) rejectBearer(rejected string) bool {
+	current, err := source.Authorization(context.Background())
+	// An unavailable file still retires the rejected epoch. A newer file does not.
+	return err != nil || subtle.ConstantTimeCompare([]byte(current), []byte(rejected)) == 1
 }
 
 func (source *tokenFileSource) ClientCertificate(*tls.CertificateRequestInfo) (*tls.Certificate, error) {

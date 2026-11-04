@@ -47,6 +47,7 @@ var (
 // Config defines one Kubernetes API connection. Credentials are read from
 // TokenFile for every request so projected service-account rotation is honored.
 type Config struct {
+	Namespace            string
 	Endpoint             string
 	TokenFile            string
 	CAFile               string
@@ -77,6 +78,7 @@ type contextDialer interface {
 
 // Client is a read-only, bounded Kubernetes API transport.
 type Client struct {
+	namespace      string
 	base           *url.URL
 	credentials    CredentialSource
 	timeout        time.Duration
@@ -85,7 +87,8 @@ type Client struct {
 	streamHTTP     *http.Client
 	indexLimiter   *rate.Limiter
 	metadataMu     sync.Mutex
-	metadataDenied map[string]time.Time
+	metadataDenied map[metadataDenyKey]metadataDenyMemo
+	now            func() time.Time
 	backoffMu      sync.Mutex
 	backoffUntil   time.Time
 	authMu         sync.Mutex
@@ -113,6 +116,28 @@ func (client *Client) rejectCredential() {
 	client.authContext, client.authCancel = nil, nil
 }
 
+// rejectRequestCredential fences delayed failures from a previous client epoch.
+func (client *Client) rejectRequestCredential(header string, generation uint64, recoveries ...*clusterRecovery) bool {
+	client.authMu.Lock()
+	defer client.authMu.Unlock()
+	if client.authGeneration.Load() != generation {
+		return false
+	}
+	if source, ok := client.credentials.(interface{ rejectBearer(string) bool }); ok && !source.rejectBearer(header) {
+		return false
+	}
+	if len(recoveries) > 0 {
+		// A rejected bearer belongs to the credential every read scope shares.
+		recoveries[0].failed(ErrUnauthorized, client, "")
+	}
+	client.authGeneration.Add(1)
+	if client.authCancel != nil {
+		client.authCancel()
+	}
+	client.authContext, client.authCancel = nil, nil
+	return true
+}
+
 type captureReadContextKey struct{}
 
 func captureReadContext(ctx context.Context, owner string) context.Context {
@@ -121,6 +146,9 @@ func captureReadContext(ctx context.Context, owner string) context.Context {
 
 // NewClient validates transport policy and constructs a read-only API client.
 func NewClient(config Config) (*Client, error) {
+	if config.Namespace != "" && (!safeSegment(config.Namespace) || len(config.Namespace) > 63) {
+		return nil, ErrInvalidArguments
+	}
 	policy, err := newEndpointPolicy(config)
 	if err != nil {
 		return nil, err
@@ -178,8 +206,9 @@ func NewClient(config Config) (*Client, error) {
 	streamTransport.ResponseHeaderTimeout = 10 * time.Second
 	streamTransport.MaxResponseHeaderBytes = 64 << 10
 	client := &Client{
-		base: base, credentials: credentials, timeout: timeout, maxBodyBytes: maxBodyBytes,
-		indexLimiter: rate.NewLimiter(2, 4), metadataDenied: map[string]time.Time{},
+		namespace: config.Namespace,
+		base:      base, credentials: credentials, timeout: timeout, maxBodyBytes: maxBodyBytes,
+		indexLimiter: rate.NewLimiter(2, 4), metadataDenied: map[metadataDenyKey]metadataDenyMemo{},
 		http:       &http.Client{Transport: transport, Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return ErrRedirect }},
 		streamHTTP: &http.Client{Transport: streamTransport, CheckRedirect: func(*http.Request, []*http.Request) error { return ErrRedirect }},
 	}
@@ -195,7 +224,14 @@ func (client *Client) GetJSON(ctx context.Context, apiPath string, output any) e
 	if err != nil {
 		return err
 	}
+	if list, ok := output.(*validatedInventoryList); ok {
+		return list.UnmarshalJSON(data)
+	}
 	if err := json.Unmarshal(data, output); err != nil {
+		var invalid *inventoryListValidationError
+		if errors.As(err, &invalid) {
+			return invalid
+		}
 		return errors.New("kubernetes: invalid API response")
 	}
 	return nil
@@ -206,42 +242,19 @@ func (client *Client) GetMetadataJSON(ctx context.Context, apiPath string, outpu
 	if err != nil {
 		return err
 	}
-	var envelope struct {
-		Kind       string                       `json:"kind"`
-		APIVersion string                       `json:"apiVersion"`
-		Items      []map[string]json.RawMessage `json:"items"`
+	if err = validateInventoryListEnvelope(data, true); err != nil {
+		return err
 	}
-	if json.Unmarshal(data, &envelope) != nil || envelope.Kind != "PartialObjectMetadataList" || envelope.APIVersion != "meta.k8s.io/v1" {
-		return errors.New("kubernetes: metadata negotiation failed")
-	}
-	for _, item := range envelope.Items {
-		for key := range item {
-			if key != "kind" && key != "apiVersion" && key != "metadata" {
-				return errors.New("kubernetes: metadata negotiation failed")
-			}
-		}
-		var kind, version string
-		if raw, exists := item["kind"]; exists {
-			if json.Unmarshal(raw, &kind) != nil || kind != "PartialObjectMetadata" {
-				return errors.New("kubernetes: metadata negotiation failed")
-			}
-		}
-		if raw, exists := item["apiVersion"]; exists {
-			if json.Unmarshal(raw, &version) != nil || version != "meta.k8s.io/v1" {
-				return errors.New("kubernetes: metadata negotiation failed")
-			}
-		}
-		if raw := item["metadata"]; len(raw) == 0 || string(raw) == "null" {
-			return errors.New("kubernetes: metadata negotiation failed")
-		}
-	}
-	if err := json.Unmarshal(data, output); err != nil {
-		return errors.New("kubernetes: invalid metadata API response")
+	if json.Unmarshal(data, output) != nil {
+		return invalidInventoryList()
 	}
 	return nil
 }
 
 func (client *Client) get(ctx context.Context, apiPath, accept string) ([]byte, error) {
+	if client == nil {
+		return nil, ErrCredentialUnavailable
+	}
 	data, truncated, err := client.getBounded(ctx, apiPath, accept, client.maxBodyBytes)
 	if err != nil {
 		return nil, err
@@ -305,21 +318,42 @@ func (client *Client) getBounded(ctx context.Context, apiPath, accept string, ma
 		return nil, false, fmt.Errorf("kubernetes: create request: %w", err)
 	}
 	request.Header.Set("Accept", accept)
+	authGeneration := client.authGeneration.Load()
+	var requestService *Service
+	var requestCredentialGeneration uint64
+	var requestCertificate *tls.Certificate
+	if service, ok := ctx.Value(credentialEpochContextKey{}).(*Service); ok {
+		requestService = service
+		requestCredentialGeneration = service.identity.requestGeneration.Load()
+	}
 	if client.credentials != nil {
 		authorization, credentialErr := client.credentials.Authorization(requestCtx)
 		if credentialErr != nil {
 			return nil, false, credentialErr
 		}
 		if service, ok := ctx.Value(credentialEpochContextKey{}).(*Service); ok {
-			if err := service.acceptCredential(ctx, authorization); err != nil {
+			accepted, certificate, err := service.acceptCredentialForRequest(ctx, authorization)
+			if err != nil {
 				return nil, false, err
+			}
+			requestService, requestCredentialGeneration = service, accepted
+			requestCertificate = certificate
+		} else {
+			requestCertificate, err = client.credentials.ClientCertificate(&tls.CertificateRequestInfo{})
+			if err != nil {
+				return nil, false, ErrCredentialUnavailable
 			}
 		}
 		if authorization != "" {
 			request.Header.Set("Authorization", authorization)
 		}
 	}
-	response, err := client.http.Do(request)
+	requestClient, closeTransport, err := client.certificateHTTP(requestCertificate)
+	if err != nil {
+		return nil, false, err
+	}
+	defer closeTransport()
+	response, err := requestClient.Do(request)
 	if err != nil {
 		if errors.Is(err, ErrRedirect) {
 			return nil, false, ErrRedirect
@@ -331,8 +365,20 @@ func (client *Client) getBounded(ctx context.Context, apiPath, accept string, ma
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		if response.StatusCode == http.StatusUnauthorized {
-			client.rejectCredential()
+		if hint := response.Header.Get("Retry-After"); hint != "" {
+			delay := parseRetryAfter(hint, time.Now().UTC())
+			client.backoffMu.Lock()
+			client.backoffUntil = maxTime(client.backoffUntil, time.Now().Add(delay))
+			client.backoffMu.Unlock()
+		}
+		currentRequest := requestService == nil || requestService.identity.requestGeneration.Load() == requestCredentialGeneration
+		if response.StatusCode == http.StatusUnauthorized && currentRequest {
+			if client.rejectRequestCredential(request.Header.Get("Authorization"), authGeneration, recoveryFromContext(ctx)) && requestService != nil {
+				requestService.denyHistoryAuthority(ctx, apiPath, true)
+			}
+		}
+		if response.StatusCode == http.StatusForbidden && currentRequest && requestService != nil {
+			requestService.denyHistoryAuthority(ctx, apiPath, false)
 		}
 		if response.StatusCode == http.StatusTooManyRequests {
 			delay := parseRetryAfter(response.Header.Get("Retry-After"), time.Now().UTC())
@@ -347,6 +393,17 @@ func (client *Client) getBounded(ctx context.Context, apiPath, accept string, ma
 			if strings.Contains(message, "previous terminated container") && strings.Contains(message, "not found") {
 				return nil, false, errPreviousUnavailable
 			}
+		}
+		if response.StatusCode == http.StatusForbidden {
+			// Only the denied verb, resource, namespace and user are kept; the
+			// body itself never leaves this function.
+			body, readErr := io.ReadAll(io.LimitReader(response.Body, forbiddenStatusLimit+1))
+			if readErr == nil {
+				if denied := permissionDeniedFromStatus(body); denied != nil {
+					return nil, false, denied
+				}
+			}
+			return nil, false, ErrForbidden
 		}
 		return nil, false, classifyStatus(response.StatusCode)
 	}
@@ -495,6 +552,81 @@ func classifyStatus(status int) error {
 	}
 }
 
+// metadataDenyKey scopes a permission memo to one organization, cluster,
+// credential epoch, kind, and namespace, so a denial observed for one tenant can
+// never suppress a read for another.
+type metadataDenyKey struct {
+	OrgID        string
+	ClusterID    string
+	CredentialID string
+	Kind         string
+	Namespace    string
+}
+
+// metadataDenyMemo is how long a metadata permission memo keeps its answer. It
+// is always bounded: a granted permission has to become visible without waiting
+// for a restart, and a denied one must not be re-attempted on every retry cycle.
+type metadataDenyMemo struct {
+	Until time.Time
+	// Err is the denial the memo remembered. It is replayed as-is, so a dead
+	// credential is never re-reported as a missing permission.
+	Err error
+}
+
+const (
+	// metadataDenyTTL is the longest a denial suppresses a retry. It is four
+	// retry cycles, so a grant is picked up within a minute while a persistent
+	// denial costs at most one cluster request per kind per minute.
+	metadataDenyTTL = time.Minute
+	// maxMetadataDenyEntries bounds the memo map itself.
+	maxMetadataDenyEntries = 512
+)
+
+// clock returns the client's time source, so a test can move time.
+func (client *Client) clock() time.Time {
+	if client != nil && client.now != nil {
+		return client.now()
+	}
+	return time.Now()
+}
+
+// metadataDenial reports the denial a memo still honours, and whether it
+// applies. The remembered error keeps its own class.
+func (client *Client) metadataDenial(key metadataDenyKey) (error, bool) {
+	client.metadataMu.Lock()
+	defer client.metadataMu.Unlock()
+	memo, exists := client.metadataDenied[key]
+	if !exists || !client.clock().Before(memo.Until) {
+		return nil, false
+	}
+	if memo.Err == nil {
+		return ErrForbidden, true
+	}
+	return memo.Err, true
+}
+
+// memoMetadataDenial records a denial for a bounded time.
+func (client *Client) memoMetadataDenial(key metadataDenyKey, denial error) {
+	client.metadataMu.Lock()
+	defer client.metadataMu.Unlock()
+	if client.metadataDenied == nil {
+		client.metadataDenied = map[metadataDenyKey]metadataDenyMemo{}
+	}
+	if len(client.metadataDenied) >= maxMetadataDenyEntries {
+		// Bounded bookkeeping: forgetting every memo costs at most one probe per
+		// key, which is exactly what the next retry cycle does anyway.
+		clear(client.metadataDenied)
+	}
+	client.metadataDenied[key] = metadataDenyMemo{Until: client.clock().Add(metadataDenyTTL), Err: denial}
+}
+
+// clearMetadataDenial forgets a denial once a read succeeds.
+func (client *Client) clearMetadataDenial(key metadataDenyKey) {
+	client.metadataMu.Lock()
+	defer client.metadataMu.Unlock()
+	delete(client.metadataDenied, key)
+}
+
 type ErrThrottled struct{ RetryAfter time.Duration }
 
 func (*ErrThrottled) Error() string { return "kubernetes: API throttled" }
@@ -520,4 +652,11 @@ func parseRetryAfter(value string, now time.Time) time.Duration {
 		return delay
 	}
 	return 30 * time.Second
+}
+
+func recoveryFromContext(ctx context.Context) *clusterRecovery {
+	if service, ok := ctx.Value(credentialEpochContextKey{}).(*Service); ok {
+		return service.recovery
+	}
+	return nil
 }

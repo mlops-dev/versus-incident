@@ -6,12 +6,13 @@ import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { openApp } from "./helpers";
-import type { KubernetesClusters, KubernetesCrashEvent, KubernetesCrashPage, KubernetesGraph, KubernetesIssue, KubernetesOverview, KubernetesResourcePage, KubernetesTopPage, KubernetesTraffic, KubernetesUsage, RbacMe, SSOSession } from "../../src/lib/api";
+import { captureDir, capturePath, harnessRuntimeStateDir } from "./support/capture";
+import type { KubernetesAgentSettings, KubernetesBreakLogPage, KubernetesClusters, KubernetesCrashEvent, KubernetesCrashPage, KubernetesGraph, KubernetesIssue, KubernetesOverview, KubernetesResourcePage, KubernetesTopPage, KubernetesTraffic, KubernetesUsage, RbacMe, SSOSession } from "../../src/lib/api";
 
 type StreamCounter = { path: string; container: string; previous: boolean; follow: boolean; requests: number; active: number; cancelled: number; completed: number; disconnected: number; unavailable: number; chunks: number; since_time?: string };
 
 const streamCounters = (cluster?: string) => new Promise<StreamCounter[]>((resolve, reject) => {
-  const state = process.env.HARNESS_STATE_DIR || path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../../plans/harness-run/.state");
+  const state = harnessRuntimeStateDir();
   const port = Number(process.env.HARNESS_FAKEKUBE_PORT || 19443);
   const observerPort = cluster === "west" ? Number(process.env.HARNESS_FAKEKUBE_SECOND_PORT || port + 1) : port;
   const ca = path.join(state, cluster ? `fakekube-multi/${cluster}/ca.crt` : "fakekube/ca.crt");
@@ -53,7 +54,7 @@ for (const viewport of [{ name: "desktop", width: 1440, height: 1000 }, { name: 
 
     test.beforeAll(async () => {
       const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
-      const state = process.env.HARNESS_STATE_DIR || path.join(root, "plans/harness-run/.state");
+      const state = harnessRuntimeStateDir();
       contract = JSON.parse(fs.readFileSync(path.join(state, "licensed-kubernetes.json"), "utf8"));
       expect(contract.configured, "a completed real Enterprise bootstrap is required").toBe(true);
       expect(contract.org).toBeTruthy();
@@ -203,6 +204,7 @@ for (const viewport of [{ name: "desktop", width: 1440, height: 1000 }, { name: 
               await expect.poll(async () => (await current())?.active).toBe(1);
               const opened = (await current())!;
               expect(opened.requests).toBeGreaterThan(baseline?.requests ?? 0);
+              if (viewport.name === "mobile") await logs.getByRole("button", { name: "More", exact: true }).click();
               await logs.getByLabel("Pause logs").click();
               await expect(logs.getByLabel("Log connection status")).toHaveText("paused");
               await expectStreamCancelled(opened, current);
@@ -466,7 +468,12 @@ async function expectNoTopologyPagination(panel: Locator) {
   await expect(panel.getByText(/Bounded graph omitted|projected index is partial|Next page/i)).toHaveCount(0);
 }
 
-const screenshotDir = process.env.E2E_KUBERNETES_CAPTURE_DIR || path.resolve(path.dirname(fileURLToPath(import.meta.url)), "screenshots", "kubernetes", "fakekube");
+const screenshotDir = process.env.E2E_KUBERNETES_CAPTURE_DIR || captureDir();
+// Assertion-only reruns retain inspected captures for unaffected visual inputs.
+const captureUnchanged = process.env.E2E_CAPTURE_UNCHANGED !== "0";
+if (process.env.E2E_NATIVE_SCROLLBARS === "1") {
+  test.use({ launchOptions: { args: ["--disable-features=OverlayScrollbar,FluentOverlayScrollbar"] } });
+}
 
 async function fitOverviewCapture(page: Page) {
   const measurements = [];
@@ -482,7 +489,24 @@ async function fitOverviewCapture(page: Page) {
   return measurements;
 }
 
-async function captureBreakState(page: Page, filename: string, theme: "dark" | "light") {
+async function captureBreakState(page: Page, filename: string, theme: "dark" | "light", classification = "F: synthetic API-intercepted UI fixture, not live-cluster acceptance") {
+  if (process.env.E2E_KUBERNETES_AUTO_DETECT_DOCS === "1") {
+    const selected: Record<string, string> = {
+      "auto-detect-issues-overview.png": "issues-overview",
+      "break-issues-expanded-desktop-dark.png": "issues-details",
+      "auto-detect-issue-alerts.png": "issue-alerts",
+      "break-timeline-general-desktop-dark.png": "timeline-overview",
+      "break-timeline-focus-desktop-dark.png": "timeline-focus",
+      "auto-detect-change-compare.png": "change-compare",
+      "break-crash-popover-desktop.png": "crash-actions",
+      "break-logs-desktop.png": "break-logs",
+      "auto-detect-log-filters.png": "log-filters",
+      "auto-detect-live-logs.png": "live-logs",
+      "break-agent-desktop.png": "agent-link",
+    };
+    if (!selected[filename]) return;
+    filename = `kubernetes-auto-detect-${selected[filename]}.png`;
+  }
   const proof = await page.evaluate((expected) => {
     const background = getComputedStyle(document.body).backgroundColor;
     const storedTheme = localStorage.getItem("versus.theme");
@@ -492,14 +516,20 @@ async function captureBreakState(page: Page, filename: string, theme: "dark" | "
   expect(proof.storedTheme).toBe(theme);
   expect(proof.theme).toBe(theme);
   if (theme === "dark") expect(proof.background).toBe("rgb(13, 17, 24)");
+  else expect(proof.background).toBe("rgb(238, 241, 246)");
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   fs.mkdirSync(screenshotDir, { recursive: true });
-  const image = await page.screenshot({ path: path.join(screenshotDir, filename), animations: "disabled" });
-  expect(image.readUInt32BE(16)).toBe(proof.viewport.width * proof.deviceScaleFactor);
-  expect(image.readUInt32BE(20)).toBe(proof.viewport.height * proof.deviceScaleFactor);
+  const panel = process.env.E2E_KUBERNETES_AUTO_DETECT_DOCS === "1" && filename.endsWith("-break-logs.png") ? page.getByRole("region", { name: "Logs at break", exact: true }) : undefined;
+  const image = panel
+    ? await panel.screenshot({ path: path.join(screenshotDir, filename), animations: "disabled" })
+    : await page.screenshot({ path: path.join(screenshotDir, filename), animations: "disabled" });
+  if (!panel) {
+    expect(image.readUInt32BE(16)).toBe(proof.viewport.width * proof.deviceScaleFactor);
+    expect(image.readUInt32BE(20)).toBe(proof.viewport.height * proof.deviceScaleFactor);
+  }
   const manifestPath = path.join(screenshotDir, "manifest.json");
   const manifest = fs.existsSync(manifestPath) ? JSON.parse(fs.readFileSync(manifestPath, "utf8")) as { images: Record<string, unknown> } : { images: {} };
-  manifest.images[filename] = { classification: "F: synthetic API-intercepted UI fixture, not live-cluster acceptance", spec: "tests/e2e/kubernetes-overview.spec.ts", config: "tests/e2e/playwright.config.ts", sha256: createHash("sha256").update(image).digest("hex"), ...proof };
+  manifest.images[filename] = { classification, spec: "tests/e2e/kubernetes-overview.spec.ts", config: "tests/e2e/playwright.config.ts", sha256: createHash("sha256").update(image).digest("hex"), ...proof, dimensions: { width: image.readUInt32BE(16), height: image.readUInt32BE(20) } };
   fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
   return proof;
 }
@@ -512,7 +542,7 @@ test.beforeEach(async ({ request }, testInfo) => {
   if (!timelineCapture && !trafficCapture) return;
   test.setTimeout(240_000);
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
-  const state = process.env.HARNESS_STATE_DIR || path.join(root, "plans/harness-run/.state");
+  const state = harnessRuntimeStateDir();
   const fakePort = Number(process.env.HARNESS_FAKEKUBE_PORT || 19443);
   const prometheusPort = Number(process.env.HARNESS_PROMETHEUS_PORT || 19090);
   const pushgatewayPort = Number(process.env.HARNESS_PUSHGATEWAY_PORT || 19091);
@@ -861,6 +891,71 @@ test.describe("Kubernetes documentation consumer", () => {
     { name: "desktop", width: 1440, height: 1000 },
     { name: "mobile", width: 390, height: 844 },
   ]) {
+    test(`loads kind workload live log documentation ${viewport.name}`, async ({ page }) => {
+      const target = new URL(docsURL!);
+      expect(["localhost", "127.0.0.1", "[::1]"]).toContain(target.hostname);
+      await page.setViewportSize({ width: viewport.width, height: viewport.height });
+      await page.goto(`${target.origin}/#/agent/connectors/kubernetes`);
+      const article = page.locator(".markdown-section");
+      await expect(article.getByRole("heading", { name: "Live logs", exact: true })).toBeVisible();
+      for (const kind of ["deployment", "statefulset"]) {
+        const filename = `kubernetes-${kind}-live-logs.png`;
+        const image = article.locator(`img[src$="${filename}"]`);
+        await image.scrollIntoViewIfNeeded();
+        await expect(image).toBeVisible();
+        await expect.poll(() => image.evaluate((element) => {
+          const bitmap = element as HTMLImageElement;
+          const bounds = bitmap.getBoundingClientRect();
+          return bitmap.complete && bitmap.naturalWidth === 1440 && bounds.left >= 0 && bounds.right <= innerWidth;
+        })).toBe(true);
+        const response = await page.request.get(new URL((await image.getAttribute("src"))!, page.url()).href);
+        expect(response.status()).toBe(200);
+        expect(response.headers()["content-type"]).toContain("image/png");
+        const published = fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../src/docs/images", filename));
+        expect(createHash("sha256").update(await response.body()).digest("hex")).toBe(createHash("sha256").update(published).digest("hex"));
+        expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+        await page.screenshot({ path: capturePath(`kubernetes-${kind}-live-logs-docs`, viewport.width, "light", "consumer"), animations: "disabled" });
+      }
+    });
+
+    test(`verifies refreshed issue-alert documentation assets ${viewport.name}`, async ({ page }) => {
+      const target = new URL(docsURL!);
+      expect(["localhost", "127.0.0.1", "[::1]"]).toContain(target.hostname);
+      await page.setViewportSize({ width: viewport.width, height: viewport.height });
+      await page.goto(`${target.origin}/#/agent/kubernetes/auto-detect-issue`);
+      await expect(page.getByRole("heading", { name: "Automatically Detect Kubernetes Issues", exact: true })).toBeVisible();
+      await expect(page.getByRole("heading", { name: "Alerts", exact: true })).toBeVisible();
+      const alerts = page.locator('.markdown-section img[src$="kubernetes-auto-detect-issue-alerts.png"]');
+      await expect(alerts).toHaveAttribute("alt", /alerts enabled and Critical selected.*synthetic demonstration data/);
+      for (const image of await page.locator(".markdown-section img").all()) {
+        const response = await page.request.get(new URL((await image.getAttribute("src"))!, page.url()).href);
+        expect(response.status()).toBe(200);
+        await image.scrollIntoViewIfNeeded();
+        await expect(image).toBeVisible();
+        await expect.poll(() => image.evaluate((element) => {
+          const bitmap = element as HTMLImageElement;
+          const bounds = bitmap.getBoundingClientRect();
+          return bitmap.complete && bitmap.naturalWidth > 0 && bitmap.naturalHeight > 0 && bounds.left >= 0 && bounds.right <= innerWidth;
+        })).toBe(true);
+      }
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+      for (const filename of [
+        "kubernetes-auto-detect-issues-overview.png",
+        "kubernetes-auto-detect-issues-details.png",
+        "kubernetes-auto-detect-issue-alerts.png",
+      ]) {
+        // Confirm the embedded captures still match the inspected published assets.
+        const response = await page.request.get(`${target.origin}/docs/images/${filename}`);
+        expect(response.status()).toBe(200);
+        expect(response.headers()["content-type"]).toContain("image/png");
+        const image = await response.body();
+        expect(image.readUInt32BE(16)).toBe(1440);
+        expect(image.readUInt32BE(20)).toBe(1000);
+        const published = fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../src/docs/images", filename));
+        expect(createHash("sha256").update(image).digest("hex")).toBe(createHash("sha256").update(published).digest("hex"));
+      }
+    });
+
     test(`loads published Kubernetes images ${viewport.name}`, async ({ page }) => {
       const target = new URL(docsURL!);
       expect(["localhost", "127.0.0.1", "[::1]"]).toContain(target.hostname);
@@ -916,6 +1011,64 @@ test.describe("Kubernetes documentation consumer", () => {
       await expect(page.locator(".markdown-section")).toContainText("changeCapture");
       expect(await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)).toBe(false);
       await page.screenshot({ path: path.join(screenshotDir, `docs-consumer-capture-${viewport.name}.png`), animations: "disabled" });
+    });
+
+    test(`verifies rewritten auto-detect-issue documentation page ${viewport.name}`, async ({ page }) => {
+      const target = new URL(docsURL!);
+      expect(["localhost", "127.0.0.1", "[::1]"]).toContain(target.hostname);
+      const errors: string[] = [];
+      page.on("pageerror", (error) => errors.push(error.message));
+      await page.setViewportSize({ width: viewport.width, height: viewport.height });
+      await page.goto(`${target.origin}/#/agent/kubernetes/auto-detect-issue`);
+      for (const heading of [
+        "Automatically Detect Kubernetes Issues",
+        "Automatically Detected, Grouped Issues",
+        "Timeline Changes and Crashes",
+        "Captured Logs",
+        "Alerts",
+        "Investigate with DevOps Agent",
+      ]) {
+        await expect(page.getByRole("heading", { name: heading, exact: true })).toBeVisible();
+      }
+      const expectedImages = [
+        "kubernetes-auto-detect-issues-overview.png",
+        "kubernetes-auto-detect-break-logs.png",
+        "kubernetes-issue-alert-flow.svg",
+      ];
+      const images = page.locator(".markdown-section img");
+      await expect(images).toHaveCount(expectedImages.length);
+      for (const filename of expectedImages) {
+        const img = page.locator(`.markdown-section img[src$="${filename}"]`);
+        const src = await img.getAttribute("src");
+        expect(src).toBeTruthy();
+        const response = await page.request.get(new URL(src!, page.url()).href);
+        expect(response.status()).toBe(200);
+        await img.scrollIntoViewIfNeeded();
+        await expect(img).toBeVisible();
+        await expect.poll(() => img.evaluate((element) => {
+          const bitmap = element as HTMLImageElement;
+          const box = bitmap.getBoundingClientRect();
+          return bitmap.complete && bitmap.naturalWidth > 0 && bitmap.naturalHeight > 0 && box.left >= 0 && box.right <= window.innerWidth;
+        })).toBe(true);
+      }
+      expect(await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)).toBe(false);
+      fs.mkdirSync(screenshotDir, { recursive: true });
+      await page.screenshot({ path: path.join(screenshotDir, `docs-consumer-auto-detect-issue-${viewport.name}.png`), fullPage: true, animations: "disabled" });
+
+      await page.locator(".markdown-section").getByRole("link", { name: "Configuration", exact: true }).click();
+      await expect(page.getByRole("heading", { name: "Kubernetes Configuration", exact: true })).toBeVisible();
+      await expect(page).toHaveURL(/agent\/kubernetes\/configuration$/);
+
+      await page.goto(`${target.origin}/#/agent/kubernetes/auto-detect-issue`);
+      await expect(page.getByRole("heading", { name: "Automatically Detect Kubernetes Issues", exact: true })).toBeVisible();
+      await page.locator(".markdown-section").getByRole("link", { name: "Kubernetes connector guide", exact: true }).click();
+      await expect(page.getByRole("heading", { name: "Kubernetes Connector and Dashboard", exact: true })).toBeVisible();
+      await expect(page).toHaveURL(/agent\/connectors\/kubernetes$/);
+
+      await page.goto(`${target.origin}/#/agent/kubernetes/auto-detect-issue?id=alerts`);
+      await expect(page.getByRole("heading", { name: "Alerts", exact: true })).toBeInViewport();
+      expect(await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)).toBe(false);
+      expect(errors).toEqual([]);
     });
 
     test(`reveals active documentation item on navigation and reload ${viewport.name}`, async ({ page }) => {
@@ -1209,6 +1362,7 @@ test.describe("Live Kubernetes explorer captures", () => {
       await expect(workloadsTab).toHaveAttribute("aria-selected", "true");
       await page.getByLabel("Workload namespace").fill("payments");
       await page.getByLabel("Resource name").fill("checkout-api-0");
+      const streamResponse = page.waitForResponse((response) => new URL(response.url()).pathname.endsWith("/logs/stream"));
       await page.getByRole("button", { name: "Select Pod payments/checkout-api-0", exact: true }).click();
       const detail = page.getByRole("dialog", { name: "Details panel" });
       await expect(detail).toBeVisible();
@@ -1217,7 +1371,6 @@ test.describe("Live Kubernetes explorer captures", () => {
       await expect(detail.getByText("No object-scoped events were returned.", { exact: true })).toBeVisible();
       fs.mkdirSync(screenshotDir, { recursive: true });
       await page.screenshot({ path: path.join(screenshotDir, `drawer-events-${viewport.name}.png`), fullPage: true, animations: "disabled" });
-      const streamResponse = page.waitForResponse((response) => new URL(response.url()).pathname.endsWith("/logs/stream"));
       await detail.getByRole("tab", { name: "Logs", exact: true }).click();
       const streamed = await streamResponse;
       expect(streamed.status()).toBe(200);
@@ -1227,6 +1380,7 @@ test.describe("Live Kubernetes explorer captures", () => {
       await expect(detail.getByLabel("Log connection status")).toHaveText("live");
       await expect(output).toContainText("REDACTED");
       await expect(detail).not.toContainText("super-secret-value");
+      if (viewport.name === "mobile") await detail.getByRole("button", { name: "More", exact: true }).click();
       await detail.getByLabel("Pause logs").click();
       const timestampPattern = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/g;
       for (const enabled of [true, false, true]) {
@@ -1806,14 +1960,15 @@ test.describe("Kubernetes repaired snapshot delta", () => {
       const response = await route.fetch();
       await route.fulfill({ response, json: { ...await response.json(), events: [{ resource_id: "core~v1~events", kind: "Event", namespace: "payments", name: "checkout-backoff", uid: "synthetic-event", summary: { reason: "BackOff", message: "Synthetic checkout container restart delayed", count: 9, lastTimestamp: "2026-10-06T12:00:00Z" } }] } });
     });
-    await openApp(page, "/agent/kubernetes?view=overview");
+    await openApp(page, "/agent/kubernetes?view=resources");
     await page.getByRole("button", { name: "Select Pod payments/checkout-api-0", exact: true }).click();
     const detail = page.getByRole("dialog", { name: "Details panel", exact: true });
     await detail.getByRole("tab", { name: "Events", exact: true }).click();
     const events = detail.getByRole("region", { name: "Object-scoped events", exact: true });
     await expect(events.getByRole("heading", { name: "BackOff", exact: true })).toBeVisible();
     await expect(events).toContainText("Synthetic checkout container restart delayed");
-    await expect(events).toContainText("Count 9; 2026-10-06T12:00:00Z");
+    await expect(events).toContainText("9");
+    await expect(events).toContainText("2026-10-06T12:00:00Z");
     await expect(detail.getByText("No object-scoped events were returned.", { exact: true })).toHaveCount(0);
     fs.mkdirSync(screenshotDir, { recursive: true });
     await page.screenshot({ path: path.join(screenshotDir, "delta-drawer-populated-desktop.png"), fullPage: true, animations: "disabled" });
@@ -1904,7 +2059,7 @@ test.describe("Kubernetes repaired snapshot delta", () => {
 test.describe("Live Pod stream acceptance", () => {
   test.skip(process.env.E2E_KUBERNETES_BACKEND !== "fake", "requires the real harness fake Kubernetes backend");
   const logPath = "/api/v1/namespaces/payments/pods/checkout-api-0/log";
-  const state = process.env.HARNESS_STATE_DIR || path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../../plans/harness-run/.state");
+  const state = harnessRuntimeStateDir();
   const ca = path.join(state, "fakekube/ca.crt");
   const counters = () => streamCounters();
   const current = async (container = "api", previous = false) => (await counters()).find((counter) => counter.path === logPath && counter.container === container && counter.previous === previous && counter.follow === !previous);
@@ -1942,6 +2097,16 @@ test.describe("Live Pod stream acceptance", () => {
       const output = detail.getByLabel("Pod log output");
       const lines = output.locator("[data-log-key]");
       await expect(output).toContainText("REDACTED");
+      await expect.poll(() => lines.count()).toBeGreaterThanOrEqual(1);
+      expect(await lines.count()).toBeLessThan(32);
+      const firstLinePause = await current();
+      expect(firstLinePause?.active).toBe(1);
+      if (viewport.name === "mobile") await detail.getByRole("button", { name: "More", exact: true }).click();
+      await detail.getByLabel("Pause logs").click();
+      await expect(detail.getByLabel("Log connection status")).toHaveText("paused");
+      await expectStreamCancelled(firstLinePause!, () => current());
+      await detail.getByLabel("Resume logs").click();
+      await expect.poll(() => requests.at(-1)?.searchParams.has("cursor")).toBe(true);
       await expect(output).toContainText("fakekube follow line 30");
       await expect(output).toContainText("[oversized log line omitted]");
       await expect(output).not.toContainText(rawSecrets);
@@ -1976,9 +2141,11 @@ test.describe("Live Pod stream acceptance", () => {
       await expect(repeated).toHaveCount(2);
       expect((await lines.evaluateAll((elements) => elements.map((element) => element.getAttribute("data-log-key")))).slice(0, pausedKeys.length)).toEqual(pausedKeys);
       expect((await current())!.since_time).toBeTruthy();
-      await detail.getByLabel("Follow", { exact: true }).uncheck();
-      await expect(detail.getByLabel("Follow", { exact: true })).not.toBeChecked();
+      // Following is automatic: there is no control to toggle, and leaving the
+      // newest line is what stops it. The way back is offered instead.
+      await expect(detail.getByRole("button", { name: "Jump to latest", exact: true })).toHaveCount(0);
       await output.evaluate((element) => { element.scrollTop = 0; element.dispatchEvent(new Event("scroll")); });
+      await expect(detail.getByRole("button", { name: "Jump to latest", exact: true })).toBeVisible();
       const heldKeys = await lines.count();
       await expect.poll(() => lines.count()).toBeGreaterThan(heldKeys + 3);
       expect(await output.evaluate((element) => element.scrollTop)).toBeLessThanOrEqual(1);
@@ -1990,23 +2157,22 @@ test.describe("Live Pod stream acceptance", () => {
       await detail.getByLabel("Log filter").fill(".");
       await expect(output).toHaveText("No log lines match this filter.");
       await detail.getByLabel("Log filter").fill("");
-      await detail.getByLabel("Follow", { exact: true }).check();
-      await detail.getByLabel("Scroll logs to bottom").click();
+      await detail.getByRole("button", { name: "Jump to latest", exact: true }).click();
       await expect.poll(() => output.evaluate((element) => element.scrollHeight - element.scrollTop - element.clientHeight)).toBeLessThanOrEqual(48);
       await output.evaluate((element) => { element.scrollTop = 0; element.dispatchEvent(new Event("scroll")); });
       const scrolledKeys = await lines.count();
       await expect.poll(() => lines.count()).toBeGreaterThan(scrolledKeys + 3);
       expect(await output.evaluate((element) => element.scrollTop)).toBeLessThanOrEqual(1);
-      await detail.getByLabel("Scroll logs to bottom").click();
+      await detail.getByRole("button", { name: "Jump to latest", exact: true }).click();
       const beforeChange = (await current())!.cancelled;
       await detail.getByLabel("Log since seconds").selectOption("60");
       await expect.poll(() => requests.at(-1)?.searchParams.get("since_seconds")).toBe("60");
       await expect.poll(async () => (await current())!.cancelled).toBeGreaterThan(beforeChange);
-      await detail.getByLabel("Log tail lines").selectOption("100");
-      await expect.poll(() => requests.at(-1)?.searchParams.get("tail_lines")).toBe("100");
+      await detail.getByLabel("Log since seconds").selectOption("86401");
+      await expect.poll(() => requests.at(-1)?.searchParams.get("tail_lines")).toBe("5000");
       const containers = await detail.getByLabel("Log container").locator("option").evaluateAll((options) => options.map((option) => (option as HTMLOptionElement).value));
       expect(containers).toEqual(["api", "sidecar", "setup", "debug"]);
-      await expect(detail.getByLabel("Log container").locator("option")).toHaveText(["api (regular)", "sidecar (regular)", "setup (init)", "debug (ephemeral)"]);
+      await expect(detail.getByLabel("Log container").locator("option")).toHaveText(["api", "sidecar", "init:setup", "debug (ephemeral)"]);
       await expect.poll(async () => (await current())?.active).toBe(1);
       const switched = (await current())!;
       const alternative = "sidecar";
@@ -2052,7 +2218,8 @@ test.describe("Live Pod stream acceptance", () => {
         const previousRequestStart = requests.length;
         await detail.getByLabel("Previous container logs").check();
         await expect(detail.getByLabel("Log connection status")).toHaveText("error");
-        await expect(detail.getByRole("alert")).toContainText("previous_unavailable Previous container logs are unavailable. Select current container logs.");
+        await expect(output).toContainText("previous_unavailable Previous container logs are unavailable. Select current container logs.");
+        await expect(output).not.toContainText("resumed after reconnect at");
         const previousRequests = requests.slice(previousRequestStart);
         expect(previousRequests).toHaveLength(1);
         expect(previousRequests[0].searchParams.get("container")).toBe(container);
@@ -2111,14 +2278,18 @@ test.describe("Live Pod stream acceptance", () => {
       const detail = page.getByRole("dialog", { name: "Details panel" });
       const tabs = detail.getByRole("tablist", { name: "Resource detail views" });
       await expect(tabs.getByRole("tab", { name: "Overview", exact: true })).toHaveAttribute("aria-selected", "true");
-      await expect(tabs.getByRole("tab", { name: /^(Logs|Actions)$/ })).toHaveCount(0);
+      await expect(tabs.getByRole("tab", { name: /^(Actions|Metrics|Diagnosis)$/ })).toHaveCount(0);
+      await expect(tabs.getByRole("tab")).toHaveText(["Overview", "Logs", "Events", "YAML", "Related", "Timeline"]);
       await expect(page).not.toHaveURL(/tab=actions/);
       await tabs.getByRole("tab", { name: "Events", exact: true }).focus();
       await page.keyboard.press("ArrowRight");
       await expect(tabs.getByRole("tab", { name: "YAML", exact: true })).toBeFocused();
-      await page.evaluate(() => { window.history.pushState(null, "", "/agent/kubernetes?r=apps~v1~deployments/payments/checkout-api&tab=logs"); window.dispatchEvent(new PopStateEvent("popstate")); });
+      await page.evaluate(() => { window.history.pushState(null, "", "/agent/kubernetes?r=apps~v1~deployments/payments/checkout-api&tab=metrics"); window.dispatchEvent(new PopStateEvent("popstate")); });
       await expect(tabs.getByRole("tab", { name: "Overview", exact: true })).toHaveAttribute("aria-selected", "true");
-      await expect(page).not.toHaveURL(/tab=logs/);
+      await expect(page).not.toHaveURL(/tab=metrics/);
+      await page.evaluate(() => { window.history.pushState(null, "", "/agent/kubernetes?r=apps~v1~deployments/payments/checkout-api&tab=logs"); window.dispatchEvent(new PopStateEvent("popstate")); });
+      await expect(tabs.getByRole("tab", { name: "Logs", exact: true })).toHaveAttribute("aria-selected", "true");
+      await expect(page).toHaveURL(/tab=logs/);
       await page.keyboard.press("Escape");
       await expect(detail).toHaveCount(0);
       await page.getByRole("tab", { name: "Topology", exact: true }).click();
@@ -2148,12 +2319,130 @@ test.describe("Live Pod stream acceptance", () => {
 test.describe("Pod log streaming fixtures", () => {
   test.use({ deviceScaleFactor: Number(process.env.E2E_KUBERNETES_CAPTURE_SCALE || "1") });
 
+  test("full Logs workload filter fills the left edge while Pod levels and mobile actions remain intact", async ({ page }, testInfo) => {
+    await page.emulateMedia({ colorScheme: "dark" });
+    await page.addInitScript(() => localStorage.setItem("versus.theme", "dark"));
+    await page.route("**/api/admin/kubernetes/clusters", (route) => route.fulfill({ json: { multiple: false, clusters: [] } }));
+    const measurements = [];
+    for (const width of [1440, 1024, 390]) {
+      await page.setViewportSize({ width, height: 900 });
+      for (const [kind, resourceID] of [["Deployment", "apps~v1~deployments"], ["StatefulSet", "apps~v1~statefulsets"], ["Pod", "core~v1~pods"]] as const) {
+        await page.route("**/describe**", (route) => route.fulfill({ json: { resource: { kind, resource_id: resourceID, namespace: "payments", name: "filter-fixture", uid: "filter-fixture", summary: { log_containers: [{ name: "app", type: "regular" }] } }, events: [] } }));
+        await openApp(page, `/agent/kubernetes?r=${resourceID}/payments/filter-fixture&tab=logs`);
+        const viewer = page.getByRole("dialog", { name: "Details panel" }).locator('.resource-log-viewer[data-compact="false"]');
+        await expect(viewer.getByLabel("Log filter")).toBeVisible();
+        await expect(viewer.getByLabel("Pause logs")).toBeVisible();
+        const geometry = await viewer.evaluate((element) => {
+          const box = (selector: string) => {
+            const rect = element.querySelector(selector)!.getBoundingClientRect();
+            return { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom, width: rect.width };
+          };
+          return { row: box(".log-secondary"), filter: box(".log-filter-wrap"), actions: box(".log-actions"), levels: element.querySelector(".log-levels") ? box(".log-levels") : null, overflow: document.documentElement.scrollWidth > window.innerWidth };
+        });
+        measurements.push({ width, kind, ...geometry });
+        expect(geometry.overflow).toBe(false);
+        expect(geometry.actions.right).toBeLessThanOrEqual(geometry.row.right + 1);
+        if (kind !== "Pod" || width < 640) expect(Math.abs(geometry.filter.left - geometry.row.left)).toBeLessThanOrEqual(1);
+        if (width < 640) {
+          expect(Math.abs(geometry.filter.right - geometry.row.right)).toBeLessThanOrEqual(1);
+          expect(geometry.actions.top).toBeGreaterThanOrEqual(geometry.filter.bottom);
+        } else {
+          expect(geometry.actions.left - geometry.filter.right).toBeCloseTo(8, 0);
+          expect(Math.abs(geometry.actions.top - geometry.filter.top)).toBeLessThan(8);
+          if (kind !== "Pod") expect(geometry.filter.width).toBeGreaterThan(352);
+        }
+        if (kind === "Pod") {
+          expect(geometry.levels).not.toBeNull();
+          expect(Math.abs(geometry.levels!.left - geometry.row.left)).toBeLessThanOrEqual(1);
+          if (width >= 640) expect(geometry.filter.left).toBeGreaterThanOrEqual(geometry.levels!.right);
+        } else expect(geometry.levels).toBeNull();
+        await viewer.screenshot({ path: capturePath("log-filter", width, "dark", kind) });
+      }
+    }
+    await testInfo.attach("log-filter-geometry", { body: JSON.stringify(measurements, null, 2), contentType: "application/json" });
+  });
+
+  for (const width of [390, 320]) for (const theme of ["dark", "light"] as const) {
+    test(`Break timeline log caption bounds ${width} ${theme} theme`, async ({ page }, testInfo) => {
+      await page.setViewportSize({ width, height: 844 });
+      await openApp(page, `/agent/kubernetes?view=timeline&root_uid=checkout-uid&namespace=shop&center=${new Date(Date.now() - 5 * 60_000).toISOString()}`);
+      const chart = page.getByRole("region", { name: "Resource timeline chart", exact: true });
+      await expect(page.getByRole("region", { name: "Logs at break", exact: true }).getByRole("log")).toContainText("payment client timeout");
+      await expect(chart.locator(".break-log-window-caption")).toBeVisible();
+      const start = Date.parse((await chart.getAttribute("data-since"))!);
+      const end = Date.parse((await chart.getAttribute("data-until"))!);
+      const measurements = [];
+      for (const edge of ["left", "right"] as const) for (const duration of [240_000, 30_000]) {
+        const from = edge === "left" ? start + 30_000 : end - duration - 30_000;
+        const url = new URL(page.url());
+        url.searchParams.set("logs_from", new Date(from).toISOString());
+        url.searchParams.set("logs_to", new Date(from + duration).toISOString());
+        await page.goto(url.href);
+        await expect(page.getByRole("region", { name: "Logs at break", exact: true }).getByRole("log")).toContainText("payment client timeout");
+        await expect(chart).toHaveAttribute("data-since", new Date(start).toISOString());
+        const caption = chart.locator(".break-log-window-caption");
+        await expect(caption).toBeVisible();
+        await chart.evaluate((element, edge) => { element.scrollLeft = edge === "left" ? 0 : element.scrollWidth - element.clientWidth; }, edge);
+        await expect.poll(async () => caption.evaluate((element) => {
+          const rect = element.getBoundingClientRect();
+          const scroll = element.closest(".resource-timeline-scroll")!.getBoundingClientRect();
+          return rect.left >= scroll.left + 132 - 1 && rect.right <= scroll.right + 1;
+        })).toBe(true);
+        const bounds = await caption.evaluate((element) => {
+          const rect = element.getBoundingClientRect();
+          const plot = element.closest(".break-log-bracket-plot")!.getBoundingClientRect();
+          const scroll = element.closest(".resource-timeline-scroll")!.getBoundingClientRect();
+          const range = document.createRange(); range.selectNodeContents(element);
+          const text = Array.from(range.getClientRects()).map((line) => ({ left: line.left, right: line.right, top: line.top, bottom: line.bottom }));
+          return {
+            caption: { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom },
+            plot: { left: plot.left, right: plot.right }, visible: { left: scroll.left + 132, right: scroll.right },
+            text, captionOverflow: element.scrollWidth > element.clientWidth,
+            pageOverflow: document.documentElement.scrollWidth > window.innerWidth,
+            controlsOverlap: Array.from(document.querySelectorAll(".resource-timeline-break-pill, .resource-timeline-now-label, .break-log-handle")).some((control) => {
+              const other = control.getBoundingClientRect();
+              return rect.left < other.right && rect.right > other.left && rect.top < other.bottom && rect.bottom > other.top;
+            }),
+          };
+        });
+        expect(bounds.caption.left).toBeGreaterThanOrEqual(bounds.plot.left - 1);
+        expect(bounds.caption.right).toBeLessThanOrEqual(bounds.plot.right + 1);
+        expect(bounds.captionOverflow).toBe(false);
+        expect(bounds.pageOverflow).toBe(false);
+        expect(bounds.controlsOverlap).toBe(false);
+        expect(bounds.text.length).toBeGreaterThan(0);
+        for (const line of bounds.text) {
+          expect(line.left).toBeGreaterThanOrEqual(bounds.caption.left);
+          expect(line.right).toBeLessThanOrEqual(bounds.caption.right);
+          expect(line.top).toBeGreaterThanOrEqual(bounds.caption.top);
+          expect(line.bottom).toBeLessThanOrEqual(bounds.caption.bottom);
+        }
+        const handle = chart.getByRole("slider", { name: "Log window end" });
+        await expect(handle).toBeInViewport();
+        await handle.focus();
+        await expect(handle).toBeFocused();
+        const previous = await handle.getAttribute("aria-valuenow");
+        await page.keyboard.press("ArrowLeft");
+        if (duration > 30_000) await expect(handle).not.toHaveAttribute("aria-valuenow", previous!);
+        measurements.push({ edge, duration, ...bounds });
+      }
+      await testInfo.attach("caption-bounds", { body: JSON.stringify({ classification: "synthetic API fixture", width, theme, measurements }), contentType: "application/json" });
+      await testInfo.attach("caption-mobile", { body: await page.screenshot(), contentType: "image/png" });
+    });
+  }
+
   test.beforeEach(async ({ page }, testInfo) => {
     const overviewRefresh = testInfo.title.startsWith("Overview refresh");
     const breakTimeline = testInfo.title.startsWith("Break timeline");
+    const focusRegression = testInfo.title.includes("selected marker removal") || testInfo.title.includes("external controls retain focus");
+    const lightTheme = testInfo.title.includes("light theme");
     const fullOverview = testInfo.title === "Break timeline full populated dark Overview documentation";
+    const guideAlerts = { enabled: false, level: "critical", enabled_at: "", can_write: true, available: true, reason: "", links_ready: true, channels_enabled: true };
     const overviewCounts = { Namespace: 3, Node: 12, Ingress: 2, Gateway: 1, HTTPRoute: 3, Service: 9, Deployment: 3, ReplicaSet: 6, StatefulSet: 1, DaemonSet: 1, Job: 2, CronJob: 1, Pod: 28, HorizontalPodAutoscaler: 2, ConfigMap: 12, Secret: 8, PersistentVolumeClaim: 4, Event: 26 };
-    if (breakTimeline) await page.addInitScript(() => localStorage.setItem("versus.theme", "dark"));
+    if (breakTimeline) {
+      await page.emulateMedia({ colorScheme: lightTheme ? "light" : "dark" });
+      await page.addInitScript((theme) => localStorage.setItem("versus.theme", theme), lightTheme ? "light" : "dark");
+    }
     const fullRootHistory = testInfo.title.startsWith("Break timeline full related history");
     const diagnostics = testInfo.title.includes("secondary diagnostics");
     const coldHistory = testInfo.title.includes("collapsed issue uncertainty");
@@ -2174,6 +2463,7 @@ test.describe("Pod log streaming fixtures", () => {
       { root: { kind: "DaemonSet", namespace: "kube-system", name: "node-agent", uid: "node-agent-uid" }, rule: "workload.unavailable", severity: "critical", count: 7, of: 12, broken: true, broke_at: at(3), history: "complete", untracked: ["Secret"], evidence: { warning_events: 0, from: at(33), to: at(1) } },
     ];
     const linkedHistory = Array.from({ length: 24 }, (_, index) => ({ id: `linked-${index}`, cluster: "fixture", kind: "ConfigMap", namespace: "shop", name: `checkout-settings-${index}`, uid: `config-${index}`, type: "config_changed" as const, at: at(7 + index / 10) }));
+    if (process.env.E2E_KUBERNETES_AUTO_DETECT_DOCS === "1") roots[0].evidence = { ...roots[0].evidence!, restarts: 44, warning_reasons: [{ reason: "BackOff", count: 18 }] };
     if (testInfo.title.startsWith("Break timeline crash evidence")) {
       roots[0].evidence = { ...roots[0].evidence!, partial: true, restarts: 44,
         terminations: [{ reason: "Error", exit_code: 137, exit_hint: "SIGKILL", count: 2, restarts: 41, last: at(2) }, { reason: "Error", exit_code: 1, init: true, count: 1, last: at(1) }, { reason: "Error", exit_code: 137, signal: "SIGKILL", count: 1, last: at(1) }],
@@ -2244,8 +2534,8 @@ test.describe("Pod log streaming fixtures", () => {
       roots[0].changes = linkedHistory.slice(0, 3).map((change) => ({ change, relation: "used_by", lead_seconds: 120 }));
       roots[0].more_changes = 21;
     }
-    const pod = { resource_id: "core~v1~pods", kind: "Pod", namespace: "payments", name: "checkout-api-0", summary: { phase: "Running", log_containers: [{ name: "app", type: "regular" }, { name: "setup", type: "init" }, { name: "debug", type: "ephemeral" }] } };
-    const deployment = { resource_id: "apps~v1~deployments", kind: "Deployment", namespace: "payments", name: "checkout-api", summary: { ready_replicas: 1, desired_replicas: 1 } };
+    const pod = { resource_id: "core~v1~pods", kind: "Pod", namespace: "payments", name: "checkout-api-0", uid: "pod-checkout-api-0", summary: { phase: "Running", log_containers: [{ name: "app", type: "regular" }, { name: "setup", type: "init" }, { name: "debug", type: "ephemeral" }] } };
+    const deployment = { resource_id: "apps~v1~deployments", kind: "Deployment", namespace: "payments", name: "checkout-api", uid: "deploy-checkout-api", summary: { ready_replicas: 1, desired_replicas: 1 } };
     await page.addInitScript((counts) => {
       const signals: Array<{ url: string; aborted: boolean }> = [];
       Object.defineProperty(window, "podStreamSignals", { value: signals });
@@ -2294,6 +2584,7 @@ test.describe("Pod log streaming fixtures", () => {
         if (pathname === "/api/admin/kubernetes/index/status") return route.fulfill({ json: sync });
       }
       if (pathname.endsWith("/logs/stream")) {
+        if (pathname.includes("/workloads/")) return route.fulfill({ contentType: "text/event-stream", body: `event: sources\ndata: ${JSON.stringify({ workload_uid: "checkout-uid", pods: [{ uid: "pod-live", name: "checkout-7d9f8c-p9m1z", containers: ["api"], init_containers: [], main_container: "api", admitted: true }], truncated: false })}\n\nevent: line\ndata: ${JSON.stringify({ workload_uid: "checkout-uid", pod_uid: "pod-live", pod: "checkout-7d9f8c-p9m1z", namespace: "shop", container: "api", incarnation: "1", source_id: "src-live", text: "live workload snapshot line", timestamp: "2026-10-07T12:00:00Z", sequence: 1, ordinal: 1 })}\n\nevent: end\ndata: {"reason":"complete"}\n\n` });
         if (url.searchParams.get("previous") === "true") return route.fulfill({ contentType: "text/event-stream", body: 'event: error\ndata: {"code":"previous_unavailable","message":"Previous logs unavailable"}\n\nevent: end\ndata: {"reason":"error"}\n\n' });
         const prefix = url.searchParams.get("timestamps") === "false" ? "" : "2026-10-07T12:00:00Z ";
         const lines = Array.from({ length: 300 }, (_, index) => `event: line\ndata: ${JSON.stringify({ text: prefix + (index % 2 ? "repeated token=[REDACTED] a.b" : "repeated axb"), container: url.searchParams.get("container") || "app", timestamp: "2026-10-07T12:00:00Z", sequence: index + 1, ordinal: index + 1, ...((index + 1) % 32 === 0 ? { cursor: `cursor-${index + 1}` } : {}) })}\n\n`).join("");
@@ -2301,6 +2592,8 @@ test.describe("Pod log streaming fixtures", () => {
       }
       if (pathname === "/api/admin/config/agent") return route.fulfill({ json: { enable: breakTimeline, mode: "shadow", sources: [], ai: { enable: breakTimeline }, catalog: {}, miner: {}, regex: { rules: [] }, redaction: {}, service_patterns: [] } });
       if (multiClusterBreak && pathname === "/api/admin/kubernetes/clusters") return route.fulfill({ json: { multiple: true, clusters: ["east", "west"].map((id) => ({ id, provider: "generic", health: "attention", nodes: 12, ready_nodes: 12, pods: 28, running_pods: 19, warnings: 26, broken: 3, ...(testInfo.title.includes("fleet documentation") ? { last_change_at: id === "east" ? at(9) : "invalid-timestamp" } : {}), sync: { state: "ready" }, observed_at: new Date().toISOString() })) } });
+      if (focusRegression && pathname === "/api/admin/kubernetes/clusters") return route.fulfill({ json: { multiple: false, clusters: [] } });
+      if (focusRegression && pathname === "/api/admin/kubernetes/namespaces") return route.fulfill({ json: { items: ["shop", "payments"], sync: { state: "ready", partial: false, age_s: 0 } } });
       if (breakTimeline && pathname === "/api/admin/kubernetes/overview") return route.fulfill({ json: { connector: "kubernetes", cluster_id: "fixture", observed_at: new Date().toISOString(), nodes: 12, ready_nodes: 12, pods: 28, running_pods: 19, namespaces: 3, active_namespaces: 3, workloads: 4, warnings: 26, truncated: diagnostics, omitted_categories: diagnostics ? ["ConfigMap"] : [], partial_failures: failures } });
       if (breakTimeline && pathname === "/api/admin/kubernetes/crashes") {
         const cursor = url.searchParams.get("cursor");
@@ -2315,7 +2608,20 @@ test.describe("Pod log streaming fixtures", () => {
         const limit = Number(url.searchParams.get("limit") || 50);
         return route.fulfill({ json: { items: filtered.slice(offset, offset + limit), ...(offset + limit < filtered.length ? { next: `journal-${offset + limit}` } : {}), since: url.searchParams.get("since")!, until: url.searchParams.get("until")!, retention_from: at(1440), retention_basis: "observed_at", started_at: at(30), gaps: journalFixture ? [{ from: at(50), to: at(45) }] : [], capture_gaps: journalFixture ? [{ from: at(20), to: at(19) }] : [], coverage: { Pod: { from: at(30), to: at(1) } }, limitations: ["polling_observations_only", "journal_not_started_for_full_window", "summary_caps_do_not_limit_journal"], capture: { mode: "continuous", behind: false, last_cycle_at: at(1) }, sync: { state: "ready", age_s: 4, partial: false } } satisfies KubernetesCrashPage });
       }
+      if (breakTimeline && pathname === "/api/admin/kubernetes/break-logs") {
+        const query = url.searchParams;
+        const result: KubernetesBreakLogPage = {
+          window: { from: query.get("since")!, to: query.get("until")! },
+          pods: [{ name: "checkout-removed-pod-0", uid: "removed-pod-uid-0", short: "pod-0", state: "unknown" }, { name: "checkout-7d9f8c-p9m1z", uid: "pod-live", short: "p9m1z", state: "running" }],
+          lines: Array.from({ length: 12 }, (_, index) => ({ at: at(6 - index / 10), pod: index % 2 ? "checkout-7d9f8c-p9m1z" : "checkout-removed-pod-0", pod_uid: index % 2 ? "pod-live" : "removed-pod-uid-0", container: "api", init: false, slot: index > 7 ? "current" : "previous", level: index > 3 && index < 8 ? "error" : "info", text: index > 3 && index < 8 ? "payment client timeout after 5 s (ledger)" : "starting worker pool size=64", source: "captured" })),
+          markers: [{ type: "break", at: at(5), label: "Deployment checkout unavailable" }, { type: "crash", at: at(2), label: "api OOMKilled exit 137" }],
+          counts: { all: 12, errors: 4, warnings: 0 }, rate: Array.from({ length: 7 }, (_, index) => ({ minute: at(10 - index), total: index + 3, errors: index > 3 ? index : 0 })),
+          patterns: [{ template: "payment client timeout", level: "error", count: 4 }, { template: "starting worker pool size=<n>", level: "info", count: 8 }], sources: [{ kind: "captured", name: "fixture", at: at(4) }], coverage: { state: "partial", reason: "restarted_since", tip: true, gaps: [{ from: at(10), to: at(8) }] },
+        };
+        return route.fulfill({ json: result });
+      }
       if (breakTimeline && pathname === "/api/admin/kubernetes/issues") {
+        if (focusRegression && url.searchParams.get("context") === "persisted") return route.fulfill({ json: { items: [], totals: {}, truncated: false, sync: { state: "ready", partial: false, age_s: 0 }, root_context: { root: roots[0].root, occurrence: roots[0], retained: true }, selected_occurrence: roots[0], selection_status: "resolved" } });
         const rootLookup = url.searchParams.has("root_uid");
         if (denialEdge && rootLookup && (++edgeRootReads > 1 || denialEdge[1] === "initial")) return route.fulfill({ status: Number(denialEdge[2]), json: { error: "Synthetic root lookup denied" } });
         const cart: KubernetesIssue = { root: { kind: "Deployment", namespace: "shop", name: "cart", uid: "cart-uid" }, rule: "event.warning", severity: "warning", count: 1, first_seen: at(1), history: "gap" };
@@ -2349,15 +2655,1352 @@ test.describe("Pod log streaming fixtures", () => {
       if (pathname === "/api/admin/kubernetes/top") return route.fulfill({ json: { items: [], total: 0, truncated: false, availability: "unavailable", fresh: false, sync: { state: "ready", partial: false, age_s: 0 } } });
       if (pathname === "/api/admin/kubernetes/workloads") return route.fulfill({ json: { items: [pod, deployment], counts: { Pod: 1, Deployment: 1 }, truncated: false } });
       if (overviewRefresh && pathname === "/api/admin/kubernetes/changes") return route.fulfill({ json: { items: [{ id: "synthetic-creation", cluster: "fixture", kind: "Pod", namespace: pod.namespace, name: pod.name, type: "created", at: changeAt }], gaps: [], sync: { state: "ready", partial: false, age_s: 0 } } });
-      if (pathname.endsWith("/describe")) return route.fulfill({ json: { resource: pathname.includes("deployments") ? deployment : pod, events: [] } });
+      if (pathname.endsWith("/describe")) {
+        if (pathname.includes("checkout-removed-pod-0")) return route.fulfill({ json: { resource: { resource_id: "core~v1~pods", kind: "Pod", namespace: "shop", name: "checkout-removed-pod-0", uid: "removed-pod-uid-0", summary: { phase: "Failed" } }, events: [] } });
+        if (pathname.includes("/deployments/checkout/")) return route.fulfill({ json: { resource: { resource_id: "apps~v1~deployments", kind: "Deployment", namespace: "shop", name: "checkout", uid: "checkout-uid", summary: { ready_replicas: 0, desired_replicas: 7 } }, events: [] } });
+        return route.fulfill({ json: { resource: pathname.includes("deployments") ? deployment : pod, events: [] } });
+      }
+      if (pathname.startsWith("/api/admin/kubernetes/workloads/") && pathname.endsWith("/logs")) return route.fulfill({ json: { lines: [{ at: at(1), pod: "checkout-7d9f8c-p9m1z", container: "api", text: "live workload snapshot line" }], truncated: false } });
       if (pathname.startsWith("/api/admin/kubernetes/workloads/")) return route.fulfill({ json: { ...pod, truncated: false } });
       if (pathname === "/api/admin/kubernetes/resources") return route.fulfill({ json: { items: url.searchParams.get("resource_id") === "core~v1~namespaces" ? [{ resource_id: "core~v1~namespaces", kind: "Namespace", name: "payments" }] : [], truncated: false } });
       if (pathname.includes("/graph")) return route.fulfill({ json: { nodes: [{ id: "deployment", kind: "Deployment", namespace: "payments", name: "checkout-api", group: "payments" }, { id: "pod", kind: "Pod", namespace: "payments", name: "checkout-api-0", group: "payments" }], edges: [{ from: "deployment", to: "pod", type: "manages" }], omitted: {}, sync: { state: "ready", partial: false, age_s: 0 } } });
       if (pathname === "/api/admin/kubernetes/stream") return route.fulfill({ contentType: "text/event-stream", body: "event: heartbeat\ndata: {}\n\n" });
+      if (pathname === "/api/admin/kubernetes/issue-alerts") {
+        if (testInfo.title === "Break timeline auto-detect guide desktop dark" && route.request().method() === "PUT") {
+          const body = route.request().postDataJSON() as { enabled: boolean; level: string };
+          guideAlerts.enabled = body.enabled;
+          guideAlerts.level = body.level;
+          guideAlerts.enabled_at = body.enabled ? "2026-10-20T10:00:00Z" : "";
+        }
+        return route.fulfill({ json: guideAlerts });
+      }
       if (pathname === "/api/admin/kubernetes/traffic") return route.fulfill({ json: { available: false, reason: "No traffic source", window: "15m", unmapped: 0, truncated: false } });
       if (pathname.includes("/enterprise/")) return route.fulfill({ status: 404, json: { error: "Community deployment" } });
       return route.fulfill({ json: { items: [], totals: {}, gaps: [], truncated: false, sync: { state: "ready", partial: false, age_s: 0 } } });
     });
+  });
+
+  // Extend the shared populated timeline fixture; all linked responses here are
+  // synthetic browser evidence, not proof of provider ingestion or authority.
+  async function linkedPendingFixture(page: Page, paging = false, defaultFilters = false) {
+    const now = new Date("2026-10-31T16:00:00Z");
+    await page.clock.install({ time: now });
+    await page.clock.pauseAt(now);
+    await page.addInitScript(() => {
+      const timers: Array<{ scheduledAt: number; dueAt: number }> = [];
+      Object.defineProperty(window, "linkedRetryTimers", { value: timers });
+      const original = window.setTimeout.bind(window);
+      // Observe the hook's first retry without changing its callback or budget.
+      Object.defineProperty(window, "setTimeout", { value: (handler: TimerHandler, delay?: number, ...args: unknown[]) => {
+        if (typeof handler === "function" && handler.name === "refresh" && delay === 15_000) {
+          timers.push({ scheduledAt: Date.now(), dueAt: Date.now() + delay });
+        }
+        return original(handler, delay, ...args);
+      } });
+    });
+    const at = "2026-10-31T15:59:00.123456789Z";
+    const occurrence = "retained-nanos";
+    let reopenArmed = false, session = 0;
+    await page.route("**/api/admin/kubernetes/clusters*", route => route.fulfill({ json: { multiple: false, clusters: [] } }));
+    const issue = { root: { kind: "Deployment", namespace: "shop", name: "checkout", uid: "checkout-uid" },
+      occurrence_id: occurrence, broke_at: at, rule: "pod.crash_loop", severity: "critical", count: 1, broken: true, history: "complete" };
+    await page.route("**/api/admin/kubernetes/issues*", route => {
+      if (reopenArmed) {
+        session++;
+        version = 0;
+        held = undefined;
+        reopenArmed = false;
+      }
+      const query = new URL(route.request().url()).searchParams;
+      const selected = { ...issue, occurrence_id: query.get("occurrence_id") || occurrence, broke_at: query.get("center") || at };
+      return route.fulfill({ json: {
+        items: [selected], selected_occurrence: selected, selection_status: "resolved",
+        root_context: { root: issue.root, occurrence: selected, retained: true }, totals: { critical: 1 }, broken: { total: 1 },
+        sync: { state: "ready", partial: false, age_s: 0 },
+      } });
+    });
+    const reads: Array<{ time: number; query: Record<string, string>; session: number }> = [];
+    const responses: number[] = [], failures: string[] = [];
+    page.on("response", response => {
+      if (new URL(response.url()).pathname.endsWith("/break-logs")) responses.push(response.status());
+    });
+    page.on("requestfailed", request => {
+      if (new URL(request.url()).pathname.endsWith("/break-logs")) failures.push(request.failure()?.errorText || "failed");
+    });
+    let version = 0, empty = false, fail = false, source = "loki-prod", readyAt = "2026-10-31T16:01:30.123456789Z";
+    let held: Promise<void> | undefined;
+    const line = (text: string, timestamp = "2026-10-31T15:58:00.123456789Z"): KubernetesBreakLogPage["lines"][number] => ({
+      at: timestamp, pod: "checkout-retained", pod_uid: "retained-uid", container: "api", init: false,
+      slot: "previous", level: "error", text, source: "linked",
+    });
+    const old = Array.from({ length: 65 }, (_, index) => line(`synthetic old evidence ${index}`));
+    const repeated = line("synthetic repeated identical");
+    await page.route("**/api/admin/kubernetes/break-logs*", async route => {
+      const query = Object.fromEntries(new URL(route.request().url()).searchParams);
+      const time = await page.evaluate(() => Date.now());
+      reads.push({ time, query, session });
+      const responseSource = source, responseVersion = version;
+      // Reopen fixtures follow the resolved server record and first request,
+      // not a guessed wall-clock deadline. Source observation is deliberately old.
+      const responseReadyAt = defaultFilters ? new Date(time + 600_000).toISOString() : readyAt;
+      const sourceAt = defaultFilters ? new Date(time - 360_000).toISOString() : now.toISOString();
+      if (held) await held;
+      if (fail) return route.fulfill({ status: 503, json: { error: "Synthetic late source failure" } }).catch(() => {});
+      const lines = paging && query.cursor === "p2" ? [line("synthetic cursor c"), line("synthetic cursor duplicate")]
+        : paging && query.cursor === "p3" ? [line("synthetic cursor duplicate"), line("synthetic cursor duplicate")]
+        : empty ? [] : [...old, repeated, repeated, ...(responseVersion >= 1 ? [line("synthetic late failure", "2026-10-31T15:57:59.123456789Z"), repeated] : [])];
+      const result: KubernetesBreakLogPage = {
+        ...(paging ? { next: query.cursor === "p3" ? "p4" : query.cursor === "p2" ? "p3" : "p2" } : {}),
+        occurrence_id: query.occurrence_id || occurrence, window: { from: query.since, to: query.until },
+        pods: [{ name: "checkout-retained", uid: "retained-uid", state: "deleted", short: "retained" }],
+        main_container: "api", containers: [{ name: "api", main: true }, { name: "sidecar" }],
+        lines, markers: [{ type: "break", at, label: "synthetic pinned break" }], rate: [],
+        patterns: [{ template: "synthetic old evidence", count: 65, level: "error" }],
+        sources: [{ kind: "linked", name: responseSource, type: "loki", at: sourceAt }],
+        counts: { all: lines.length, errors: lines.length, warnings: 0 },
+        coverage: { state: empty ? "partial" : "pending", reason: empty ? "no_logs" : "linked_pending", tip: false,
+          gaps: [{ from: now.toISOString(), to: query.until, reason: empty ? "no_logs" : "linked_pending",
+            ...(!empty ? { ready_at: responseReadyAt } : {}) }] },
+      };
+      await route.fulfill({ json: result }).catch(() => {});
+    });
+    const url = `/agent/kubernetes?view=timeline&root_uid=checkout-uid&namespace=shop&occurrence_id=${occurrence}&center=${at}${defaultFilters ? "" : "&logs_pod=retained-uid&logs_container=api&logs_mode=previous"}`;
+    const open = async (beforeReady?: () => Promise<void>) => {
+      await openApp(page, url);
+      await expect.poll(async () => {
+        await page.clock.runFor(defaultFilters ? 1 : 100);
+        return page.getByRole("log", { name: "Break log lines" }).count();
+      }).toBe(1);
+      await beforeReady?.();
+      await page.clock.runFor(0);
+      await settle();
+    };
+    const settle = async (advance = 1) => {
+      // Route completion and query notifications run on separate browser tasks.
+      // A zero-time tick cannot drain notifications queued for a future task.
+      const started = await page.evaluate(() => Date.now());
+      await page.waitForTimeout(50);
+      await expect.poll(async () => {
+        expect(await page.evaluate(() => Date.now()) - started).toBeLessThan(100);
+        await page.clock.runFor(advance);
+        return page.getByRole("log", { name: "Break log lines" }).getAttribute("aria-busy");
+      }).toBe("false");
+      await expect.poll(async () => {
+        await page.clock.runFor(1);
+        return page.locator("[data-break-log-spinner] [role=status]").count();
+      }).toBe(0);
+    };
+    const retryOrigin = async (initialRequest: number) => {
+      const timers = await page.evaluate(() => (window as unknown as {
+        linkedRetryTimers: Array<{ scheduledAt: number; dueAt: number }>;
+      }).linkedRetryTimers);
+      const first = timers.find(timer => timer.scheduledAt >= reads[initialRequest].time);
+      expect(first, "Pending readiness must schedule the hook's first retry").toBeDefined();
+      return first!.dueAt - 15_000;
+    };
+    const advanceTo = async (start: number, offset: number) => {
+      const remaining = start + offset - await page.evaluate(() => Date.now());
+      expect(remaining).toBeGreaterThanOrEqual(0);
+      await page.clock.runFor(remaining);
+    };
+    return { reads, responses, failures, url, at, open, settle, retryOrigin, advanceTo, freeze: async () => { await page.clock.runFor(0); },
+      setVersion: (value: number) => { version = value; }, setEmpty: () => { empty = true; },
+      setFail: () => { fail = true; }, setReadyAt: (value: string) => { readyAt = value; },
+      armReopen: () => { reopenArmed = true; },
+      setSource: (value: string) => { source = value; }, hold: (value?: Promise<void>) => { held = value; } };
+  }
+
+  for (const width of [1440, 390]) for (const theme of ["dark", "light"] as const) {
+    test(`Break timeline linked ingestion append and expanded reading ${width} ${theme} theme`, async ({ page }, testInfo) => {
+      await page.setViewportSize({ width, height: width === 390 ? 844 : 1000 });
+      await page.emulateMedia({ colorScheme: theme });
+      await page.addInitScript(value => localStorage.setItem("versus.theme", value), theme);
+      const fixture = await linkedPendingFixture(page);
+      let releaseLoading!: () => void;
+      fixture.hold(new Promise<void>(resolve => { releaseLoading = resolve; }));
+      await fixture.open(async () => {
+        await expect(page.getByRole("log", { name: "Break log lines" })).toHaveAttribute("aria-busy", "true");
+        await page.screenshot({ path: capturePath("linked-break", width, theme, "loading"), animations: "disabled" });
+        fixture.hold(); releaseLoading();
+      });
+      const logs = page.getByRole("region", { name: "Logs at break", exact: true });
+      const output = page.getByRole("log", { name: "Break log lines" });
+      await expect(output).toContainText("synthetic old evidence 64");
+      await fixture.freeze();
+      await expect(logs).toContainText("Waiting for loki-prod to ingest");
+      await expect(logs.getByRole("button", { name: "Log coverage tip" })).toHaveCount(0);
+      const filter = logs.getByRole("textbox", { name: "Search in log window" });
+      await filter.fill("synthetic");
+      await page.clock.runFor(0);
+      await expect.poll(() => fixture.reads.length).toBe(2);
+      await fixture.settle();
+      await expect(output).toContainText("synthetic old evidence 64");
+      const start = await fixture.retryOrigin(1);
+      const sliders = page.getByRole("slider", { name: /Log window (start|end)/ });
+      const bracket = await sliders.evaluateAll(elements => elements.map(element => element.getAttribute("aria-valuenow")));
+      await output.evaluate(element => { element.scrollTop = 200; (element as HTMLElement).dataset.reading = "old"; });
+      const before = await output.evaluate(element => ({ top: element.scrollTop, first: element.querySelector("time")?.parentElement?.parentElement?.textContent }));
+      await page.screenshot({ path: capturePath("linked-break", width, theme, "pending"), animations: "disabled" });
+      fixture.setVersion(1);
+      await fixture.advanceTo(start, 14_999);
+      expect(fixture.reads).toHaveLength(2);
+      await fixture.advanceTo(start, 15_000);
+      await expect.poll(() => fixture.reads.length).toBe(3);
+      await fixture.settle();
+      await expect(output).toContainText("synthetic late failure");
+      await expect(output.getByText("synthetic repeated identical", { exact: true })).toHaveCount(3);
+      expect(await output.evaluate(element => element.scrollTop)).toBe(before.top);
+      expect(await output.getAttribute("data-reading")).toBe("old");
+      expect(await output.evaluate(element => element.querySelector("time")?.parentElement?.parentElement?.textContent)).toBe(before.first);
+      await expect(filter).toHaveValue("synthetic");
+      await expect(filter).toBeFocused();
+      await expect(output).toContainText("synthetic pinned break");
+      await expect(logs.getByRole("combobox", { name: "Log container" })).toHaveValue("api");
+      await expect(logs.getByRole("button", { name: "Previous container", exact: true })).toHaveAttribute("aria-pressed", "true");
+      await expect(logs.getByRole("button", { name: "checkout-retained", exact: true })).toHaveAttribute("aria-pressed", "true");
+      expect(await sliders.evaluateAll(elements => elements.map(element => element.getAttribute("aria-valuenow")))).toEqual(bracket);
+      await fixture.advanceTo(start, 45_000);
+      await expect.poll(() => fixture.reads.length).toBe(4);
+      await fixture.settle();
+      await expect(output.getByText("synthetic repeated identical", { exact: true })).toHaveCount(3);
+      await logs.getByRole("button", { name: "Expand logs", exact: true }).click();
+      const expanded = page.getByRole("dialog", { name: "Logs at break", exact: true });
+      await expect(expanded).toBeVisible();
+      await expect(expanded.getByRole("log")).toContainText("synthetic late failure");
+      await expect(expanded.getByRole("textbox", { name: "Search in log window" })).toHaveValue("synthetic");
+      expect.soft(await expanded.getByRole("log").evaluate(element => element.scrollTop), "Expanding the still-open reader must preserve its reading position").toBe(before.top);
+      expect.soft(await expanded.getByRole("log").evaluate(element => element.querySelector("time")?.parentElement?.parentElement?.textContent),
+        "Changing reader size must not reorder the appended earlier failure before existing rows").toBe(before.first);
+      await page.screenshot({ path: capturePath("linked-break", width, theme, "expanded-pending"), animations: "disabled" });
+      expect.soft(await expanded.getByText(/Waiting for .* to ingest/).count(), "Expanded reader must explain why more linked evidence is pending").toBe(1);
+      await page.keyboard.press("Escape");
+      await expect(expanded).toHaveCount(0);
+      expect.soft(await output.evaluate(element => element.scrollTop), "Closing expanded mode must restore compact reading position").toBe(before.top);
+      await testInfo.attach("reading-anchor", { body: JSON.stringify({ qualification: "fixture; rendered browser measurements",
+        before, compactAfterEscape: await output.evaluate(element => ({ top: element.scrollTop, first: element.querySelector("time")?.parentElement?.parentElement?.textContent })),
+        bracket, marker: fixture.at, filter: await filter.inputValue() }), contentType: "application/json" });
+      fixture.setEmpty();
+      await fixture.advanceTo(start, 105_000);
+      await expect.poll(() => fixture.reads.length).toBe(5);
+      await fixture.settle();
+      await expect.poll(async () => { await page.clock.runFor(1); return logs.innerText(); }).not.toContain("Waiting for");
+      await expect(output).toContainText("synthetic late failure");
+      await expect(output.getByText("synthetic repeated identical", { exact: true })).toHaveCount(3);
+      await page.clock.runFor(180_000);
+      expect(fixture.reads).toHaveLength(5);
+      expect(fixture.reads.every(read => read.query.center === fixture.at && read.query.occurrence_id === "retained-nanos"
+        && read.query.since.endsWith(".123456789Z") && read.query.until.endsWith(".123456789Z"))).toBe(true);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)).toBe(false);
+      await page.screenshot({ path: capturePath("linked-break", width, theme, "mature-kept"), animations: "disabled" });
+      fixture.setFail();
+      await logs.getByRole("button", { name: "Current", exact: true }).click();
+      await expect.poll(async () => { await page.clock.runFor(1); return logs.getByRole("alert").count(); }).toBe(1);
+      await expect(logs.getByRole("alert")).toContainText("Break logs unavailable");
+      const failedReads = fixture.reads.length;
+      await page.clock.runFor(60_000);
+      expect(fixture.reads).toHaveLength(failedReads);
+      await page.screenshot({ path: capturePath("linked-break", width, theme, "source-error"), animations: "disabled" });
+      await testInfo.attach("linked-response-counts", { body: JSON.stringify({ qualification: "fixture; virtual browser time", reads: fixture.reads }), contentType: "application/json" });
+    });
+  }
+
+  for (const width of [1440, 390]) for (const theme of ["dark", "light"] as const) {
+    test(`Break timeline linked cursor load more replay and genuine duplicate multiplicity ${width} ${theme}`, async ({ page }, testInfo) => {
+      await page.setViewportSize({ width, height: width === 390 ? 844 : 1000 });
+      await page.emulateMedia({ colorScheme: theme });
+      await page.addInitScript(value => localStorage.setItem("versus.theme", value), theme);
+      const fixture = await linkedPendingFixture(page, true);
+      await fixture.open();
+      const output = page.getByRole("log", { name: "Break log lines" });
+      const more = page.getByRole("button", { name: "Load more logs", exact: true });
+      await more.click();
+      await expect.poll(() => fixture.reads.length).toBe(2);
+      await fixture.settle();
+      await expect(output.getByText("synthetic cursor duplicate", { exact: true })).toHaveCount(1);
+      await page.clock.runFor(15_000);
+      await expect.poll(() => fixture.reads.length).toBe(3);
+      await fixture.settle();
+      await expect(output.getByText("synthetic cursor duplicate", { exact: true })).toHaveCount(1);
+      await expect(output).toContainText("synthetic cursor c");
+      await more.click();
+      await expect.poll(() => fixture.reads.length).toBe(4);
+      await fixture.settle();
+      expect(fixture.reads.map(read => read.query.cursor ?? null)).toEqual([null, "p2", null, "p3"]);
+      await expect(output.getByText("synthetic cursor duplicate", { exact: true })).toHaveCount(3);
+      await expect(output.getByText("synthetic repeated identical", { exact: true })).toHaveCount(2);
+      await page.clock.runFor(30_000);
+      await expect.poll(() => fixture.reads.length).toBe(5);
+      await fixture.settle();
+      await expect(output.getByText("synthetic cursor duplicate", { exact: true })).toHaveCount(3);
+      await expect(output).toContainText("synthetic pinned break");
+      expect(fixture.reads.every(read => read.query.center === fixture.at && read.query.occurrence_id === "retained-nanos"
+        && read.query.since.endsWith(".123456789Z") && read.query.until.endsWith(".123456789Z"))).toBe(true);
+      await page.screenshot({ path: capturePath("linked-cursor", width, theme, "replayed-multiplicity"), animations: "disabled" });
+      await testInfo.attach("cursor-multiplicity", { body: JSON.stringify({ qualification: "fixture; genuine identical records in separate transport pages",
+        multiplicity: 3, reads: fixture.reads }), contentType: "application/json" });
+    });
+
+    test(`Break timeline linked reopen same pinned query starts a fresh bounded schedule ${width} ${theme}`, async ({ page }, testInfo) => {
+      await page.setViewportSize({ width, height: width === 390 ? 844 : 1000 });
+      await page.emulateMedia({ colorScheme: theme });
+      await page.addInitScript(value => localStorage.setItem("versus.theme", value), theme);
+      const fixture = await linkedPendingFixture(page, false, true);
+      await fixture.open();
+      await testInfo.attach("bootstrap-ready", { body: JSON.stringify({ qualification: "fixture; 1ms notification task quantum",
+        busy: await page.getByRole("log", { name: "Break log lines" }).getAttribute("aria-busy"),
+        time: await page.evaluate(() => Date.now()), initialRequest: fixture.reads[0] }), contentType: "application/json" });
+      const { advanceTo } = fixture;
+      expect(fixture.reads).toHaveLength(1);
+      const firstStart = await fixture.retryOrigin(0);
+      const pinned = fixture.reads[0].query;
+      for (const offset of [15_000, 45_000, 105_000, 165_000, 225_000]) {
+        const count = fixture.reads.length;
+        await advanceTo(firstStart, offset);
+        await expect.poll(() => fixture.reads.length).toBe(count + 1);
+        await fixture.settle();
+      }
+      let release!: () => void;
+      fixture.setVersion(1);
+      fixture.hold(new Promise<void>(resolve => { release = resolve; }));
+      await advanceTo(firstStart, 285_000);
+      await expect.poll(() => fixture.reads.length).toBe(7);
+      await advanceTo(firstStart, 299_999);
+      expect(fixture.failures).toHaveLength(0);
+      await advanceTo(firstStart, 300_000);
+      await expect.poll(() => fixture.failures.length).toBe(1);
+      expect(fixture.failures[0]).toContain("ERR_ABORTED");
+      expect(await page.evaluate(() => Date.now()) - firstStart).toBe(300_000);
+      expect(fixture.reads.map(read => read.time - firstStart)).toEqual([0, 15_000, 45_000, 105_000, 165_000, 225_000, 285_000]);
+      await page.getByRole("tab", { name: "Overview", exact: true }).click();
+      await expect(page.getByRole("log", { name: "Break log lines" })).toHaveCount(0);
+      await page.clock.runFor(60_000);
+      expect(fixture.reads).toHaveLength(7);
+      fixture.armReopen();
+      await page.getByRole("button", { name: "Timeline for checkout", exact: true }).click();
+      await expect.poll(async () => { await page.clock.runFor(1); return page.getByRole("log", { name: "Break log lines" }).count(); }).toBe(1);
+      await expect.poll(() => fixture.reads.length).toBe(8);
+      await fixture.settle();
+      const start = await fixture.retryOrigin(7);
+      expect(fixture.reads.at(-1)!.session).toBe(1);
+      expect(fixture.reads.at(-1)!.query).toEqual(pinned);
+      release();
+      await fixture.settle();
+      const output = page.getByRole("log", { name: "Break log lines" });
+      await expect(output).toContainText("synthetic old evidence 64");
+      await expect(output).not.toContainText("synthetic late failure");
+      await advanceTo(start, 14_999);
+      expect(fixture.reads).toHaveLength(8);
+      for (const offset of [15_000, 45_000, 105_000, 165_000, 225_000, 285_000]) {
+        const count = fixture.reads.length;
+        await advanceTo(start, offset);
+        await expect.poll(() => fixture.reads.length).toBe(count + 1);
+        await fixture.settle();
+      }
+      await advanceTo(start, 300_000);
+      expect(fixture.reads).toHaveLength(14);
+      await advanceTo(start, 420_000);
+      expect(fixture.reads).toHaveLength(14);
+      // Initial fetch is offset zero for the request; automatic retries are
+      // measured from actual pending readiness, not notification drain time.
+      const initialRequest = fixture.reads[7].time;
+      expect(initialRequest).toBeLessThanOrEqual(start);
+      expect(fixture.reads.slice(7).map((read, index) => read.time - (index === 0 ? initialRequest : start)))
+        .toEqual([0, 15_000, 45_000, 105_000, 165_000, 225_000, 285_000]);
+      expect(fixture.reads.every(read => JSON.stringify(read.query) === JSON.stringify(pinned))).toBe(true);
+      await expect(output).not.toContainText("synthetic late failure");
+      await expect(page.getByRole("textbox", { name: "Search in log window" })).toHaveValue("");
+      await page.screenshot({ path: capturePath("linked-reopen", width, theme, "bounded-again"), animations: "disabled" });
+      await testInfo.attach("reopened-budget", { body: JSON.stringify({ qualification: "fixture; virtual browser time; root and panel unmount without page reload; retained-provider case belongs to the existing actual-panel unit test",
+        firstStart, secondStart: start, secondInitialRequest: initialRequest, pendingReadinessDelay: start - initialRequest,
+        failures: fixture.failures, reads: fixture.reads }), contentType: "application/json" });
+    });
+  }
+
+  test("Break timeline linked ingestion exact five minute retry and in-flight abort budget", async ({ page }, testInfo) => {
+    const fixture = await linkedPendingFixture(page);
+    fixture.setReadyAt("2026-10-31T16:10:00.123456789Z");
+    await fixture.open();
+    await expect(page.getByRole("log", { name: "Break log lines" })).toContainText("synthetic old evidence 64");
+    await fixture.freeze();
+    await page.getByRole("textbox", { name: "Search in log window" }).fill("synthetic");
+    await page.clock.runFor(0);
+    await expect.poll(() => fixture.reads.length).toBe(2);
+    await fixture.settle();
+    const bootstrapReads = fixture.reads.slice(0, 1);
+    const budgetReads = () => fixture.reads.slice(1);
+    const start = await fixture.retryOrigin(1);
+    for (const [offset, count] of [[15_000, 2], [45_000, 3], [105_000, 4], [165_000, 5], [225_000, 6]]) {
+      await fixture.advanceTo(start, offset);
+      await expect.poll(() => budgetReads().length).toBe(count);
+      await fixture.settle();
+      await expect(page.locator("[data-break-log-spinner] [role=status]")).toHaveCount(0);
+    }
+    let release!: () => void;
+    fixture.hold(new Promise<void>(resolve => { release = resolve; }));
+    fixture.setVersion(1);
+    await fixture.advanceTo(start, 285_000);
+    await expect.poll(() => budgetReads().length).toBe(7);
+    await fixture.advanceTo(start, 299_999);
+    expect(await page.evaluate(() => Date.now()) - start).toBe(299_999);
+    expect(fixture.failures).toHaveLength(0);
+    await fixture.advanceTo(start, 300_000);
+    await expect.poll(() => fixture.failures.length).toBe(1);
+    expect(fixture.failures[0]).toContain("ERR_ABORTED");
+    release();
+    await page.waitForTimeout(100);
+    await expect(page.getByRole("log", { name: "Break log lines" })).not.toContainText("synthetic late failure");
+    await page.clock.runFor(120_000);
+    expect(budgetReads()).toHaveLength(7);
+    expect(fixture.responses).toEqual(Array(7).fill(200));
+    expect(budgetReads().map(read => read.time - start)).toEqual([0, 15_000, 45_000, 105_000, 165_000, 225_000, 285_000]);
+    await testInfo.attach("exact-retry-budget", { body: JSON.stringify({ budget_ms: 300_000, scope_requests: 7, total_requests: 8, automatic_retries: 6,
+      scope_completed_responses: fixture.responses.length - bootstrapReads.length, total_completed_responses: fixture.responses.length,
+      aborted_at_ms: 300_000, failures: fixture.failures, response_statuses: fixture.responses, bootstrapReads, reads: budgetReads() }), contentType: "application/json" });
+  });
+
+  for (const transition of ["close", "hidden", "window", "occurrence", "source", "denied", "credentials", "container", "mode", "filter", "pod"] as const) {
+    test(`Break timeline linked ingestion late response fence on ${transition}`, async ({ page }, testInfo) => {
+      const fixture = await linkedPendingFixture(page);
+      await fixture.open();
+      const output = page.getByRole("log", { name: "Break log lines" });
+      await expect(output).toContainText("synthetic old evidence 64");
+      await fixture.freeze();
+      let release!: () => void;
+      fixture.hold(new Promise<void>(resolve => { release = resolve; }));
+      fixture.setVersion(1);
+      await page.clock.runFor(15_000);
+      await expect.poll(() => fixture.reads.length).toBe(2);
+      fixture.hold();
+      fixture.setVersion(0);
+      if (transition === "close") await page.getByRole("tab", { name: "Overview", exact: true }).click();
+      if (transition === "hidden") await page.evaluate(() => {
+        Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      if (transition === "window") await page.getByRole("slider", { name: "Log window start", exact: true }).press("ArrowRight");
+      if (transition === "occurrence") {
+        const url = new URL(page.url()); url.searchParams.set("occurrence_id", "another-nanos"); url.searchParams.set("center", fixture.at.replace("789Z", "790Z"));
+        await page.goto(url.href);
+        await expect.poll(async () => { await page.clock.runFor(100); return output.count(); }).toBe(1);
+        await fixture.settle();
+      }
+      if (transition === "container") await page.getByRole("combobox", { name: "Log container" }).selectOption("sidecar");
+      if (transition === "mode") await page.getByRole("button", { name: "Current", exact: true }).click();
+      if (transition === "filter") await page.getByRole("textbox", { name: "Search in log window" }).fill("synthetic");
+      if (transition === "pod") await page.getByRole("button", { name: "All pods 1", exact: true }).click();
+      if (transition === "source") {
+        fixture.setSource("new-source");
+        await page.getByRole("combobox", { name: "Log container" }).selectOption("sidecar");
+        await page.clock.runFor(0);
+        await fixture.settle(1);
+      }
+      if (transition === "denied" || transition === "credentials") {
+        await page.route("**/api/admin/kubernetes/issues*", route => route.fulfill({ status: transition === "denied" ? 403 : 401, json: { error: "Synthetic authority revoked" } }));
+        await page.getByRole("button", { name: "Refresh Kubernetes data" }).click();
+        await expect.poll(async () => { await page.clock.runFor(1); return output.count(); }).toBe(0);
+      }
+      release();
+      await page.waitForTimeout(200);
+      if (transition === "close" || transition === "denied" || transition === "credentials") await expect(output).toHaveCount(0);
+      else await expect.poll(async () => { await page.clock.runFor(1); return output.innerText(); }).not.toContain("synthetic late failure");
+      if (transition === "close" || transition === "hidden") {
+        const count = fixture.reads.length;
+        await page.clock.runFor(60_000);
+        expect(fixture.reads).toHaveLength(count);
+        if (transition === "hidden") await page.evaluate(() => {
+          Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+          document.dispatchEvent(new Event("visibilitychange"));
+        });
+        else {
+          await page.getByRole("tab", { name: "Overview", exact: true }).click();
+          await page.getByRole("button", { name: "Timeline for checkout", exact: true }).click();
+          await expect.poll(async () => { await page.clock.runFor(100); return output.count(); }).toBe(1);
+        }
+        await page.clock.runFor(60_000);
+        await expect.poll(() => fixture.reads.length).toBeGreaterThan(count);
+      }
+      await testInfo.attach("fenced-requests", { body: JSON.stringify({ transition, qualification: "fixture; hidden is synthetic visibilitychange", reads: fixture.reads }), contentType: "application/json" });
+    });
+  }
+
+  for (const width of [1440, 390]) for (const theme of ["dark", "light"] as const) {
+    test(`Break timeline linked ingestion optional delay defaults zero and bounds ${width} ${theme} theme`, async ({ page }, testInfo) => {
+      await page.setViewportSize({ width, height: 1000 });
+      await page.emulateMedia({ colorScheme: theme });
+      await page.addInitScript(value => localStorage.setItem("versus.theme", value), theme);
+      const fixture = await linkedPendingFixture(page);
+      const settings: KubernetesAgentSettings = {
+        learning: { logs: true, metrics: true, traces: false, scope: { include: [], exclude: [] } },
+        break_logs: { linked_source: "loki-prod", fields: {
+          loki: { namespace: "namespace", pod: "pod", container: "container" },
+          elasticsearch: { namespace: "kubernetes.namespace_name", pod: "kubernetes.pod_name", container: "kubernetes.container_name", time: "@timestamp", message: "message" },
+          cloudwatchlogs: { namespace: "kubernetes.namespace_name", pod: "kubernetes.pod_name", container: "kubernetes.container_name", message: "log" },
+          graylog: { namespace: "kubernetes_namespace_name", pod: "kubernetes_pod_name", container: "kubernetes_container_name" },
+          splunk: { namespace: "namespace", pod: "pod", container: "container_name" },
+          signoz: { namespace: "k8s.namespace.name", pod: "k8s.pod.name", container: "k8s.container.name" },
+        } },
+        sources: [{ type: "loki", name: "loki-prod", scope: '{cluster="fixture"}', health: "healthy" }],
+        detected: { workloads: 1, namespaces: 1, metrics_server: true, traces: null }, can_write: true, linked_source_missing: false,
+      };
+      const writes: unknown[] = [];
+      await page.route("**/api/admin/kubernetes/agent-settings*", async route => {
+        if (route.request().method() === "PUT") {
+          const body = route.request().postDataJSON();
+          writes.push(body);
+          Object.assign(settings, body);
+        }
+        await route.fulfill({ json: settings });
+      });
+      await fixture.open();
+      await page.getByRole("tab", { name: "Agent", exact: true }).click();
+      const agent = page.getByRole("region", { name: "Kubernetes Agent", exact: true });
+      const input = agent.getByRole("spinbutton", { name: "Ingestion delay override (seconds)" });
+      await expect.poll(async () => { await page.clock.runFor(100); return input.count(); }).toBe(1);
+      await expect(input).toHaveValue("");
+      await input.focus(); await expect(input).toBeFocused();
+      for (const invalid of ["-1", "3601", "1.5"]) {
+        await input.fill(invalid);
+        await expect(input).toHaveAttribute("aria-invalid", "true");
+        await expect(agent.getByRole("button", { name: "Save settings", exact: true })).toBeDisabled();
+        await agent.getByRole("button", { name: /^(Save|Use this source)$/ }).click();
+        expect(writes).toHaveLength(0);
+      }
+      await page.screenshot({ path: capturePath("linked-delay", width, theme, "invalid"), animations: "disabled" });
+      for (const valid of ["0", "3600", ""]) {
+        await input.fill(valid);
+        await expect(input).toHaveAttribute("aria-invalid", "false");
+        const response = page.waitForResponse(r => r.request().method() === "PUT" && new URL(r.url()).pathname.endsWith("/agent-settings"));
+        await agent.getByRole("button", { name: "Save settings", exact: true }).click();
+        expect((await response).status()).toBe(200);
+        await page.clock.runFor(1);
+        await expect.poll(async () => { await page.clock.runFor(1); return agent.getByText("Agent settings saved.", { exact: true }).count(); }).toBe(1);
+        const sent = writes.at(-1) as { break_logs: { ingest_delay?: number } };
+        if (valid === "") expect(Object.hasOwn(sent.break_logs, "ingest_delay")).toBe(false);
+        else expect(sent.break_logs.ingest_delay).toBe(Number(valid));
+        await page.screenshot({ path: capturePath("linked-delay", width, theme, valid === "" ? "default" : `seconds-${valid}`), animations: "disabled" });
+      }
+      expect(writes).toHaveLength(3);
+      await testInfo.attach("optional-delay-payloads", { body: JSON.stringify(writes), contentType: "application/json" });
+    });
+  }
+
+  for (const width of [1440, 390]) for (const theme of ["dark", "light"] as const) {
+    test(`Break timeline focused paging stops after five pages through empty replay ${width} ${theme} theme`, async ({ page }, testInfo) => {
+      await page.setViewportSize({ width, height: 1000 });
+      await page.emulateMedia({ colorScheme: theme });
+      await page.addInitScript(value => localStorage.setItem("versus.theme", value), theme);
+      const fixture = await linkedPendingFixture(page);
+      const reads: Array<{ path: string; query: Record<string, string> }> = [];
+      await page.route(/\/api\/admin\/kubernetes\/(changes|crashes)\?/, async route => {
+        const url = new URL(route.request().url()), query = Object.fromEntries(url.searchParams);
+        reads.push({ path: url.pathname, query });
+        const index = Number(query.cursor || 0);
+        const sync = { state: "ready", age_s: 0, partial: false };
+        if (url.pathname.endsWith("/changes")) {
+          const item = (id: string) => ({ id, cluster: "fixture", kind: "Deployment", namespace: "shop", name: "checkout", uid: "checkout-uid", type: "image_changed", fields: [{ path: "image", from: "v1", to: id }], at: fixture.at });
+          return route.fulfill({ json: { items: index === 1 ? [] : index === 0 ? [item("first")] : [item("first"), item(`page-${index}`)],
+            next: String(index + 1), gaps: [], sync } });
+        }
+        const item = (id: string) => ({ id, sequence: index + 1, cluster: "fixture", namespace: "shop", pod: `checkout-${id}`, pod_uid: id, root_uid: "checkout-uid", root_kind: "Deployment", root_name: "checkout", container: "api", type: "termination", reason: "OOMKilled", exit_code: 137, at: fixture.at, observed_at: fixture.at, time_source: "finished_at" });
+        return route.fulfill({ json: { items: index === 1 ? [] : index === 0 ? [item("first")] : [item("first"), item(`page-${index}`)],
+          next: String(index + 1), since: query.since, until: query.until, gaps: [], capture_gaps: [], coverage: {}, limitations: [],
+          capture: { mode: "continuous", behind: false }, sync } });
+      });
+      await fixture.open();
+      for (const endpoint of ["changes", "crashes"]) await expect.poll(async () => {
+        await page.clock.runFor(1);
+        return reads.filter(read => read.path.endsWith(`/${endpoint}`)).length;
+      }).toBe(5);
+      await page.clock.runFor(5000);
+      for (const endpoint of ["changes", "crashes"]) {
+        const scoped = reads.filter(read => read.path.endsWith(`/${endpoint}`));
+        expect(scoped).toHaveLength(5);
+        expect(scoped.map(read => read.query.cursor || "0")).toEqual(["0", "1", "2", "3", "4"]);
+        expect(new Set(scoped.map(read => JSON.stringify([read.query.namespace, read.query.root_uid, read.query.since, read.query.until]))).size).toBe(1);
+      }
+      const chart = page.getByRole("region", { name: "Resource timeline chart", exact: true });
+      await expect(chart.locator('[data-marker="change"]')).toHaveCount(4);
+      await expect(page.getByRole("button", { name: /^(Next|Previous|Prev)( page| crash page)?$/ })).toHaveCount(0);
+      await expect(page.getByRole("region", { name: "Kubernetes change timeline" })).toContainText(/incomplete|more .*remain|bounded|limited/i);
+      await page.screenshot({ path: capturePath("focused-paging", width, theme, "five-page-cap"), animations: "disabled" });
+      await testInfo.attach("focused-page-counts", { body: JSON.stringify({ qualification: "fixture; five HTTP pages per independent focused transport", reads }), contentType: "application/json" });
+    });
+  }
+
+  for (const width of [1440, 390]) for (const theme of ["dark", "light"] as const) {
+    test(`Break timeline linked fallback confirmation rejects one nanosecond drift ${width} ${theme} theme`, async ({ page }, testInfo) => {
+      await page.setViewportSize({ width, height: 1000 });
+      await page.emulateMedia({ colorScheme: theme });
+      await page.addInitScript(value => localStorage.setItem("versus.theme", value), theme);
+      const fixture = await linkedPendingFixture(page);
+      const root = { kind: "Deployment", namespace: "shop", name: "checkout", uid: "checkout-uid" };
+      const wrong = { root, occurrence_id: "retained-nanos", broke_at: fixture.at.replace("789Z", "788Z"),
+        rule: "pod.crash_loop", severity: "critical", count: 1, broken: true, history: "complete" };
+      await page.route("**/api/admin/kubernetes/issues*", route => route.fulfill({ json: {
+        items: [wrong], selected_occurrence: wrong, selection_status: "resolved",
+        root_context: { root, occurrence: wrong, retained: true }, totals: { critical: 1 }, broken: { total: 1 },
+        sync: { state: "ready", partial: false, age_s: 0 },
+      } }));
+      const url = new URL(fixture.url, "http://127.0.0.1:4175");
+      url.searchParams.delete("occurrence_id");
+      await openApp(page, url.pathname + url.search);
+      await expect.poll(async () => { await page.clock.runFor(100); return page.getByRole("region", { name: "Kubernetes change timeline" }).count(); }).toBe(1);
+      await page.clock.runFor(1000);
+      await testInfo.attach("raw-fallback-selection", { body: JSON.stringify({ selected_center: fixture.at, returned_center: wrong.broke_at, reads: fixture.reads }), contentType: "application/json" });
+      await page.screenshot({ path: capturePath("linked-fallback", width, theme, "nanos-mismatch"), animations: "disabled" });
+      expect(fixture.reads, "A resolved occurrence one nanosecond off the selected fallback center must not enable a protected log read").toHaveLength(0);
+    });
+  }
+
+  for (const viewport of [{ name: "desktop", width: 1440, height: 900 }, { name: "mobile", width: 390, height: 844 }]) {
+    test(`Break timeline logs at break and Agent mappings ${viewport.name}`, async ({ page }) => {
+      const errors: string[] = [];
+      page.on("pageerror", (error) => errors.push(error.message));
+      await page.setViewportSize(viewport);
+      const now = Date.now();
+      const at = (minutes: number) => new Date(now - minutes * 60_000).toISOString();
+      const settings: KubernetesAgentSettings = {
+        learning: { logs: true, metrics: true, traces: false, scope: { include: [], exclude: ["sandbox"] } },
+        break_logs: { linked_source: "loki-prod", fields: {
+          loki: { namespace: "namespace", pod: "pod", container: "container" },
+          elasticsearch: { namespace: "kubernetes.namespace_name", pod: "kubernetes.pod_name", container: "kubernetes.container_name", time: "@timestamp", message: "message" },
+          cloudwatchlogs: { namespace: "kubernetes.namespace_name", pod: "kubernetes.pod_name", container: "kubernetes.container_name", message: "log" },
+          graylog: { namespace: "kubernetes_namespace_name", pod: "kubernetes_pod_name", container: "kubernetes_container_name" },
+          splunk: { namespace: "namespace", pod: "pod", container: "container_name" },
+          signoz: { namespace: "k8s.namespace.name", pod: "k8s.pod.name", container: "k8s.container.name" },
+        } },
+        sources: [
+          { type: "loki", name: "loki-prod", scope: '{cluster="fixture"}', health: "healthy" },
+          { type: "elasticsearch", name: "es-logs", scope: "logs-*", health: "not_checked" },
+          { type: "cloudwatchlogs", name: "cw-east", scope: "/kubernetes/fixture", health: "healthy" },
+          { type: "graylog", name: "graylog-main", scope: "kubernetes", health: "slow" },
+          { type: "splunk", name: "splunk-cloud", scope: "index=prod sourcetype=kube", health: "failing" },
+          { type: "signoz", name: "signoz-otel", scope: "k8s.cluster.name=fixture", health: "healthy" },
+        ], detected: { workloads: 8, namespaces: 2, metrics_server: true, traces: { kind: "tempo", namespace: "telemetry" } }, can_write: true, linked_source_missing: false,
+      };
+      await page.route("**/api/admin/kubernetes/agent-settings*", async (route) => {
+        if (route.request().method() === "PUT") Object.assign(settings, route.request().postDataJSON());
+        await route.fulfill({ json: settings });
+      });
+      await page.route("**/api/admin/kubernetes/agent-settings/test-link*", async (route) => {
+        const source = settings.sources.find((item) => item.name === route.request().postDataJSON().source)!;
+        if (source.type === "splunk") return route.fulfill({ status: 502, json: { error: "unauthorized" } });
+        return route.fulfill({ json: { lines: source.type === "cloudwatchlogs" ? 0 : 18, namespace: "shop", workload: "checkout", duration_ms: source.type === "graylog" ? 4800 : 220, truncated: source.type === "signoz", preview: JSON.stringify([{ type: source.type, scope: source.scope, query: source.type === "cloudwatchlogs" ? { operation: "FilterLogEvents", filter_pattern: '{ $.cluster = "fixture" }', fields: route.request().postDataJSON().fields } : { bounded_read: true, fields: route.request().postDataJSON().fields }, from: at(15), to: at(0), limit: 500 }], null, 2) } });
+      });
+      await openApp(page, `/agent/kubernetes?view=timeline&root_uid=checkout-uid&namespace=shop&center=${at(5)}`);
+      const lane = page.getByRole("region", { name: "Timeline lane checkout", exact: true });
+      await expect(lane).toBeVisible();
+      const logs = page.getByRole("region", { name: "Logs at break", exact: true });
+      await expect(logs.getByRole("log")).toContainText("payment client timeout");
+      const handle = lane.getByRole("slider", { name: "Log window start" });
+      await handle.evaluate((element) => { (element as HTMLElement).dataset.handleIdentity = "start"; });
+      await handle.focus(); await page.keyboard.press("ArrowRight");
+      await expect(page).toHaveURL(/logs_from=/);
+      await expect(handle).toBeFocused();
+      expect(await handle.evaluate((element) => (element as HTMLElement).dataset.handleIdentity)).toBe("start");
+      const endHandle = lane.getByRole("slider", { name: "Log window end" });
+      await endHandle.evaluate((element) => { (element as HTMLElement).dataset.handleIdentity = "end"; });
+      const beforeDragURL = page.url();
+      const dragRead = page.waitForRequest((request) => new URL(request.url()).pathname.endsWith("/break-logs"));
+      await endHandle.evaluate((element) => {
+        const plot = element.closest(".break-log-bracket-plot")!;
+        const rect = plot.getBoundingClientRect();
+        const targetX = rect.left + rect.width * 0.6;
+        element.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerId: 1, clientX: rect.left + rect.width * 0.5 }));
+        element.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, pointerId: 1, clientX: targetX }));
+        element.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, pointerId: 1, clientX: targetX }));
+      });
+      await dragRead;
+      expect(page.url()).not.toBe(beforeDragURL);
+      expect(await endHandle.evaluate((element) => (element as HTMLElement).dataset.handleIdentity)).toBe("end");
+      await page.locator('[data-marker="crash"]').last().click();
+      const crashDetails = page.getByRole("region", { name: "Timeline event details", exact: true });
+      await expect(crashDetails.getByRole("button", { name: "Logs before crash" }).first()).toBeVisible();
+      await expect(crashDetails.getByRole("button", { name: "Open pod" }).first()).toBeVisible();
+      await expect(crashDetails).toBeInViewport();
+      await captureBreakState(page, `break-crash-popover-${viewport.name}.png`, "dark");
+      await crashDetails.getByRole("button", { name: "Open pod" }).first().click();
+      const detail = page.getByRole("dialog", { name: "Details panel" });
+      await expect(detail.getByRole("heading", { name: "Pod shop/checkout-removed-pod-0", exact: true })).toBeVisible();
+      await detail.getByRole("button", { name: "Close panel" }).click();
+      await expect(detail).toHaveCount(0);
+      await page.locator('[data-marker="crash"]').last().click();
+      const previousRead = page.waitForRequest((request) => { const url = new URL(request.url()); return url.pathname.endsWith("/break-logs") && url.searchParams.get("mode") === "previous" && url.searchParams.get("root_uid") === "checkout-uid"; });
+      await crashDetails.getByRole("button", { name: "Logs before crash" }).first().click();
+      expect(new URL((await previousRead).url()).searchParams.getAll("pods[]")).toHaveLength(1);
+      await expect(page).toHaveURL(/logs_mode=previous/);
+      const liveLogsButton = viewport.name === "mobile" ? page.getByRole("toolbar", { name: "Break log actions" }).getByRole("button", { name: "Open live logs" }) : logs.getByRole("button", { name: "Open live logs" });
+      await liveLogsButton.click();
+      await expect(detail.getByRole("region", { name: "Workload live logs" })).toContainText("live workload snapshot line");
+      if (process.env.E2E_KUBERNETES_AUTO_DETECT_DOCS === "1") await captureBreakState(page, "auto-detect-live-logs.png", "dark");
+      await detail.getByRole("button", { name: "Close panel" }).click();
+      await expect(detail).toHaveCount(0);
+      await logs.scrollIntoViewIfNeeded();
+      await logs.getByRole("button", { name: "Log coverage tip" }).click();
+      await expect(logs.getByRole("link", { name: "Link a source in Agent tab" })).toBeVisible();
+      const tip = logs.getByRole("region", { name: "Log coverage tip", exact: true });
+      const bounds = await tip.boundingBox();
+      expect(bounds!.x).toBeGreaterThanOrEqual(0);
+      expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(viewport.width);
+      if (viewport.name === "mobile") await expect(page.getByRole("toolbar", { name: "Break log actions" })).toBeInViewport();
+      await captureBreakState(page, `break-logs-${viewport.name}.png`, "dark");
+      if (process.env.E2E_KUBERNETES_AUTO_DETECT_DOCS === "1" && viewport.name === "desktop") {
+        await logs.getByRole("button", { name: "Log coverage tip" }).click();
+        await expect(tip).toBeHidden();
+        for (const mode of ["Merged", "Previous container", "Current"]) {
+          await expect(logs.getByRole("button", { name: mode, exact: true })).toBeVisible();
+        }
+        await expect(logs.getByRole("group", { name: "Log pods", exact: true })).toBeVisible();
+        await expect(logs.getByPlaceholder(/search/i)).toBeVisible();
+        await expect(logs.getByRole("button", { name: /errors/i })).toBeVisible();
+        await expect(logs.getByRole("button", { name: /warnings/i })).toBeVisible();
+        await expect(logs.getByRole("log")).toContainText("payment client timeout");
+        await expect(logs.getByRole("heading", { name: "Top messages in window", exact: true })).toBeVisible();
+        await captureBreakState(page, "auto-detect-log-filters.png", "dark");
+        await logs.getByRole("button", { name: "Log coverage tip" }).click();
+      }
+      await logs.getByRole("link", { name: "Link a source in Agent tab" }).click();
+      const agent = page.getByRole("region", { name: "Kubernetes Agent" });
+      await expect(agent.getByText("Not available yet.", { exact: true })).toBeVisible();
+      await expect(agent.getByRole("switch", { name: "Logs learning" })).toBeChecked();
+      await expect(agent.getByRole("switch", { name: "Logs learning" })).toBeDisabled();
+      await expect(agent.getByRole("button", { name: "Edit scope" })).toBeDisabled();
+      await expect(agent).toContainText("All namespaces; exclude: sandbox");
+      await agent.scrollIntoViewIfNeeded();
+      await captureBreakState(page, `break-agent-${viewport.name}.png`, "dark");
+      const picker = page.getByLabel("Configured log sources");
+      for (const source of settings.sources) {
+        await agent.getByRole("button", { name: /^(loki-prod|es-logs|cw-east|graylog-main|splunk-cloud|signoz-otel)$/ }).click();
+        await expect(picker).toBeVisible();
+        await expect(picker).toBeInViewport();
+        expect(await picker.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
+        if (source.type === "loki") await captureBreakState(page, `break-source-picker-${viewport.name}.png`, "dark");
+        await picker.getByRole("button", { name: new RegExp(`^${source.name}`) }).click();
+        const form = agent.getByRole("region", { name: / mapping$/ });
+        await form.getByRole("button", { name: "Test link" }).click();
+        if (source.type === "splunk") await expect(form.getByRole("alert")).toContainText("Source refused the read");
+        else await expect(form).toContainText(source.type === "cloudwatchlogs" ? "Found 0 lines" : "Found 18 lines");
+        if (source.type === "cloudwatchlogs") await expect(form.locator("pre")).toContainText("FilterLogEvents");
+        if (source.type === "signoz") await expect(form).toContainText("results truncated");
+        await form.scrollIntoViewIfNeeded();
+        expect(await form.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
+        await captureBreakState(page, `break-mapping-${source.type}-${viewport.name}.png`, "dark");
+        const saved = page.waitForResponse((response) => response.request().method() === "PUT" && new URL(response.url()).pathname.endsWith("/agent-settings"));
+        await form.getByRole("button", { name: /^(Save|Use this source)$/ }).click();
+        expect((await saved).status()).toBe(200);
+        await expect(form.getByText("Linked", { exact: true })).toBeVisible();
+      }
+      expect(errors).toEqual([]);
+    });
+
+    test(`Break timeline logs at break and Agent light theme, read-only, no-source and polling continuity ${viewport.name}`, async ({ page }) => {
+      const errors: string[] = [];
+      page.on("pageerror", (error) => errors.push(error.message));
+      await page.setViewportSize(viewport);
+      const now = Date.now();
+      await page.clock.install({ time: new Date(now) });
+      const at = (minutes: number) => new Date(now - minutes * 60_000).toISOString();
+      let settingsMode: "writable" | "readonly" | "missinglinked" | "nosources" = "writable";
+      const settings: KubernetesAgentSettings = {
+        learning: { logs: true, metrics: true, traces: false, scope: { include: ["shop"], exclude: ["sandbox"] } },
+        break_logs: { linked_source: "loki-prod", fields: {
+          loki: { namespace: "namespace", pod: "pod", container: "container" },
+          elasticsearch: { namespace: "kubernetes.namespace_name", pod: "kubernetes.pod_name", container: "kubernetes.container_name", time: "@timestamp", message: "message" },
+          cloudwatchlogs: { namespace: "kubernetes.namespace_name", pod: "kubernetes.pod_name", container: "kubernetes.container_name", message: "log" },
+          graylog: { namespace: "kubernetes_namespace_name", pod: "kubernetes_pod_name", container: "kubernetes_container_name" },
+          splunk: { namespace: "namespace", pod: "pod", container: "container_name" },
+          signoz: { namespace: "k8s.namespace.name", pod: "k8s.pod.name", container: "k8s.container.name" },
+        } },
+        sources: [
+          { type: "loki", name: "loki-prod", scope: '{cluster="fixture"}', health: "healthy" },
+          { type: "elasticsearch", name: "es-logs", scope: "logs-*", health: "not_checked" },
+          { type: "cloudwatchlogs", name: "cw-east", scope: "/kubernetes/fixture", health: "healthy" },
+          { type: "graylog", name: "graylog-main", scope: "kubernetes", health: "slow" },
+          { type: "splunk", name: "splunk-cloud", scope: "index=prod sourcetype=kube", health: "failing" },
+          { type: "signoz", name: "signoz-otel", scope: "k8s.cluster.name=fixture", health: "healthy" },
+        ], detected: { workloads: 8, namespaces: 2, metrics_server: true, traces: { kind: "tempo", namespace: "telemetry" } }, can_write: true, linked_source_missing: false,
+      };
+      await page.route("**/api/admin/kubernetes/agent-settings*", async (route) => {
+        if (route.request().method() === "PUT") Object.assign(settings, route.request().postDataJSON());
+        if (settingsMode === "readonly") return route.fulfill({ json: { ...settings, can_write: false } });
+        if (settingsMode === "missinglinked") return route.fulfill({ json: { ...settings, linked_source_missing: true } });
+        if (settingsMode === "nosources") return route.fulfill({ json: { ...settings, break_logs: { ...settings.break_logs, linked_source: "" }, sources: [], linked_source_missing: false } });
+        return route.fulfill({ json: settings });
+      });
+      await page.route("**/api/admin/kubernetes/agent-settings/test-link*", async (route) => {
+        const source = settings.sources.find((item) => item.name === route.request().postDataJSON().source)!;
+        return route.fulfill({ json: { lines: 18, namespace: "shop", workload: "checkout", duration_ms: 220, truncated: false, preview: JSON.stringify([{ type: source.type, scope: source.scope, query: { bounded_read: true, fields: route.request().postDataJSON().fields }, from: at(15), to: at(0), limit: 500 }], null, 2) } });
+      });
+      let revision = 0;
+      let holdRefresh = false;
+      const releaseRefresh: { current: (() => void) | null } = { current: null };
+      const breakLogQueries: Array<{ cursor: string | null; since: string; until: string }> = [];
+      await page.route("**/api/admin/kubernetes/break-logs*", async (route) => {
+        const query = new URL(route.request().url()).searchParams;
+        const cursor = query.get("cursor");
+        breakLogQueries.push({ cursor, since: query.get("since")!, until: query.get("until")! });
+        if (!cursor) revision++;
+        if (holdRefresh && !cursor) {
+          await new Promise<void>((resolve) => { releaseRefresh.current = resolve; });
+        }
+        const currentRevision = revision;
+        const lines = cursor
+          ? [{ at: at(4), pod: "checkout-removed-x2k4q", pod_uid: "", container: "api", init: false, slot: "previous" as const, level: "warn" as const, text: `older cursor page ${cursor}`, source: "captured" as const }]
+          : Array.from({ length: 30 }, (_, index) => ({ at: at(6 - index / 30), pod: index % 2 ? "checkout-7d9f8c-p9m1z" : "checkout-removed-x2k4q", pod_uid: index % 2 ? "pod-live" : "", container: "api", init: false, slot: (index > 12 ? "current" : "previous") as "current" | "previous", level: (index > 3 && index < 8 ? "error" : "info") as "error" | "info", text: `capture ${currentRevision} line ${index} payment client timeout`, source: "captured" as const }));
+        const result: KubernetesBreakLogPage = {
+          window: { from: query.get("since")!, to: query.get("until")! },
+          pods: [{ name: "checkout-removed-x2k4q", uid: "", short: "x2k4q", state: "unknown" }, { name: "checkout-7d9f8c-p9m1z", uid: "pod-live", short: "p9m1z", state: "running" }],
+          lines,
+          markers: [{ type: "break", at: at(5), label: "Deployment checkout unavailable" }, { type: "crash", at: at(4.5), label: "api OOMKilled exit 137" }],
+          counts: { all: 30, errors: 4, warnings: 1 }, rate: Array.from({ length: 7 }, (_, index) => ({ minute: at(10 - index), total: index + 3, errors: index > 3 ? index : 0 })),
+          patterns: [{ template: "payment client timeout", level: "error", count: 4 }],
+          sources: [{ kind: "captured", name: "fixture", at: at(4) }],
+          coverage: { state: "partial", reason: "restarted_since", tip: true, gaps: [{ from: at(10), to: at(8) }] },
+          next: cursor ? undefined : `cursor-${currentRevision}`,
+        };
+        await route.fulfill({ json: result });
+      });
+      await openApp(page, `/agent/kubernetes?view=timeline&root_uid=checkout-uid&namespace=shop&center=${at(5)}&logs_from=${at(6)}&logs_to=${at(-2)}`);
+      const logs = page.getByRole("region", { name: "Logs at break", exact: true });
+      const viewer = logs.getByRole("log");
+      await expect(viewer).toContainText("capture 1 line 0 payment client timeout");
+      await logs.getByRole("button", { name: "Load more logs" }).click();
+      await expect(viewer).toContainText("older cursor page cursor-1");
+      expect(breakLogQueries.at(-1)?.cursor).toBe("cursor-1");
+      await viewer.evaluate((element) => {
+        (element as HTMLElement).dataset.viewerInstance = "preserved";
+        element.scrollTop = 64;
+      });
+      expect(await viewer.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+      const scrollBeforePoll = await viewer.evaluate((element) => element.scrollTop);
+      holdRefresh = true;
+      await page.clock.runFor(10_000);
+      await expect.poll(() => breakLogQueries.length).toBe(3);
+      expect(breakLogQueries[2].cursor).toBeNull();
+      await expect(viewer).toContainText("capture 1 line 0 payment client timeout");
+      await expect(viewer).not.toContainText("older cursor page cursor-1");
+      expect(await viewer.evaluate((element) => ({ id: (element as HTMLElement).dataset.viewerInstance, scrollTop: element.scrollTop }))).toEqual({ id: "preserved", scrollTop: scrollBeforePoll });
+      holdRefresh = false;
+      releaseRefresh.current?.();
+      await expect(viewer).toContainText("capture 2 line 0 payment client timeout");
+      expect(await viewer.evaluate((element) => ({ id: (element as HTMLElement).dataset.viewerInstance, scrollTop: element.scrollTop }))).toEqual({ id: "preserved", scrollTop: scrollBeforePoll });
+      await logs.getByRole("button", { name: "Load more logs" }).click();
+      await expect(viewer).toContainText("older cursor page cursor-2");
+      expect(breakLogQueries.at(-1)?.cursor).toBe("cursor-2");
+      await page.evaluate(() => {
+        Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      const countWhileHidden = breakLogQueries.length;
+      await page.clock.runFor(60_000);
+      expect(breakLogQueries.length).toBe(countWhileHidden);
+      await page.evaluate(() => {
+        Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "visible" });
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await expect(viewer).toContainText("capture 3 line 0 payment client timeout");
+      await expect(viewer).not.toContainText("older cursor page cursor-2");
+      expect(breakLogQueries.at(-1)?.cursor).toBeNull();
+      await page.clock.runFor(240_000);
+      const settledLength = breakLogQueries.length;
+      await page.clock.runFor(60_000);
+      expect(breakLogQueries.length).toBe(settledLength);
+
+      await logs.scrollIntoViewIfNeeded();
+      await logs.getByRole("button", { name: "Log coverage tip" }).click();
+      await expect(logs.getByRole("link", { name: "Link a source in Agent tab" })).toBeVisible();
+      await captureBreakState(page, `break-logs-light-${viewport.name}.png`, "light");
+      await logs.getByRole("link", { name: "Link a source in Agent tab" }).click();
+      const agent = page.getByRole("region", { name: "Kubernetes Agent" });
+      await expect(agent.getByText("Not available yet.", { exact: true })).toBeVisible();
+      await agent.scrollIntoViewIfNeeded();
+      await captureBreakState(page, `break-agent-light-${viewport.name}.png`, "light");
+      await agent.getByRole("button", { name: "loki-prod" }).click();
+      const picker = page.getByLabel("Configured log sources");
+      await expect(picker).toBeVisible();
+      await captureBreakState(page, `break-source-picker-light-${viewport.name}.png`, "light");
+      await picker.getByRole("button", { name: /^loki-prod/ }).click();
+      const form = agent.getByRole("region", { name: /Loki mapping$/ });
+      await form.getByRole("button", { name: "Test link" }).click();
+      await expect(form).toContainText("Found 18 lines");
+      await form.scrollIntoViewIfNeeded();
+      await captureBreakState(page, `break-mapping-loki-light-${viewport.name}.png`, "light");
+
+      settingsMode = "readonly";
+      await page.clock.runFor(60_000);
+      await page.getByRole("tab", { name: "Timeline", exact: true }).click();
+      await page.getByRole("tab", { name: "Agent", exact: true }).click();
+      await expect(agent.getByText("Read only. An administrator can change these settings.", { exact: true })).toBeVisible();
+      await expect(agent.getByRole("switch", { name: "Logs learning" })).toBeDisabled();
+      await expect(agent.getByRole("textbox")).toHaveCount(0);
+      await expect(agent.getByRole("button", { name: "Edit scope" })).toBeDisabled();
+      await expect(agent.getByRole("button", { name: /^(Test link|Save|Use this source|Save settings)$/ })).toHaveCount(0);
+      await agent.scrollIntoViewIfNeeded();
+      await captureBreakState(page, `break-agent-readonly-${viewport.name}.png`, "light");
+
+      settingsMode = "missinglinked";
+      await page.clock.runFor(60_000);
+      await page.getByRole("tab", { name: "Timeline", exact: true }).click();
+      await page.getByRole("tab", { name: "Agent", exact: true }).click();
+      await expect(agent.getByText("The saved source loki-prod is no longer available. It is not being read.", { exact: true })).toBeVisible();
+
+      settingsMode = "nosources";
+      await page.clock.runFor(60_000);
+      await page.getByRole("tab", { name: "Timeline", exact: true }).click();
+      await page.getByRole("tab", { name: "Agent", exact: true }).click();
+      await expect(agent.getByText("No log data source is configured", { exact: true })).toBeVisible();
+      await expect(agent.getByRole("button", { name: "None available" })).toBeDisabled();
+      await expect(agent.getByRole("link", { name: "Read the data sources guide" })).toHaveAttribute("href", "https://docs.versusincident.com/#/agent/data-sources");
+      await expect(agent.getByRole("link", { name: "Data sources settings" })).toHaveAttribute("href", "/settings?tab=agent-sources");
+      await agent.scrollIntoViewIfNeeded();
+      await captureBreakState(page, `break-agent-nosources-${viewport.name}.png`, "light");
+
+      await page.goto(`/agent/kubernetes?view=timeline&root_uid=checkout-uid&namespace=shop&center=${at(5)}`);
+      await expect(logs.getByRole("log")).toBeVisible();
+      const askChat = viewport.name === "mobile" ? page.getByRole("toolbar", { name: "Break log actions" }).getByRole("button", { name: "Ask chat" }) : logs.getByRole("button", { name: "Ask chat" });
+      await askChat.click();
+      await expect(page).toHaveURL(/\/agent\/chat\?.*provider=kubernetes.*resource_id=apps(?:~|%7E)v1(?:~|%7E)deployments.*namespace=shop.*name=checkout.*uid=checkout-uid.*logs_from=.*logs_to=/);
+      expect(errors).toEqual([]);
+    });
+
+    test(`Break timeline issue alerts control, states, rollback, chat prefill, login return and channel mocks ${viewport.name}`, async ({ page }) => {
+      const errors: string[] = [];
+      page.on("pageerror", (error) => errors.push(error.message));
+      await page.setViewportSize(viewport);
+      const alertState = {
+        enabled: false,
+        level: "critical" as "critical" | "warning",
+        enabled_at: "",
+        can_write: true,
+        available: true,
+        reason: "",
+        links_ready: true,
+        channels_enabled: true,
+      };
+      let failSave = false;
+      let holdSave: Promise<void> | null = null;
+      let releaseSave: (() => void) | null = null;
+      const puts: Array<{ enabled: boolean; level: string }> = [];
+
+      await page.route("**/api/admin/kubernetes/issue-alerts*", async (route) => {
+        if (route.request().method() === "PUT") {
+          const body = route.request().postDataJSON() as { enabled: boolean; level: "critical" | "warning" };
+          puts.push(body);
+          if (holdSave) await holdSave;
+          if (failSave) {
+            return route.fulfill({ status: 500, json: { error: "Save refused by policy" } });
+          }
+          alertState.enabled = body.enabled;
+          alertState.level = body.level;
+          if (body.enabled && !alertState.enabled_at) alertState.enabled_at = "2026-10-19T12:04:00Z";
+        }
+        return route.fulfill({ json: alertState });
+      });
+
+      await openApp(page, "/agent/kubernetes?view=issues");
+      const issues = page.getByRole("region", { name: "Kubernetes issues", exact: true });
+      await expect(issues).toBeVisible();
+      const toggle = issues.getByRole("switch", { name: "Alert on new issues", exact: true });
+      await expect(toggle).toBeVisible();
+      await expect(toggle).toBeEnabled();
+      await expect(toggle).toHaveAttribute("aria-checked", "false");
+      const describedBy = await toggle.getAttribute("aria-describedby");
+      expect(describedBy).toBeTruthy();
+      await expect(issues.locator(`[id="${describedBy}"]`)).toBeAttached();
+      await expect(issues.getByRole("group", { name: "Issue alert level", exact: true })).toHaveCount(0);
+      await expect(issues.getByText("Sends through your alert channels", { exact: true })).toBeVisible();
+      const docsLink = issues.getByRole("link", { name: "Channel settings", exact: true });
+      await expect(docsLink).toHaveAttribute("href", "https://docs.versusincident.com/#/agent/channels");
+      await expect(docsLink).toHaveAttribute("target", "_blank");
+      await expect(docsLink).toHaveAttribute("rel", "noopener noreferrer");
+      await expect(issues).not.toContainText(/last alert/i);
+      await captureBreakState(page, `issue-alerts-off-${viewport.name}-dark.png`, "dark");
+
+      await toggle.focus();
+      await expect(toggle).toBeFocused();
+      await page.keyboard.press("Space");
+      await expect(toggle).toHaveAttribute("aria-checked", "true");
+      expect(puts.at(-1)).toEqual({ enabled: true, level: "critical" });
+      const levelGroup = issues.getByRole("group", { name: "Issue alert level", exact: true });
+      await expect(levelGroup).toBeVisible();
+      const criticalBtn = levelGroup.getByRole("button", { name: "Critical", exact: true });
+      const warningBtn = levelGroup.getByRole("button", { name: "Warning", exact: true });
+      await expect(criticalBtn).toHaveAttribute("aria-pressed", "true");
+      await expect(warningBtn).toHaveAttribute("aria-pressed", "false");
+      await expect(issues.locator(`[id="${describedBy}"]`)).toContainText("Critical sends critical issues only");
+      await expect(page.getByText("Alerts on. Issues that break from now on will alert.", { exact: true })).toBeVisible();
+      const layoutGeometry = await issues.evaluate((_, isMobile) => {
+        const switchEl = document.querySelector<HTMLElement>('[role="switch"][aria-label="Alert on new issues"]')!;
+        const switchRow = switchEl.parentElement!;
+        const groupEl = document.querySelector<HTMLElement>('[role="group"][aria-label="Issue alert level"]')!;
+        const buttons = [...groupEl.querySelectorAll<HTMLElement>("button")];
+        const rowRect = switchRow.getBoundingClientRect();
+        const switchRect = switchEl.getBoundingClientRect();
+        const groupRect = groupEl.getBoundingClientRect();
+        const btnWidths = buttons.map((b) => b.getBoundingClientRect().width);
+        return {
+          isMobile,
+          sameLineDesktop: Math.abs(rowRect.top - groupRect.top) < 12 && groupRect.left >= switchRect.right,
+          wrappedMobile: groupRect.top >= rowRect.bottom - 1 && Math.abs(groupRect.width - rowRect.width) <= 2,
+          equalButtons: Math.abs(btnWidths[0] - btnWidths[1]) <= 2,
+        };
+      }, viewport.name === "mobile");
+      if (viewport.name === "mobile") {
+        expect(layoutGeometry.wrappedMobile).toBe(true);
+        expect(layoutGeometry.equalButtons).toBe(true);
+      } else {
+        expect(layoutGeometry.sameLineDesktop).toBe(true);
+      }
+      await captureBreakState(page, `issue-alerts-on-critical-${viewport.name}-dark.png`, "dark");
+
+      await warningBtn.focus();
+      await expect(warningBtn).toBeFocused();
+      await page.keyboard.press("Enter");
+      await expect(warningBtn).toHaveAttribute("aria-pressed", "true");
+      await expect(criticalBtn).toHaveAttribute("aria-pressed", "false");
+      expect(puts.at(-1)).toEqual({ enabled: true, level: "warning" });
+      await expect(issues.locator(`[id="${describedBy}"]`)).toContainText("Warning sends warning and critical issues");
+      await expect(page.getByText("Alert level saved.", { exact: true })).toBeVisible();
+      await captureBreakState(page, `issue-alerts-on-warning-${viewport.name}-dark.png`, "dark");
+
+      failSave = true;
+      holdSave = new Promise<void>((resolve) => { releaseSave = resolve; });
+      await criticalBtn.click();
+      await expect(criticalBtn).toHaveAttribute("aria-pressed", "true");
+      await expect(issues.getByRole("status").filter({ hasText: "Saving…" })).toBeVisible();
+      await expect(toggle).toBeDisabled();
+      await expect(criticalBtn).toBeDisabled();
+      await expect(warningBtn).toBeDisabled();
+      holdSave = null;
+      releaseSave!();
+      await expect(warningBtn).toHaveAttribute("aria-pressed", "true");
+      await expect(criticalBtn).toHaveAttribute("aria-pressed", "false");
+      await expect(toggle).toHaveAttribute("aria-checked", "true");
+      await expect(page.getByText("Couldn't save issue alerts.", { exact: true })).toBeVisible();
+      await expect(page.getByText("Save refused by policy", { exact: true })).toBeVisible();
+      await captureBreakState(page, `issue-alerts-rollback-${viewport.name}-dark.png`, "dark");
+      failSave = false;
+
+      const refreshAlerts = async (patch: Partial<typeof alertState>) => {
+        Object.assign(alertState, {
+          enabled: true,
+          level: "warning",
+          can_write: true,
+          available: true,
+          reason: "",
+          links_ready: true,
+          channels_enabled: true,
+          ...patch,
+        });
+        await page.reload();
+        await expect(issues).toBeVisible();
+      };
+
+      await refreshAlerts({ enabled: true, level: "warning", can_write: false });
+      await expect(issues.getByText("Ask an admin to change alerts", { exact: true })).toBeVisible();
+      await expect(toggle).toBeDisabled();
+      await expect(criticalBtn).toBeDisabled();
+      await expect(warningBtn).toBeDisabled();
+      await captureBreakState(page, `issue-alerts-readonly-${viewport.name}-dark.png`, "dark");
+
+      await refreshAlerts({ enabled: false, level: "critical", available: false, reason: "demand_capture" });
+      await expect(issues.getByText("Alerts need continuous change capture", { exact: true })).toBeVisible();
+      await expect(toggle).toBeDisabled();
+      await expect(issues.getByRole("group", { name: "Issue alert level", exact: true })).toHaveCount(0);
+      await captureBreakState(page, `issue-alerts-demand-${viewport.name}-dark.png`, "dark");
+
+      await refreshAlerts({ enabled: true, level: "critical", channels_enabled: false });
+      await expect(issues.getByText("No alert channel is on", { exact: true })).toBeVisible();
+      await expect(toggle).toBeEnabled();
+      await expect(docsLink).toBeVisible();
+      await captureBreakState(page, `issue-alerts-no-channel-${viewport.name}-dark.png`, "dark");
+
+      await refreshAlerts({ enabled: true, level: "critical", links_ready: false });
+      await expect(issues.getByText("Set public_host to add Timeline and agent links", { exact: true })).toBeVisible();
+      await expect(toggle).toBeEnabled();
+      await expect(issues).not.toContainText(/last alert/i);
+      await captureBreakState(page, `issue-alerts-no-host-${viewport.name}-dark.png`, "dark");
+
+      let enterpriseAuthed = false;
+      const chatCreates: unknown[] = [];
+      const chatMessages: unknown[] = [];
+      await page.route("**/api/admin/config/agent", async (route) => {
+        if (!enterpriseAuthed) return route.fulfill({ status: 401, json: { error: "unauthorized" } });
+        return route.fulfill({ json: { enable: true, mode: "shadow", sources: [], ai: { enable: true }, catalog: {}, miner: {}, regex: { rules: [] }, redaction: {}, service_patterns: [] } });
+      });
+      await page.route("**/enterprise/api/**", async (route) => {
+        const pathname = new URL(route.request().url()).pathname;
+        if (pathname.endsWith("/deployment")) return route.fulfill({ json: { org: "acme" } });
+        if (pathname.endsWith("/session")) {
+          return enterpriseAuthed
+            ? route.fulfill({ json: { org: "acme", subject: "admin@acme.test", role: "owner", mfa: true, amr: ["pwd", "otp"], local: true } })
+            : route.fulfill({ status: 401, json: { error: "no active session" } });
+        }
+        if (pathname.endsWith("/status")) {
+          return route.fulfill({
+            json: {
+              enabled: true,
+              connections: [{ id: "work", type: "oidc", display_name: "Okta SSO", login_url: "/enterprise/api/sso/acme/login?connection=work" }],
+            },
+          });
+        }
+        if (pathname.endsWith("/auth/local/login") && route.request().method() === "POST") {
+          enterpriseAuthed = true;
+          return route.fulfill({ status: 204, body: "" });
+        }
+        if (pathname.endsWith("/rbac/me")) {
+          return route.fulfill({ json: { org: "acme", subject: "admin@acme.test", role: "owner", permissions: ["infrastructure:view", "infrastructure:settings:write", "agent:approve"], clusters: null } });
+        }
+        return route.fulfill({ status: 404, json: { error: "not found" } });
+      });
+      await page.route("**/api/admin/chat/**", async (route) => {
+        const pathname = new URL(route.request().url()).pathname;
+        const method = route.request().method();
+        if (pathname === "/api/admin/chat/sessions" && method === "GET") return route.fulfill({ json: { sessions: [] } });
+        if (pathname === "/api/admin/chat/sessions" && method === "POST") {
+          chatCreates.push(route.request().postDataJSON());
+          return route.fulfill({ status: 201, json: { id: "session-1", status: "idle", seeded: false, created_at: "2026-10-19T12:05:00Z", updated_at: "2026-10-19T12:05:00Z", turns: [] } });
+        }
+        if (pathname.endsWith("/messages") && method === "POST") {
+          chatMessages.push(route.request().postDataJSON());
+          return route.fulfill({ status: 200, contentType: "text/event-stream", body: 'event: run_finished\ndata: {"seq":1,"at":"2026-10-19T12:05:01Z","kind":"run_finished"}\n\n' });
+        }
+        return route.fulfill({ json: {} });
+      });
+
+      const timelineHref = `/agent/kubernetes?cluster=east&view=timeline&root_uid=checkout-uid&namespace=shop&center=${encodeURIComponent(new Date(Date.now() - 5 * 60_000).toISOString())}`;
+      const chatTarget = "/agent/chat?provider=kubernetes&cluster=east&resource_id=apps~v1~deployments&name=checkout&namespace=shop&uid=checkout-uid&include_changes=true&issue=pod.crash_loop";
+      const ackHref = "/api/incidents/inc-checkout-1/ack?token=ack-token-fixture";
+
+      let ssoRedirectURL = "";
+      await page.route("**/enterprise/api/sso/acme/login*", async (route) => {
+        ssoRedirectURL = route.request().url();
+        enterpriseAuthed = true;
+        const returnTo = new URL(ssoRedirectURL).searchParams.get("return_to") || "/";
+        await route.fulfill({ status: 302, headers: { Location: returnTo }, body: "" });
+      });
+
+      await page.goto(timelineHref);
+      await expect(page.getByTestId("local-login-form")).toBeVisible();
+      const ssoButton = page.getByRole("button", { name: "Sign in with Okta SSO", exact: true });
+      await expect(ssoButton).toBeVisible();
+      await ssoButton.click();
+      await expect.poll(() => ssoRedirectURL).not.toBe("");
+      expect(new URL(ssoRedirectURL).searchParams.get("return_to")).toBe(timelineHref);
+      await expect(page.getByRole("region", { name: "Timeline lane checkout", exact: true })).toBeVisible();
+      expect(new URL(page.url()).pathname + new URL(page.url()).search).toBe(timelineHref);
+
+      enterpriseAuthed = false;
+      ssoRedirectURL = "";
+      await page.goto(chatTarget);
+      await expect(page.getByTestId("local-login-form")).toBeVisible();
+      await expect(ssoButton).toBeVisible();
+      await captureBreakState(page, `issue-alerts-login-return-${viewport.name}-dark.png`, "dark");
+
+      await page.getByTestId("local-login-username").fill("admin");
+      await page.getByTestId("local-login-password").fill("fixture-admin-password");
+      await page.getByTestId("local-login-submit").click();
+      await expect(page.getByTestId("app-authenticated")).toBeVisible();
+      expect(new URL(page.url()).pathname + new URL(page.url()).search).toBe(chatTarget);
+      const composer = page.getByRole("textbox", { name: "Message", exact: true });
+      await expect(composer).toHaveValue("Why is Deployment checkout crash looping?");
+      await expect(page.getByText("shop/checkout", { exact: true })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Send", exact: true })).toBeEnabled();
+      expect(chatCreates).toHaveLength(0);
+      expect(chatMessages).toHaveLength(0);
+      await captureBreakState(page, `issue-alerts-chat-prefill-${viewport.name}-dark.png`, "dark");
+
+      const emailTemplatePath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../config/kubernetes_issue_email.tmpl");
+      const rawEmailTemplate = fs.readFileSync(emailTemplatePath, "utf8");
+      expect(rawEmailTemplate).not.toContain("escapeHTML .url");
+      expect(rawEmailTemplate).not.toContain("escapeHTML .AckURL");
+      expect(rawEmailTemplate.indexOf("{{ if .AckURL }}")).toBeGreaterThan(0);
+      expect(rawEmailTemplate.indexOf("{{ if .AckURL }}")).toBeLessThan(rawEmailTemplate.indexOf("{{ range .Links }}"));
+      const renderedEmailBody = rawEmailTemplate
+        .replace(/^[\s\S]*?<body[^>]*>/i, "")
+        .replace(/<\/body>[\s\S]*$/i, "")
+        .replace('{{ if eq .Severity "critical" }}🔴{{ else }}🟡{{ end }}', "🔴")
+        .replace('{{ or .AlertName "Detected issue" }}', "Deployment checkout-api is crash looping")
+        .replace('{{ or .KubernetesSeverity .Severity "warning" }}', "critical")
+        .replace('{{ or .Cluster "" }}', "prod-eu")
+        .replace('{{ or .Namespace "" }}', "shop")
+        .replace('{{ or .WorkloadKind "" }}', "Deployment")
+        .replace('{{ or .Workload "" }}', "checkout-api")
+        .replace('{{ or .Affected "" }}', "3 of 3 pods")
+        .replace('{{ or .BrokeAt "" }}', "2026-10-19T12:03:00Z")
+        .replace('{{ if .BrokeAgo }}, {{ .BrokeAgo }}{{ end }}', ", 1m0s ago")
+        .replace("{{ range .Evidence }}<li>{{ . }}</li>{{ end }}", ["Exit 137 OOMKilled 4 times", "12 restarts", "9 warning events"].map((line) => `<li>${line}</li>`).join(""))
+        .replace(/\{\{\s*if or \.Changes \.HistoryIncomplete\s*\}\}[\s\S]*?\{\{\s*end\s*\}\}\s*\{\{\s*end\s*\}\}/, "<h3>Changes before the break</h3><ul><li>Image changed 4m0s before break</li></ul>")
+        .replace("{{ if .AckURL }}<a href=\"{{ .AckURL }}\">Acknowledge</a>{{ end }}", `<a href="${ackHref}">Acknowledge</a>`)
+        .replace(/\{\{\s*range \.Links\s*\}\}<a[^>]*href="\{\{\s*\.url\s*\}\}">\{\{\s*\.label\s*\}\}<\/a>\s*\{\{\s*end\s*\}\}/, [
+          { label: "Open timeline", url: timelineHref },
+          { label: "Investigate with DevOps Agent", url: chatTarget },
+        ].map((link) => `<a href="${link.url}">${link.label}</a>`).join(""));
+
+      await page.route("**/__mock_channel_preview/*", async (route) => {
+        const kind = new URL(route.request().url()).pathname.endsWith("/slack") ? "slack" : "email";
+        const html = kind === "slack" ? `<!DOCTYPE html>
+<html data-theme="dark"><head><meta charset="utf-8"><style>
+  body { margin: 0; background: rgb(13, 17, 24); color: #E4E8EF; font-family: Inter, system-ui, sans-serif; padding: 16px; box-sizing: border-box; }
+  .shell { max-width: 680px; margin: 0 auto; background: #1A1D21; border: 1px solid #2A3142; border-radius: 12px; padding: 16px; }
+  .hdr { display: flex; align-items: center; gap: 8px; padding-bottom: 12px; border-bottom: 1px solid #2A2D31; margin-bottom: 14px; font-weight: 600; font-size: 14px; color: #F5F7FA; }
+  .badge { font-size: 10px; background: #2A344A; color: #A3ACBD; padding: 2px 6px; border-radius: 4px; }
+  .att { border-left: 4px solid #F87171; padding-left: 12px; margin-bottom: 16px; }
+  .att.warn { border-left-color: #FBBF24; margin-bottom: 0; }
+  .title { font-weight: 600; font-size: 14px; color: #F5F7FA; margin-bottom: 8px; }
+  .facts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 12px; font-size: 12px; margin-bottom: 10px; }
+  .facts b { color: #A3ACBD; }
+  .sec { font-weight: 600; font-size: 12px; color: #F5F7FA; margin: 8px 0 4px; }
+  ul { margin: 0 0 8px 0; padding-left: 16px; font-size: 12px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  .btn { display: inline-flex; align-items: center; padding: 6px 12px; border-radius: 4px; border: 1px solid #565C66; background: #1A1D21; color: #E4E8EF; font-size: 12px; font-weight: 600; text-decoration: none; }
+</style></head><body>
+  <main class="shell" aria-label="Slack issue alert mock">
+    <div class="hdr"># alerts-prod <span class="badge">Versus APP · Synthetic Slack payload fixture</span></div>
+    <section class="att" aria-label="Critical Slack alert">
+      <div class="title">🔴 Kubernetes issue Deployment checkout-api is crash looping</div>
+      <div class="facts">
+        <div><b>Severity:</b> critical</div><div><b>Cluster:</b> prod-eu</div>
+        <div><b>Namespace:</b> shop</div><div><b>Workload:</b> Deployment checkout-api</div>
+        <div><b>Affected:</b> 3 of 3 pods</div><div><b>Broke at:</b> 2026-10-19T12:03:00Z, 1m0s ago</div>
+      </div>
+      <div class="sec">What we saw</div>
+      <ul><li>Exit 137 OOMKilled 4 times</li><li>12 restarts</li><li>9 warning events</li></ul>
+      <div class="sec">Changes before the break</div>
+      <ul><li>Image changed 4m0s before break</li></ul>
+      <div class="actions" role="group" aria-label="Critical Slack actions">
+        <a class="btn" href="${ackHref}">Acknowledge</a>
+        <a class="btn" href="${timelineHref}">Open timeline</a>
+        <a class="btn" href="${chatTarget}">Investigate with DevOps Agent</a>
+      </div>
+    </section>
+    <section class="att warn" aria-label="Warning Slack alert">
+      <div class="title">🟡 Kubernetes issue Deployment payments-worker has a stalled rollout</div>
+      <div class="facts">
+        <div><b>Severity:</b> warning</div><div><b>Cluster:</b> prod-eu</div>
+        <div><b>Namespace:</b> shop</div><div><b>Workload:</b> Deployment payments-worker</div>
+        <div><b>Affected:</b> 1 of 2 pods</div><div><b>Broke at:</b> 2026-10-19T11:52:00Z, 12m0s ago</div>
+      </div>
+      <div class="sec">What we saw</div>
+      <ul><li>ProgressDeadlineExceeded 1 times</li><li>2 warning events</li></ul>
+      <div class="actions" role="group" aria-label="Warning Slack actions">
+        <a class="btn" href="${timelineHref}">Open timeline</a>
+        <a class="btn" href="${chatTarget}">Investigate with DevOps Agent</a>
+      </div>
+    </section>
+  </main>
+</body></html>` : `<!DOCTYPE html>
+<html data-theme="dark"><head><meta charset="utf-8"><style>
+  body { margin: 0; background: rgb(13, 17, 24); color: #E4E8EF; font-family: Inter, system-ui, sans-serif; padding: 16px; box-sizing: border-box; }
+  .card { max-width: 680px; margin: 0 auto; background: #1E2638; border: 1px solid #2A3142; border-radius: 10px; padding: 16px; }
+  .meta { font-size: 11px; color: #A3ACBD; text-transform: uppercase; letter-spacing: 0.06em; padding-bottom: 10px; border-bottom: 1px solid #2A3142; margin-bottom: 12px; }
+  h2 { font-size: 16px; color: #F5F7FA; margin: 0 0 12px; }
+  p { font-size: 13px; line-height: 1.5; margin: 0 0 12px; background: #161C28; padding: 12px; border-radius: 6px; }
+  h3 { font-size: 13px; color: #F5F7FA; margin: 12px 0 6px; }
+  ul { margin: 0 0 12px; padding-left: 18px; font-size: 13px; }
+  .card a { display: inline-block !important; padding: 8px 12px !important; margin: 4px 8px 0 0 !important; background: #262E42 !important; border: 1px solid #4C566E !important; color: #7DB2FC !important; border-radius: 6px !important; font-size: 12px !important; font-weight: 500 !important; text-decoration: none !important; }
+</style></head><body>
+  <main class="card" aria-label="Email issue alert mock">
+    <div class="meta">Email · From Versus Incident · Settled template render fixture</div>
+    ${renderedEmailBody}
+  </main>
+</body></html>`;
+        await route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body: html });
+      });
+
+      await page.goto("/__mock_channel_preview/slack");
+      const criticalActions = page.getByRole("group", { name: "Critical Slack actions", exact: true }).getByRole("link");
+      await expect(criticalActions).toHaveText(["Acknowledge", "Open timeline", "Investigate with DevOps Agent"]);
+      const warningActions = page.getByRole("group", { name: "Warning Slack actions", exact: true }).getByRole("link");
+      await expect(warningActions).toHaveText(["Open timeline", "Investigate with DevOps Agent"]);
+      await captureBreakState(page, `issue-alerts-slack-mock-${viewport.name}-dark.png`, "dark", "F: synthetic Slack attachment/action-block fixture, not live Slack API delivery");
+
+      await page.goto("/__mock_channel_preview/email");
+      const emailLinks = page.getByRole("main", { name: "Email issue alert mock", exact: true }).getByRole("link");
+      await expect(emailLinks).toHaveText(["Acknowledge", "Open timeline", "Investigate with DevOps Agent"]);
+      await expect(emailLinks.nth(0)).toHaveAttribute("href", ackHref);
+      await expect(emailLinks.nth(1)).toHaveAttribute("href", timelineHref);
+      await expect(emailLinks.nth(2)).toHaveAttribute("href", chatTarget);
+      expect(await emailLinks.nth(1).getAttribute("href")).not.toContain("&amp;");
+      expect(await emailLinks.nth(2).getAttribute("href")).not.toContain("&amp;");
+      await captureBreakState(page, `issue-alerts-email-mock-${viewport.name}-dark.png`, "dark", "F: synthetic Email template fixture, not live SMTP delivery");
+      expect(errors).toEqual([]);
+    });
+  }
+
+  test("Break timeline auto-detect guide desktop dark", async ({ page }) => {
+    test.skip(process.env.E2E_KUBERNETES_AUTO_DETECT_DOCS !== "1", "opt-in documentation capture");
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    const errors: string[] = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    await openApp(page, "/agent/kubernetes?view=issues");
+    const issues = page.getByRole("region", { name: "Kubernetes issues", exact: true });
+    await expect(issues.getByRole("article")).toHaveCount(4);
+    await expect(issues.getByLabel("Issue severity", { exact: true })).toBeVisible();
+    const alertToggle = issues.getByRole("switch", { name: "Alert on new issues", exact: true });
+    await expect(alertToggle).toBeInViewport({ ratio: 1 });
+    await expect(alertToggle).toHaveAttribute("aria-checked", "false");
+    await expect(issues.getByRole("group", { name: "Issue alert level", exact: true })).toHaveCount(0);
+    await captureBreakState(page, "auto-detect-issues-overview.png", "dark");
+    const checkout = issues.getByRole("article", { name: "Deployment checkout", exact: true });
+    await checkout.getByRole("button", { name: "Expand checkout", exact: true }).click();
+    await expect(checkout).toContainText("44 lifetime restarts");
+    await expect(checkout).toContainText("OOMKilled on 6 pods");
+    await expect(checkout).toContainText("v41 → v42");
+    await expect(alertToggle).toBeInViewport({ ratio: 1 });
+    await expect(alertToggle).toHaveAttribute("aria-checked", "false");
+    await captureBreakState(page, "break-issues-expanded-desktop-dark.png", "dark");
+    if (process.env.E2E_KUBERNETES_ALERT_DOCS === "1") {
+      await checkout.getByRole("button", { name: "Collapse checkout", exact: true }).click();
+      const saved = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/admin/kubernetes/issue-alerts" && response.request().method() === "PUT");
+      await alertToggle.click();
+      const response = await saved;
+      expect(response.ok()).toBe(true);
+      expect(response.request().postDataJSON()).toEqual({ enabled: true, level: "critical" });
+      await expect(alertToggle).toHaveAttribute("aria-checked", "true");
+      const levels = issues.getByRole("group", { name: "Issue alert level", exact: true });
+      await expect(levels.getByRole("button", { name: "Critical", exact: true })).toHaveAttribute("aria-pressed", "true");
+      await expect(levels.getByRole("button", { name: "Warning", exact: true })).toHaveAttribute("aria-pressed", "false");
+      await expect(levels).toBeInViewport({ ratio: 1 });
+      await expect(issues.getByRole("article")).toHaveCount(4);
+      await expect(page.getByText("Alerts on. Issues that break from now on will alert.", { exact: true })).toBeVisible();
+      // Keep transient save feedback out of the reusable documentation bitmap.
+      await expect(page.getByText("Alerts on. Issues that break from now on will alert.", { exact: true })).toBeHidden();
+      await captureBreakState(page, "auto-detect-issue-alerts.png", "dark");
+      expect(errors).toEqual([]);
+      return;
+    }
+    await checkout.getByRole("button", { name: "Open resource checkout", exact: true }).click();
+    await expect(page.getByRole("dialog", { name: "Details panel", exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Close panel", exact: true }).click();
+    await issues.getByLabel("Issue severity", { exact: true }).selectOption("critical");
+    await expect(issues.getByRole("article")).toHaveCount(2);
+    await issues.getByLabel("Issue severity", { exact: true }).selectOption("");
+    await checkout.getByRole("button", { name: "Timeline for checkout", exact: true }).click();
+    const lane = page.getByRole("region", { name: "Timeline lane checkout", exact: true });
+    await expect(lane).toBeVisible();
+    await expect(lane.locator('[data-marker="crash"]')).toHaveCount(2);
+    await expect(lane.locator('[data-event-id="image"]')).toBeVisible();
+    await expect(page.getByRole("region", { name: "Logs at break", exact: true }).getByRole("log")).toContainText("payment client timeout");
+    await captureBreakState(page, "break-timeline-focus-desktop-dark.png", "dark");
+    await page.getByRole("link", { name: "Clear root filter", exact: true }).click();
+    const timeline = page.getByRole("region", { name: "Kubernetes change timeline", exact: true });
+    await expect(timeline.getByRole("heading", { name: "Kubernetes changes", exact: true })).toBeVisible();
+    await expect(timeline.getByRole("status", { name: "Loading projected change history", exact: true })).toHaveCount(0);
+    await expect(timeline.locator('[data-event-id="image"]')).toBeVisible();
+    await captureBreakState(page, "break-timeline-general-desktop-dark.png", "dark");
+    await timeline.locator('[data-event-id="image"]').click();
+    const comparison = timeline.getByRole("region", { name: "Timeline event details", exact: true });
+    await expect(comparison).toContainText("v41");
+    await expect(comparison).toContainText("v42");
+    await captureBreakState(page, "auto-detect-change-compare.png", "dark");
+    await page.keyboard.press("Escape");
+    await page.getByRole("tab", { name: "Issues", exact: true }).click();
+    await expect(checkout).toBeVisible();
+    await checkout.getByRole("button", { name: "Investigate checkout", exact: true }).click();
+    await expect(page).toHaveURL(/\/agent\/chat\?/);
+    expect(new URL(page.url()).searchParams.get("uid")).toBe("checkout-uid");
+    expect(errors).toEqual([]);
   });
 
   test("Break timeline full populated dark Overview documentation", async ({ page }) => {
@@ -2562,7 +4205,7 @@ test.describe("Pod log streaming fixtures", () => {
       await page.keyboard.press("Enter");
       const details = page.getByRole("region", { name: "Timeline event details", exact: true });
       await expect(details).toContainText("removed-pod-49");
-      await expect(details).toContainText("41 lifetime restarts");
+      await expect(details).toContainText("exit 137");
       await page.keyboard.press("Escape");
       await expect(marker).toBeFocused();
       const disclosure = list.getByRole("listitem").nth(1).locator("summary");
@@ -2740,61 +4383,97 @@ test.describe("Pod log streaming fixtures", () => {
     });
 
     test(`Break timeline selected marker removal restores chart focus ${viewport.name} dark`, async ({ page }) => {
+      const warnings: string[] = [];
+      page.on("console", message => { if (message.type() === "error" && message.text().includes("Cannot update a component")) warnings.push(message.text()); });
       await page.setViewportSize(viewport);
-      await openApp(page, "/agent/kubernetes?view=timeline");
+      await openApp(page, "/agent/kubernetes?view=timeline&root_uid=checkout-uid&namespace=shop");
       const chart = page.getByRole("region", { name: "Resource timeline chart", exact: true });
       const marker = chart.locator('[data-marker="change"]').first();
       await marker.focus();
       await page.keyboard.press("Enter");
       const details = page.getByRole("region", { name: "Timeline event details", exact: true });
       await expect(details.getByRole("heading", { name: "Timeline event details", exact: true })).toBeFocused();
-      for (const endpoint of ["changes", "issues"]) {
-        await page.route(`**/api/admin/kubernetes/${endpoint}*`, (route) => route.fulfill({ json: { items: [], totals: {}, sync: { state: "ready", partial: false, age_s: 0 } } }));
-      }
+      await page.route("**/api/admin/kubernetes/changes*", (route) => route.fulfill({ json: { items: [], sync: { state: "ready", partial: false, age_s: 0 } } }));
       await page.getByRole("button", { name: "Refresh Kubernetes data", exact: true }).click();
       await expect(details).toHaveCount(0);
       await expect(chart.locator('[data-marker="change"]')).toHaveCount(0);
       await expect(chart).toBeFocused();
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+      expect(warnings).toEqual([]);
     });
     test(`Break timeline external controls retain focus across filters and polling ${viewport.name} dark`, async ({ page }) => {
+      const warnings: string[] = [];
+      page.on("console", message => { if (message.type() === "error" && message.text().includes("Cannot update a component")) warnings.push(message.text()); });
       await page.setViewportSize(viewport);
       await page.clock.install({ time: new Date() });
-      await page.route("**/api/admin/kubernetes/issues*", (route) => route.fulfill({ json: { items: [], totals: {}, sync: { state: "ready", partial: false, age_s: 0 } } }));
-      await openApp(page, "/agent/kubernetes?view=timeline");
+      await openApp(page, "/agent/kubernetes?view=timeline&root_uid=checkout-uid&namespace=shop");
       const chart = page.getByRole("region", { name: "Resource timeline chart", exact: true });
       const marker = chart.locator('[data-marker="change"]').first();
       const details = page.getByRole("region", { name: "Timeline event details", exact: true });
-      const namespace = page.getByRole("textbox", { name: "Timeline namespace", exact: true });
-      const kind = page.getByRole("combobox", { name: "Timeline kind", exact: true });
+      const range = page.getByRole("group", { name: "Timeline window", exact: true }).getByRole("button", { name: "15m", exact: true });
       await marker.focus();
       await page.keyboard.press("Enter");
       await expect(details.getByRole("heading", { name: "Timeline event details", exact: true })).toBeFocused();
-      await namespace.focus();
-      await namespace.pressSequentially("missing");
-      await expect(namespace).toHaveValue("missing");
-      await expect(namespace).toBeFocused();
-      await expect(chart.locator('[data-marker="change"]')).toHaveCount(0);
+      await range.focus();
+      await page.keyboard.press("Enter");
+      await expect(range).toHaveAttribute("aria-pressed", "true");
+      await expect(range).toBeFocused();
       await expect(details).toHaveCount(0);
-      await namespace.fill("");
       await marker.focus();
       await page.keyboard.press("Enter");
+      const refresh = page.getByRole("button", { name: "Refresh Kubernetes data", exact: true });
+      await refresh.focus();
+      const previousUntil = await chart.getAttribute("data-until");
+      await page.route("**/api/admin/kubernetes/changes*", (route) => route.fulfill({ json: { items: [], sync: { state: "ready", partial: false, age_s: 0 } } }));
+      await page.keyboard.press("Enter");
+      await expect(details).toHaveCount(0);
+      await expect(chart.locator('[data-marker="change"]')).toHaveCount(0);
+      await expect(refresh).toBeFocused();
+      await page.clock.fastForward(30_000);
+      // Root investigations pin their range; polling must not move that bracket.
+      await expect(chart).toHaveAttribute("data-until", previousUntil!);
+      await expect(chart.locator('[data-marker="change"]')).toHaveCount(0);
+      await expect(details).toHaveCount(0);
+      await expect(refresh).toBeFocused();
+
+      // Namespace/kind filters now belong to the unfocused paginated list.
+      let removed = false;
+      const reads: URL[] = [];
+      await page.route("**/api/admin/kubernetes/timeline*", route => {
+        const url = new URL(route.request().url());
+        reads.push(url);
+        const entry = { type: "change", id: "focus-change", at: new Date().toISOString(), change: { id: "focus-change", at: new Date().toISOString(), cluster: "fixture", kind: "Deployment", namespace: "shop", name: "checkout", uid: "checkout-uid", type: "image_changed" } };
+        const items = removed || url.searchParams.get("namespace") === "payments" ? [] : [entry];
+        return route.fulfill({ json: { items, total: items.length, counts: { change: items.length, crash: 0, break: 0 }, crash_count: 0, since: url.searchParams.get("since"), until: url.searchParams.get("until"), gaps: [], sync: { state: "ready", partial: false, age_s: 0 } } });
+      });
+      await page.getByRole("link", { name: "Clear root filter", exact: true }).click();
+      const list = page.getByRole("list", { name: "Breaks and changes", exact: true });
+      await expect(list.getByRole("listitem")).toHaveCount(1);
+      const namespace = page.getByRole("combobox", { name: "Timeline namespace", exact: true });
+      await namespace.focus();
+      await namespace.fill("payments");
+      await expect(page.getByRole("option", { name: "payments", exact: true })).toBeVisible();
+      await page.keyboard.press("Enter");
+      await expect(list.getByRole("listitem")).toHaveCount(0);
+      await expect(namespace).toBeFocused();
+      await namespace.click();
+      await namespace.fill("shop");
+      await expect(page.getByRole("option", { name: "shop", exact: true })).toBeVisible();
+      await page.keyboard.press("Enter");
+      await expect(list.getByRole("listitem")).toHaveCount(1);
+      const kind = page.getByRole("combobox", { name: "Timeline kind", exact: true });
       await kind.focus();
       await kind.selectOption("Deployment");
-      await expect(details).toHaveCount(0);
       await expect(kind).toBeFocused();
-      await marker.focus();
-      await page.keyboard.press("Enter");
+      await expect.poll(() => reads.at(-1)?.searchParams.get("kind")).toBe("Deployment");
       await namespace.focus();
-      const previousUntil = await chart.getAttribute("data-until");
-      for (const endpoint of ["changes", "issues"]) {
-        await page.route(`**/api/admin/kubernetes/${endpoint}*`, (route) => route.fulfill({ json: { items: [], totals: {}, sync: { state: "ready", partial: false, age_s: 0 } } }));
-      }
+      removed = true;
+      const listUntil = reads.at(-1)?.searchParams.get("until");
       await page.clock.fastForward(30_000);
-      await expect(chart).not.toHaveAttribute("data-until", previousUntil!);
-      await expect(chart.locator('[data-marker="change"]')).toHaveCount(0);
-      await expect(details).toHaveCount(0);
+      await expect.poll(() => reads.at(-1)?.searchParams.get("until")).not.toBe(listUntil);
+      await expect(list.getByRole("listitem")).toHaveCount(0);
       await expect(namespace).toBeFocused();
+      expect(warnings).toEqual([]);
     });
     test(`Break timeline label and stack geometry ${viewport.name} dark`, async ({ page }) => {
       await page.setViewportSize(viewport);
@@ -2904,7 +4583,7 @@ test.describe("Pod log streaming fixtures", () => {
         const focused = new URL(page.url());
         const center = Date.parse(focused.searchParams.get("center")!);
         const lane = page.getByRole("region", { name: "Timeline lane checkout", exact: true });
-        await expect(lane.locator(".resource-timeline-label")).toHaveText(["Deployment checkoutshop", "ConfigMap checkout-cfgshop", "HPA checkout-hpashop"]);
+        await expect(lane.locator(".resource-timeline-label")).toHaveText(["Deployment checkoutshop", "ConfigMap checkout-cfgshop", "HPA checkout-hpashop", "Log linesper minute, errors in red"]);
         await expect(lane.getByRole("button", { name: /HorizontalPodAutoscaler checkout-hpa: 6 → 7 at/ })).toHaveCount(1);
         await expect(lane.getByRole("button", { name: /ConfigMap checkout-cfg:.* at/ })).toHaveCount(1);
         await expect(lane).toContainText("Break: CrashLoopBackOff");
@@ -3272,11 +4951,12 @@ test.describe("Pod log streaming fixtures", () => {
       const output = detail.getByLabel("Pod log output");
       await expect(output).toContainText("[REDACTED]");
       await expect(detail.getByLabel("Log connection status")).toHaveText("ended");
-      await expect(detail.getByText("300 / 300 lines", { exact: true })).toBeVisible();
-      await expect(detail.getByLabel("Log container").locator("option")).toHaveText(["app (regular)", "setup (init)", "debug (ephemeral)"]);
+      await expect(detail.getByText("300 / 300 retained lines", { exact: true })).toBeVisible();
+      await expect(detail.getByLabel("Log container").locator("option")).toHaveText(["app", "init:setup", "debug (ephemeral)"]);
+      if (viewport.name === "mobile") await detail.getByRole("button", { name: "More", exact: true }).click();
       await detail.getByLabel("Log filter").fill("a.b");
       await expect(output).not.toContainText("axb");
-      await expect(detail.getByText("150 / 300 lines", { exact: true })).toBeVisible();
+      await expect(detail.getByText("150 / 300 retained lines", { exact: true })).toBeVisible();
       for (const enabled of [true, false, true]) {
         await detail.getByLabel("Timestamps").setChecked(enabled);
         const rendered = (await output.locator("[data-log-key]").allTextContents()).map((line) => line.replace(/\n$/, "")).join("\n");
@@ -3303,8 +4983,10 @@ test.describe("Pod log streaming fixtures", () => {
       expect(resumeQuery.has("tail_lines")).toBe(false);
       await detail.getByLabel("Log container").selectOption("setup");
       await expect.poll(() => page.evaluate(() => (window as unknown as { podStreamSignals: Array<{ url: string }> }).podStreamSignals.at(-1)?.url)).toContain("container=setup");
+      await detail.getByLabel("Log filter").fill("");
       await detail.getByLabel("Previous container logs").check();
-      await expect(detail.getByRole("alert")).toContainText("no previous container instance");
+      await expect(output).toContainText("previous_unavailable Previous logs unavailable");
+      await expect(output).not.toContainText("resumed after reconnect at");
       expect(await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)).toBe(false);
       fs.mkdirSync(screenshotDir, { recursive: true });
       await page.screenshot({ path: path.join(screenshotDir, `pod-stream-controls-${viewport.name}.png`), fullPage: true, animations: "disabled" });
@@ -3318,14 +5000,15 @@ test.describe("Pod log streaming fixtures", () => {
       const detail = page.getByRole("dialog", { name: "Details panel" });
       const tabs = detail.getByRole("tablist", { name: "Resource detail views" });
       await expect(tabs.getByRole("tab", { name: "Overview", exact: true })).toHaveAttribute("aria-selected", "true");
-      await expect(tabs.getByRole("tab", { name: /^(Logs|Actions)$/ })).toHaveCount(0);
+      await expect(tabs.getByRole("tab", { name: "Actions", exact: true })).toHaveCount(0);
+      await expect(tabs.getByRole("tab", { name: "Logs", exact: true })).toHaveCount(1);
       await expect(page).not.toHaveURL(/tab=actions/);
-      await tabs.getByRole("tab", { name: "Events", exact: true }).focus();
+      await tabs.getByRole("tab", { name: "Overview", exact: true }).focus();
       await page.keyboard.press("ArrowRight");
-      await expect(tabs.getByRole("tab", { name: "YAML", exact: true })).toBeFocused();
+      await expect(tabs.getByRole("tab", { name: "Logs", exact: true })).toBeFocused();
       await page.evaluate(() => { window.history.pushState(null, "", "/agent/kubernetes?r=apps~v1~deployments/payments/checkout-api&tab=logs"); window.dispatchEvent(new PopStateEvent("popstate")); });
-      await expect(tabs.getByRole("tab", { name: "Overview", exact: true })).toHaveAttribute("aria-selected", "true");
-      await expect(page).not.toHaveURL(/tab=logs/);
+      await expect(tabs.getByRole("tab", { name: "Logs", exact: true })).toHaveAttribute("aria-selected", "true");
+      await expect(page).toHaveURL(/tab=logs/);
       await detail.getByRole("button", { name: "Close panel" }).click();
       await page.getByRole("tab", { name: "Topology", exact: true }).click();
       await page.getByRole("button", { name: "Open namespace payments topology" }).click();
@@ -3339,6 +5022,554 @@ test.describe("Pod log streaming fixtures", () => {
       expect(await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)).toBe(false);
       fs.mkdirSync(screenshotDir, { recursive: true });
       await page.screenshot({ path: path.join(screenshotDir, `topology-control-row-${viewport.name}.png`), fullPage: true, animations: "disabled" });
+    });
+  }
+});
+
+test.describe("Workloads and focused investigation worst-case browser gate", () => {
+  test.skip(process.env.E2E_UI_FIXTURES !== "1", "deterministic intercepted UI evidence, not live collection");
+
+  for (const width of [1440, 390]) {
+    test(`published never-listed timeout, last-good count and successful empty zero ${width}`, async ({ page }, testInfo) => {
+      await page.setViewportSize({ width, height: 900 });
+      await page.addInitScript(() => localStorage.setItem("versus.theme", "dark"));
+      const observed = new Date().toISOString();
+      let phase: "never-listed" | "known" | "later-timeout" | "empty" = "never-listed";
+      const timedOut = () => phase === "never-listed" || phase === "later-timeout";
+      const sync = () => ({ state: timedOut() ? "error" : "ready", partial: timedOut(), age_s: 18,
+        // The published timeout trace has no pending CronJob.
+        pending: null, pending_kinds: 0 });
+      const partials = () => [
+        ...(timedOut() ? [{ resource_id: "batch~v1~cronjobs", class: "timeout" }] : []),
+      ];
+      const resources = [
+        { resource_id: "apps~v1~deployments", kind: "Deployment", namespace: "shop", name: "only-a", uid: "only-a" },
+        { resource_id: "apps~v1~deployments", kind: "Deployment", namespace: "shop", name: "web", uid: "web-v1" },
+        { resource_id: "core~v1~pods", kind: "Pod", namespace: "shop", name: "only-a-0", uid: "only-a-pod" },
+        { resource_id: "core~v1~pods", kind: "Pod", namespace: "shop", name: "web-0", uid: "web-v1-pod" },
+        { resource_id: "apps~v1~statefulsets", kind: "StatefulSet", namespace: "shop", name: "db", uid: "db-v1" },
+      ];
+      const payloads: unknown[] = [];
+      await page.route("**/api/**", async route => {
+        const pathname = new URL(route.request().url()).pathname;
+        const reply = (json: unknown, status = 200) => route.fulfill({ json, status });
+        if (pathname.endsWith("/clusters")) return reply({ multiple: false, clusters: [] });
+        if (pathname.endsWith("/sync")) return reply({
+          ...sync(), first_ready_at: observed, total_kinds: 20, ready_kinds: timedOut() ? 19 : 20,
+          failing_kinds: timedOut() ? 1 : 0, unreadable_kinds: 0,
+          failing: timedOut() ? [{ kind: "CronJob", state: "error", class: "timeout", records: phase === "later-timeout" ? 1 : 0 }] : [],
+          unreadable: [],
+          kinds: { CronJob: { state: timedOut() ? "error" : "ready", error: timedOut() ? "timeout" : "",
+            records: phase === "never-listed" || phase === "empty" ? 0 : 1,
+            ...(phase === "never-listed" ? {} : { observed_at: observed }) } },
+        });
+        if (pathname.endsWith("/workloads")) {
+          const payload = {
+            items: phase === "empty" ? [] : [...resources, ...(phase === "never-listed" ? [] : [
+              { resource_id: "batch~v1~cronjobs", kind: "CronJob", namespace: "shop", name: "nightly", uid: "nightly-v1" },
+            ])],
+            counts: phase === "empty" ? { Deployment: 0, StatefulSet: 0, DaemonSet: 0, Job: 0, Pod: 0, CronJob: 0 }
+              : { Deployment: 2, StatefulSet: 1, DaemonSet: 0, Job: 0, Pod: 2, ...(phase === "never-listed" ? {} : { CronJob: 1 }) },
+            observed_at: observed, truncated: false, sync: sync(), partial_failures: partials(),
+          };
+          payloads.push({ phase, ...payload });
+          return reply(payload);
+        }
+        if (pathname.endsWith("/namespaces")) return reply({ items: ["shop"], sync: sync() });
+        if (pathname.endsWith("/overview")) return reply({ connector: "kubernetes", observed_at: observed, nodes: 1, pods: 2, namespaces: 1, workloads: 3, sync: sync() });
+        if (pathname.includes("/deployment") || pathname.includes("/sso/")) return reply({ error: "Community" }, 403);
+        return reply({ items: [], nodes: [], edges: [], omitted: {}, sources: [], totals: {}, broken: { total: 0 }, sync: sync(), enable: false });
+      });
+      const panel = page.getByRole("tabpanel", { name: "Workloads", exact: true });
+      const expectCount = async (kind: string, count?: number, soft = false) => {
+        const assertion = soft ? expect.soft : expect;
+        if (width === 390) await assertion(panel.getByRole("combobox", { name: "Workload kind" }).locator(`option[value="${kind}"]`)).toHaveText(count === undefined ? kind : `${kind} (${count})`, { timeout: 1000 });
+        else await assertion(panel.getByRole("tab", { name: kind, exact: true })).toHaveText(count === undefined ? kind : `${kind}${count}`, { timeout: 1000 });
+      };
+      const shot = async () => {
+        await expect(panel).not.toContainText("Preparing your cluster");
+        expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+        await page.screenshot({ path: capturePath("workload-count-provenance", width, "dark", phase), fullPage: true, animations: "disabled" });
+      };
+      await page.goto("/agent/kubernetes?view=resources");
+      await expect(page.locator('[data-sync-problem="CronJob"]')).toContainText("the cluster is slow or rate-limiting reads");
+      // Keep the acceptance failure while collecting independent later phases.
+      await expect.soft(panel).toContainText("web", { timeout: 1000 });
+      await expect.soft(panel).toContainText("db", { timeout: 1000 });
+      await expect.soft(panel).toContainText("Count unavailable", { timeout: 1000 });
+      await expect(panel).not.toContainText("total");
+      await expectCount("CronJob");
+      await expectCount("All");
+      await expectCount("Deployment", 2, true);
+      await expectCount("StatefulSet", 1, true);
+      await expectCount("Pod", 2, true);
+      await expectCount("Job", 0, true);
+      await shot();
+      for (phase of ["known", "later-timeout"] as const) {
+        await page.getByRole("button", { name: "Refresh Kubernetes data", exact: true }).click();
+        await expect(panel).toContainText("nightly");
+        await expectCount("CronJob", 1);
+        await expect(panel).toContainText("6 total");
+        if (phase === "later-timeout") await expect(page.locator('[data-sync-problem="CronJob"]')).toContainText("the cluster is slow or rate-limiting reads");
+        await shot();
+      }
+      phase = "empty";
+      await page.getByRole("button", { name: "Refresh Kubernetes data", exact: true }).click();
+      await expect(panel).toContainText("No workloads in this scope.");
+      await expect(panel).not.toContainText("nightly");
+      await expect(panel).not.toContainText("web");
+      await expect(panel).toContainText("0 total");
+      await expectCount("CronJob", 0);
+      await expectCount("Deployment", 0);
+      await shot();
+      await testInfo.attach("count-provenance-responses", { body: JSON.stringify(payloads), contentType: "application/json" });
+    });
+  }
+
+  for (const width of [1440, 390]) for (const health of ["degraded", "failed"] as const) {
+    test(`pending counts and bounded post-publication ${health} recovery ${width}`, async ({ page }, testInfo) => {
+      await page.setViewportSize({ width, height: 900 });
+      await page.addInitScript(() => localStorage.setItem("versus.theme", "dark"));
+      const observed = new Date().toISOString();
+      let phase: "cold" | "published" | "pending" | "warming" | "empty" = "cold";
+      const coldPending = ["apps~v1~deployments", "apps~v1~statefulsets", "apps~v1~daemonsets", "batch~v1~jobs", "batch~v1~cronjobs", "core~v1~pods"];
+      let pending = "cronjobs", scopedReads = 0;
+      let release!: () => void;
+      const barrier = new Promise<void>(resolve => { release = resolve; });
+      const sync = () => ({ state: phase === "cold" ? "syncing" : "ready", age_s: 0, partial: false,
+        ...(phase === "cold" ? { pending: coldPending, pending_kinds: 20 } : phase === "pending" ? { pending: [pending] } : {}) });
+      await page.route("**/api/**", async route => {
+        const url = new URL(route.request().url());
+        const reply = (json: unknown, status = 200) => route.fulfill({ json, status });
+        if (url.pathname.endsWith("/clusters")) return reply({ multiple: false, clusters: [] });
+        if (url.pathname.endsWith("/sync") && phase === "cold") return reply({
+          ...sync(), first_ready: false, total_kinds: 20, ready_kinds: 0,
+          kinds: Object.fromEntries(["Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob", "Pod"].map(kind => [kind, { state: "pending", first_ready: false }])),
+        });
+        if (url.pathname.endsWith("/sync")) return reply({
+          state: health === "failed" ? "error" : "ready", partial: true, age_s: 0, first_ready_at: observed,
+          kinds: { Pod: { state: health === "failed" ? "error" : "ready", partial: true, observed_at: observed, records: 1, error: health === "failed" ? "unavailable" : "timeout" } },
+          total_kinds: 1, ready_kinds: health === "failed" ? 0 : 1, failing_kinds: 1, pending_kinds: 0,
+        });
+        if (url.pathname.endsWith("/workloads")) {
+          // The real cold response omits counts entirely; pending is not zero.
+          if (phase === "cold") return reply({ items: [], truncated: false, sync: sync() });
+          if (phase === "warming") {
+            if (++scopedReads === 1) await barrier;
+            return reply({ code: "inventory_not_ready", error: "Scoped inventory warming", retryable: true }, 503);
+          }
+          return reply({ items: phase === "empty" ? [] : [{ resource_id: "apps~v1~deployments", kind: "Deployment", namespace: "shop", name: "committed-api", uid: "committed-uid" }],
+            counts: { Deployment: phase === "empty" ? 0 : 2, ...(phase === "pending" ? {} : { CronJob: 0 }) }, observed_at: observed, truncated: false, sync: sync() });
+        }
+        if (url.pathname.endsWith("/namespaces")) return reply({ items: ["shop", "payments"], sync: sync() });
+        if (url.pathname.endsWith("/overview")) return reply({ connector: "kubernetes", observed_at: observed, nodes: 1, pods: 1, namespaces: 2, workloads: 2, sync: sync() });
+        if (url.pathname.includes("/deployment") || url.pathname.includes("/sso/")) return reply({ error: "Community" }, 403);
+        return reply({ items: [], nodes: [], edges: [], omitted: {}, sources: [], totals: {}, broken: { total: 0 }, sync: sync(), enable: false });
+      });
+      const panel = page.getByRole("tabpanel", { name: "Workloads", exact: true });
+      const shot = async (state: string) => {
+        expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+        await page.screenshot({ path: capturePath("workload-health", width, "dark", `${health}-${state}`), fullPage: true, animations: "disabled" });
+      };
+      try {
+        await page.goto("/agent/kubernetes?view=resources");
+        await page.getByRole("tab", { name: "Workloads", exact: true }).click();
+        await expect(panel).toContainText("Preparing your cluster");
+        await expect(panel).not.toContainText("0 total");
+        await expect(panel.getByRole("combobox", { name: "Workload kind" })).toHaveCount(0);
+        await expect(panel.getByRole("tab")).toHaveCount(0);
+        await shot("cold-pending");
+        phase = "published";
+        await page.getByRole("button", { name: "Refresh Kubernetes data", exact: true }).click();
+        await expect(panel).toContainText("committed-api");
+        await expect(page.locator(`[data-sync-strip="${health}"]`)).toBeVisible();
+        phase = "pending";
+        for (pending of ["cronjobs", "batch~v1~cronjobs"]) {
+          await page.getByRole("button", { name: "Refresh Kubernetes data", exact: true }).click();
+          await expect(panel).toContainText("Count unavailable");
+          if (width === 390) {
+            const kinds = panel.getByRole("combobox", { name: "Workload kind" });
+            await expect(kinds.locator('option[value="CronJob"]')).toHaveText("CronJob");
+            await expect(kinds.locator('option[value="Deployment"]')).toHaveText("Deployment (2)");
+            await expect(kinds.locator('option[value="All"]')).toHaveText("All");
+          } else {
+            await expect(panel.getByRole("tab", { name: "CronJob", exact: true })).toHaveText("CronJob");
+            await expect(panel.getByRole("tab", { name: "Deployment", exact: true })).toContainText("2");
+            await expect(panel.getByRole("tab", { name: "All", exact: true })).toHaveText("All");
+          }
+          await expect(panel).not.toContainText("2 total");
+        }
+        await shot("pending");
+        await page.clock.install({ time: new Date() });
+        phase = "warming";
+        await panel.getByRole("combobox", { name: "Workload namespace", exact: true }).fill("payments");
+        await page.getByRole("option", { name: "payments", exact: true }).click();
+        await expect.poll(() => scopedReads).toBe(1);
+        await expect(panel).not.toContainText("committed-api");
+        await shot("loading");
+        release();
+        for (let retry = 0; retry < 6; retry++) {
+          await page.clock.fastForward(1050);
+          await page.waitForTimeout(50);
+        }
+        await expect(panel.getByRole("button", { name: "Retry inventory", exact: true })).toBeVisible();
+        expect(scopedReads).toBe(6);
+        await expect(panel).toContainText("Inventory unavailable");
+        await expect(panel).not.toContainText("0 total");
+        await shot("exhausted");
+        await page.clock.fastForward(10_000);
+        expect(scopedReads).toBe(6);
+        phase = "empty";
+        await panel.getByRole("button", { name: "Retry inventory", exact: true }).click();
+        await expect(panel).toContainText("No workloads in this namespace.");
+        await expect(panel).toContainText("0 total");
+        if (width === 390) await expect(panel.getByRole("combobox", { name: "Workload kind" }).locator('option[value="CronJob"]')).toHaveText("CronJob (0)");
+        else await expect(panel.getByRole("tab", { name: "CronJob", exact: true })).toContainText("0");
+        await shot("explicit-retry-empty");
+        await testInfo.attach("bounded-health", { body: JSON.stringify({ classification: "fixture", health, scopedReads, automaticRetries: scopedReads - 1 }), contentType: "application/json" });
+      } finally { release(); }
+    });
+  }
+
+  for (const width of [1440, 390]) for (const theme of ["dark", "light"] as const) {
+    test(`scope resync late warmup cursor recovery and denial callback fence ${width} ${theme}`, async ({ page }, testInfo) => {
+      test.setTimeout(120_000);
+      await page.setViewportSize({ width, height: 900 });
+      await page.emulateMedia({ colorScheme: theme });
+      await page.addInitScript(value => localStorage.setItem("versus.theme", value), theme);
+      const observed = new Date(Date.now() - 60_000).toISOString();
+      let phase = "published", warmingReads = 0;
+      let releaseWarm!: () => void, releaseLate!: () => void;
+      const warm = new Promise<void>(resolve => { releaseWarm = resolve; });
+      const late = new Promise<void>(resolve => { releaseLate = resolve; });
+      const requests: Array<{ phase: string; path: string; query: Record<string, string> }> = [];
+      const sync = () => ({ state: phase === "resync" || phase === "late-warmup" ? "syncing" : "ready", age_s: 0, partial: false });
+      await page.route("**/api/**", async route => {
+        const url = new URL(route.request().url()), query = Object.fromEntries(url.searchParams);
+        requests.push({ phase, path: url.pathname, query });
+        const reply = (json: unknown, status = 200) => route.fulfill({ json, status });
+        if (url.pathname.endsWith("/clusters")) return reply({ multiple: false, clusters: [] });
+        if (url.pathname.endsWith("/sync")) return phase === "denied"
+          ? reply({ code: "forbidden", error: "Infrastructure access denied" }, 403)
+          : reply({ ...sync(), first_ready_at: observed, total_kinds: 2, ready_kinds: phase === "resync" ? 1 : 2, pending_kinds: phase === "resync" ? 1 : 0, kinds: {} });
+        if (url.pathname.endsWith("/workloads")) {
+          const namespace = query.namespace || "shop";
+          const item = { resource_id: "apps~v1~deployments", kind: "Deployment", namespace, uid: `${namespace}-uid`, name: `${namespace}-committed`, ready: 1, desired: 1 };
+          if (phase === "late-warmup" && namespace === "payments" && warmingReads++ === 0) {
+            await warm;
+            return reply({ code: "inventory_not_ready", error: "Scoped inventory warming", retryable: true }, 503);
+          }
+          if (phase === "hold-positive") { await late; return reply({ items: [item], counts: { Deployment: 1 }, observed_at: observed, sync: sync() }).catch(() => {}); }
+          if (phase === "denied") return reply({ code: "forbidden", error: "Infrastructure access denied" }, 403);
+          if (query.cursor) return reply({ code: "cursor_expired", error: "Inventory generation changed" }, 400);
+          if (phase === "resync") return reply({ code: "inventory_not_ready", error: "Replacement warming", retryable: true }, 503);
+          return reply({ items: phase === "empty" ? [] : [item], counts: { Deployment: phase === "empty" ? 0 : 1 }, observed_at: observed, sync: sync(), ...(phase === "cursor" ? { next: "old-generation" } : {}) });
+        }
+        if (url.pathname.endsWith("/namespaces")) return reply({ items: ["shop", "payments"], sync: sync() });
+        if (url.pathname.endsWith("/overview")) return reply({ connector: "kubernetes", observed_at: observed, nodes: 1, pods: 1, namespaces: 2, workloads: 1, sync: sync() });
+        if (url.pathname.includes("/deployment") || url.pathname.includes("/sso/")) return reply({ error: "Community" }, 403);
+        return reply({ items: [], nodes: [], edges: [], omitted: {}, sources: [], totals: {}, broken: { total: 0 }, sync: sync(), enable: false });
+      });
+      const rows = page.locator(".kubernetes-workload-shell[role=listitem]");
+      const panel = page.getByRole("tabpanel", { name: "Workloads", exact: true });
+      const capture = async (state: string) => {
+        expect.soft(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)).toBe(false);
+        if (captureUnchanged) await page.screenshot({ path: capturePath("workload-recovery", width, theme, state), fullPage: true, animations: "disabled" });
+      };
+      try {
+        await page.goto("/agent/kubernetes");
+        await page.getByRole("tab", { name: "Workloads", exact: true }).click();
+        await expect(rows).toContainText("shop-committed");
+        phase = "resync";
+        await page.getByRole("button", { name: "Refresh Kubernetes data" }).click();
+        await expect(page.locator('[data-sync-state="preparing"]')).toHaveText("Syncing");
+        await expect(rows).toContainText("shop-committed");
+        await expect(panel).not.toContainText("Resource inventory is unavailable.");
+        if (width === 390) await expect(panel.getByRole("combobox", { name: "Workload kind" }).locator('option[value="Deployment"]')).toHaveText("Deployment (1)");
+        else await expect(panel.getByRole("tab", { name: "Deployment", exact: true })).toContainText("1");
+        await capture("same-scope-sync");
+        await page.reload();
+        await page.getByRole("tab", { name: "Workloads", exact: true }).click();
+        await expect(rows).toHaveCount(0);
+        await expect(panel).not.toContainText(/All 0|Deployment 0/);
+        await capture("reload-unknown");
+        phase = "late-warmup";
+        await panel.getByRole("combobox", { name: "Workload namespace" }).fill("payments");
+        await page.getByRole("option", { name: "payments", exact: true }).click();
+        await expect.poll(() => warmingReads).toBe(1);
+        await expect(rows).toHaveCount(0);
+        await capture("scope-loading");
+        phase = "ready";
+        // The held warmup completes after the ready status has been observed.
+        await page.getByRole("button", { name: "Refresh Kubernetes data" }).click();
+        releaseWarm();
+        await expect(rows).toContainText("payments-committed", { timeout: 45_000 });
+        await expect(rows).not.toContainText("shop-committed");
+        await capture("late-warmup-recovered");
+        phase = "cursor";
+        await page.getByRole("button", { name: "Refresh Kubernetes data" }).click();
+        await panel.getByRole("button", { name: "Next page", exact: true }).click();
+        await expect(panel).toContainText("This inventory page expired");
+        await expect(rows).toHaveCount(0);
+        await capture("cursor-expired");
+        await panel.getByRole("button", { name: "Restart inventory paging" }).click();
+        await expect(rows).toContainText("payments-committed");
+        phase = "empty";
+        await page.getByRole("button", { name: "Refresh Kubernetes data" }).click();
+        await expect(rows).toHaveCount(0);
+        await capture("complete-empty");
+        phase = "ready";
+        await page.getByRole("button", { name: "Refresh Kubernetes data" }).click();
+        await expect(rows).toHaveCount(1);
+        phase = "hold-positive";
+        await page.getByRole("button", { name: "Refresh Kubernetes data" }).click();
+        await expect.poll(() => requests.filter(request => request.phase === "hold-positive" && request.path.endsWith("/workloads")).length).toBeGreaterThan(0);
+        phase = "denied";
+        await page.getByRole("button", { name: "Refresh Kubernetes data" }).click();
+        await expect(rows).toHaveCount(0);
+        releaseLate();
+        await page.waitForTimeout(1000);
+        await expect(rows).toHaveCount(0);
+        await expect(panel).not.toContainText("payments-committed");
+        await capture("denied-late-positive");
+      } finally {
+        releaseWarm(); releaseLate();
+        await testInfo.attach("scope-recovery-requests", { body: JSON.stringify(requests), contentType: "application/json" });
+      }
+    });
+  }
+
+  for (const width of [1440, 390]) for (const theme of ["dark", "light"] as const) {
+    test(`pinned recurrence detail consumes empty continuations and explains missing capture ${width} ${theme}`, async ({ page }, testInfo) => {
+      await page.setViewportSize({ width, height: 1000 });
+      await page.emulateMedia({ colorScheme: theme });
+      await page.addInitScript(value => localStorage.setItem("versus.theme", value), theme);
+      const at = new Date(Date.now() - 300_000).toISOString().replace(/\.\d{3}Z$/, ".123456789Z");
+      const later = new Date(Date.now() - 60_000).toISOString();
+      const sync = { state: "ready", age_s: 0, partial: false };
+      const root = { kind: "Deployment", namespace: "shop", name: "checkout", uid: "checkout-uid" };
+      let state = "recurring";
+      let denyDetail = false, holdDetail = false, heldDetail = 0;
+      let releaseDetail!: () => void;
+      const detailBarrier = new Promise<void>(resolve => { releaseDetail = resolve; });
+      const reads: Array<{ state: string; path: string; query: Record<string, string> }> = [];
+      const selected = () => ({ root, occurrence_id: "pinned-old", state: state === "resolved" || state === "deleted" ? "resolved" : "open", rule: "pod.crash_loop", count: 1, severity: "critical", broken: false, ...(state === "missing-time" ? {} : { broke_at: at }) });
+      await page.route("**/api/**", async route => {
+        const url = new URL(route.request().url()), query = Object.fromEntries(url.searchParams);
+        reads.push({ state, path: url.pathname, query });
+        const reply = (json: unknown, status = 200) => route.fulfill({ json, status });
+        if (url.pathname.endsWith("/clusters")) return reply({ multiple: false, clusters: [] });
+        if (url.pathname.endsWith("/sync")) return reply({ ...sync, first_ready_at: at, total_kinds: 1, ready_kinds: 1, kinds: {} });
+        if (url.pathname.endsWith("/issues") && denyDetail) return reply({ code: "forbidden", error: "Root access denied" }, 403);
+        if (url.pathname.endsWith("/issues")) return reply({
+          items: [query.context === "persisted" ? { ...selected(), occurrence_id: "wrong-new", broke_at: later } : selected()],
+          ...(query.context === "persisted" ? { root_context: { root, occurrence: { ...selected(), occurrence_id: "wrong-new", broke_at: later }, retained: true }, selected_occurrence: selected(), selection_status: "resolved" } : {}),
+          totals: { critical: 1 }, broken: { total: 1 }, sync,
+        });
+        if (url.pathname.endsWith("/timeline")) return reply({
+          items: [{ type: "break", id: "pinned-old", at, issue: selected() }],
+          total: 1, crash_count: 0, counts: { change: 0, crash: 0, break: 1 }, gaps: [], sync,
+        });
+        if (url.pathname.endsWith("/changes")) {
+          const cursor = query.cursor;
+          const item = (id: string) => ({ id, cluster: "fixture", ...root, type: "image_changed", fields: [{ path: "image", from: "v1", to: id }], at });
+          return reply({ items: cursor === "empty-changes" ? [] : cursor ? [item("first-marker"), item("last-marker")] : [item("first-marker")],
+            ...(!cursor ? { next: "empty-changes" } : cursor === "empty-changes" ? { next: "last-changes" } : {}), gaps: [], sync });
+        }
+        if (url.pathname.endsWith("/crashes")) {
+          const item = (id: string) => ({ id, sequence: id === "crash-first" ? 1 : 2, cluster: "fixture", namespace: "shop", pod: id, pod_uid: id, root_uid: root.uid, root_kind: root.kind, root_name: root.name, container: "api", type: "termination", reason: "OOMKilled", exit_code: 137, at, observed_at: at, time_source: "finished_at" });
+          return reply({ items: query.cursor === "empty-crashes" ? [] : query.cursor ? [item("crash-first"), item("crash-last")] : [item("crash-first")],
+            ...(!query.cursor ? { next: "empty-crashes" } : query.cursor === "empty-crashes" ? { next: "last-crashes" } : {}),
+            since: query.since, until: query.until, gaps: [], capture_gaps: [], coverage: {}, limitations: [], capture: { mode: "continuous", behind: false }, sync });
+        }
+        if (url.pathname.endsWith("/break-logs")) {
+          if (holdDetail) { heldDetail++; await detailBarrier; }
+          return reply({
+          occurrence_id: query.occurrence_id,
+          window: { from: query.since, to: query.until }, pods: [{ name: "retained-pod", uid: "retained-pod", state: "deleted", short: "retained" }],
+          main_container: "api", containers: [{ name: "api", main: true }], markers: [],
+          lines: state === "no-logs" || state === "deleted" ? [] : [{ at, pod: "retained-pod", pod_uid: "retained-pod", container: "api", init: false, slot: "previous", level: "error", text: "synthetic-filter pinned retained line", source: "captured" }], rate: [], patterns: [], sources: [], counts: { all: state === "no-logs" || state === "deleted" ? 0 : 1, errors: state === "no-logs" || state === "deleted" ? 0 : 1, warnings: 0 },
+          coverage: { state: "partial", reason: "capture_not_found", tip: true, gaps: [{ from: query.since, to: query.until }] },
+        }).catch(() => {});
+        }
+        if (url.pathname.endsWith("/overview")) return reply({ connector: "kubernetes", observed_at: at, nodes: 1, pods: 1, namespaces: 1, workloads: 1, sync });
+        if (url.pathname.includes("/deployment") || url.pathname.includes("/sso/")) return reply({ error: "Community" }, 403);
+        return reply({ items: [], nodes: [], edges: [], omitted: {}, sources: [], totals: {}, broken: { total: 0 }, sync, enable: false });
+      });
+      const renderWarnings: string[] = [];
+      page.on("console", message => {
+        if (message.type() === "error" && message.text().includes("Cannot update a component")) renderWarnings.push(message.text());
+      });
+      for (state of ["overview-entry", "issues-entry", "timeline-entry", "recurring", "resolved", "deleted", "no-logs", "missing-time"]) {
+        if (state.endsWith("-entry")) {
+          await page.goto("/agent/kubernetes");
+          if (state === "timeline-entry") {
+            await page.getByRole("tab", { name: "Timeline", exact: true }).click();
+            await page.getByRole("link", { name: "Open break details", exact: true }).click();
+          } else {
+            if (state === "issues-entry") await page.getByRole("tab", { name: "Issues", exact: true }).click();
+            await page.getByRole("button", { name: "Timeline for checkout", exact: true }).click();
+          }
+          await expect(page.getByRole("tab", { name: "Timeline", exact: true })).toHaveAttribute("aria-selected", "true");
+          expect(new URL(page.url()).searchParams.get("center")).toBe(at);
+          expect(new URL(page.url()).searchParams.get("occurrence_id")).toBe("pinned-old");
+        } else {
+          await page.goto(`/agent/kubernetes?view=timeline&root_uid=${root.uid}&namespace=shop&occurrence_id=pinned-old&center=${at}`);
+          await page.getByRole("tab", { name: "Timeline", exact: true }).click();
+        }
+        const lane = page.getByRole("region", { name: "Timeline lane checkout", exact: true });
+        await expect(lane).toBeVisible();
+        const logs = page.getByRole("region", { name: "Logs at break", exact: true });
+        await expect(logs).toBeVisible();
+        await expect.poll(() => reads.filter(read => read.state === state && read.path.endsWith("/changes") && read.query.cursor === "last-changes").length).toBeGreaterThanOrEqual(1);
+        await expect.poll(() => reads.filter(read => read.state === state && read.path.endsWith("/crashes") && read.query.cursor === "last-crashes").length).toBeGreaterThanOrEqual(1);
+        expect(reads.filter(read => read.state === state && read.path.endsWith("/issues") && read.query.context === "persisted")
+          .every(read => read.query.center === at && read.query.occurrence_id === "pinned-old")).toBe(true);
+        expect.soft(await page.getByRole("button", { name: /^(Prev|Previous|Next)( page| crash page)?$/ }).count()).toBe(0);
+        expect.soft(await page.getByText(/^Page \d/).count()).toBe(0);
+        if (state === "missing-time") {
+          await expect(logs).toContainText(/time range.*unavailable|break time.*unresolved/i);
+          expect.soft(await lane.getByRole("slider").count()).toBe(0);
+          expect.soft(reads.filter(read => read.state === state && read.path.endsWith("/break-logs"))).toHaveLength(0);
+        } else {
+          const handle = lane.getByRole("slider", { name: "Log window start", exact: true });
+          await expect(handle).toBeVisible();
+          await handle.focus();
+          await expect(handle).toBeFocused();
+          const bracket = await handle.getAttribute("aria-valuenow");
+          const chart = page.getByRole("region", { name: "Resource timeline chart", exact: true });
+          const markers = chart.locator('[data-marker="change"]');
+          await expect(markers).toHaveCount(2);
+          await markers.first().focus();
+          await page.keyboard.press("Enter");
+          await expect(page.getByRole("region", { name: "Timeline event details", exact: true })).toBeVisible();
+          const filter = logs.getByRole("textbox", { name: "Search in log window" });
+          await expect(logs.getByRole("combobox", { name: "Log container", exact: true })).toBeEnabled();
+          await expect(logs.getByRole("combobox", { name: "Log container", exact: true })).not.toContainText("Loading");
+          await filter.fill("synthetic-filter");
+          const scrollBeforeRefresh = await chart.evaluate(element => {
+            element.scrollLeft = Math.min(64, element.scrollWidth - element.clientWidth);
+            return element.scrollLeft;
+          });
+          if (width === 390) expect(scrollBeforeRefresh).toBeGreaterThan(0);
+          await page.getByRole("button", { name: "Refresh Kubernetes data" }).click();
+          await expect(filter).toHaveValue("synthetic-filter");
+          await expect(handle).toHaveAttribute("aria-valuenow", bracket!);
+          await expect(markers).toHaveCount(2);
+          await expect(page.getByRole("region", { name: "Timeline event details", exact: true })).toBeVisible();
+          await expect.poll(() => chart.evaluate(element => element.scrollLeft)).toBe(scrollBeforeRefresh);
+          await chart.evaluate(element => { element.scrollLeft = 0; });
+          expect.soft(reads.filter(read => read.state === state && read.path.endsWith("/break-logs")).every(read =>
+            Date.parse(read.query.since) <= Date.parse(at) && Date.parse(read.query.until) >= Date.parse(at) && Date.parse(read.query.until) < Date.parse(later))).toBe(true);
+        }
+        expect.soft(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)).toBe(false);
+        if (captureUnchanged || state.endsWith("-entry")) await page.screenshot({ path: capturePath("focused-investigation", width, theme, state), fullPage: true, animations: "disabled" });
+      }
+      try {
+        state = "denial-fence";
+        await page.goto(`/agent/kubernetes?view=timeline&root_uid=${root.uid}&namespace=shop&occurrence_id=pinned-old&center=${at}`);
+        await page.getByRole("tab", { name: "Timeline", exact: true }).click();
+        await expect(page.getByRole("log", { name: "Break log lines" })).toContainText("pinned retained line");
+        holdDetail = true;
+        await page.getByRole("region", { name: "Logs at break", exact: true }).getByRole("button", { name: "Previous container", exact: true }).click();
+        await expect.poll(() => heldDetail).toBeGreaterThan(0);
+        denyDetail = true;
+        await page.getByRole("button", { name: "Refresh Kubernetes data" }).click();
+        await expect(page.getByRole("slider", { name: "Log window start" })).toHaveCount(0);
+        releaseDetail();
+        await page.waitForTimeout(1000);
+        await expect(page.getByRole("slider", { name: "Log window start" })).toHaveCount(0);
+        await expect(page.getByRole("log", { name: "Break log lines" })).toHaveCount(0);
+        if (captureUnchanged) await page.screenshot({ path: capturePath("focused-investigation", width, theme, "denied-late-logs"), fullPage: true, animations: "disabled" });
+      } finally { releaseDetail(); }
+      expect(renderWarnings).toEqual([]);
+      fs.writeFileSync(path.join(process.env.HARNESS_RESULTS_DIR!, `focused-investigation-${width}-${theme}.json`), JSON.stringify({ classification: "fixture; deleted is retained identity without live resource, not proof of server deletion", reads }, null, 2));
+      await testInfo.attach("pinned-requests", { body: JSON.stringify(reads), contentType: "application/json" });
+    });
+  }
+
+  for (const width of [1440, 1024, 390]) for (const theme of ["dark", "light"] as const) {
+    test(`mixed workload column edges and keyboard controls ${width} ${theme}`, async ({ page }, testInfo) => {
+      await page.setViewportSize({ width, height: 900 });
+      await page.addInitScript(value => localStorage.setItem("versus.theme", value), theme);
+      await page.emulateMedia({ colorScheme: theme });
+      const sync = { state: "ready", age_s: 0, partial: false };
+      let crowded = false;
+      const base = [
+        { kind: "CronJob", resource_id: "batch~v1~cronjobs" },
+        { kind: "Deployment", resource_id: "apps~v1~deployments" },
+        { kind: "Pod", resource_id: "core~v1~pods" },
+        { kind: "ConfigMap", resource_id: "core~v1~configmaps" },
+      ];
+      await page.route("**/api/**", route => {
+        const url = new URL(route.request().url());
+        if (url.pathname === "/api/admin/kubernetes/workloads") {
+          const items = Array.from({ length: crowded ? 32 : 4 }, (_, index) => ({
+            ...base[index % 4], namespace: "namespace-with-a-long-but-valid-name",
+            name: `${base[index % 4].kind.toLowerCase()}-${index}-${"long-name-".repeat(8)}`,
+            uid: `resource-${index}`, summary: { ready: 1, desired: 1 }, conditions: [],
+          }));
+          return route.fulfill({ json: { items, counts: { CronJob: crowded ? 8 : 1, Deployment: crowded ? 8 : 1, Pod: crowded ? 8 : 1, ConfigMap: crowded ? 8 : 1 }, observed_at: new Date().toISOString(), sync } });
+        }
+        if (url.pathname.endsWith("/sync")) return route.fulfill({ json: { ...sync, first_ready_at: "2026-10-30T00:00:00Z", kinds: {}, total_kinds: 4, ready_kinds: 4 } });
+        if (url.pathname.endsWith("/clusters")) return route.fulfill({ json: { multiple: false, clusters: [] } });
+        if (url.pathname.endsWith("/namespaces")) return route.fulfill({ json: { items: ["namespace-with-a-long-but-valid-name"], sync } });
+        if (url.pathname.endsWith("/overview")) return route.fulfill({ json: { connector: "kubernetes", nodes: 1, pods: 1, namespaces: 1, workloads: 4, observed_at: new Date().toISOString(), sync } });
+        if (url.pathname.includes("/deployment") || url.pathname.includes("/sso/")) return route.fulfill({ status: 403, json: { error: "Community" } });
+        return route.fulfill({ json: { items: [], sources: [], nodes: [], edges: [], omitted: {}, counts: {}, totals: {}, broken: { total: 0 }, sync, enable: false } });
+      });
+      await page.goto("/agent/kubernetes?view=workloads");
+      await page.getByRole("tab", { name: "Workloads", exact: true }).click();
+      const report = [];
+      for (const state of ["no-scrollbar", "scrollbar"] as const) {
+        if (state === "scrollbar") {
+          crowded = true;
+          await page.getByRole("button", { name: "Refresh Kubernetes data" }).click();
+        }
+        const rows = page.locator(".kubernetes-workload-shell[role=listitem]");
+        await expect(rows).toHaveCount(crowded ? 32 : 4);
+        const measurement = await rows.evaluateAll(elements => {
+          const head = document.querySelector(".kubernetes-workload-head")!;
+          const headers = Array.from(head.querySelector(".kubernetes-list-head")!.children);
+          const scroller = head.parentElement!;
+          return {
+            desktop: getComputedStyle(head).display !== "none",
+            scrollbar: scroller.scrollHeight > scroller.clientHeight,
+            gutter: scroller.offsetWidth - scroller.clientWidth,
+            overflow: document.documentElement.scrollWidth > innerWidth,
+            rows: elements.map(row => {
+              const button = row.querySelector(".kubernetes-list-row--workload")!;
+              const cells = Array.from(button.children);
+              return { kind: cells[2].textContent, deltas: [1, 2, 3].map(index => ({
+                column: headers[index].textContent,
+                headerX: headers[index].getBoundingClientRect().x,
+                cellX: cells[index].getBoundingClientRect().x,
+                delta: Math.abs(headers[index].getBoundingClientRect().x - cells[index].getBoundingClientRect().x),
+              })), nestedButtons: button.querySelectorAll("button").length,
+              actionOutside: Array.from(row.querySelectorAll("button")).some(control => control.getBoundingClientRect().right > row.getBoundingClientRect().right + 1) };
+            }),
+          };
+        });
+        report.push({ width, theme, state, ...measurement });
+        expect.soft(measurement.scrollbar).toBe(crowded);
+        expect.soft(measurement.overflow).toBe(false);
+        if (width === 1440) expect.soft(measurement.desktop).toBe(true);
+        for (const row of measurement.rows) {
+          expect.soft(row.nestedButtons).toBe(0);
+          expect.soft(row.actionOutside).toBe(false);
+          if (measurement.desktop) for (const edge of row.deltas) expect.soft(edge.delta, `${row.kind} ${edge.column}`).toBeLessThanOrEqual(1);
+        }
+        const first = rows.first().getByRole("button").first();
+        await first.focus();
+        await expect(first).toBeFocused();
+        const unsupported = rows.filter({ has: page.locator(".pill", { hasText: "CronJob" }) });
+        expect.soft(await unsupported.getByRole("button").count()).toBe(crowded ? 8 : 1);
+        if (captureUnchanged || process.env.E2E_NATIVE_SCROLLBARS === "1" && width === 1440 && theme === "dark") {
+          await page.screenshot({ path: capturePath("workload-alignment", width, theme, state), fullPage: true, animations: "disabled" });
+        }
+      }
+      fs.writeFileSync(path.join(process.env.HARNESS_RESULTS_DIR!, `workload-alignment-${width}-${theme}.json`), JSON.stringify({ classification: "fixture", thresholdCSSPixels: 1, report }, null, 2));
+      await testInfo.attach("exact-column-edges", { body: JSON.stringify(report), contentType: "application/json" });
     });
   }
 });
@@ -3380,8 +5611,8 @@ test.describe("Kubernetes overview", () => {
     const resourceDetail = page.getByRole("dialog", { name: "Details panel" });
     await expect(resourceDetail).toBeVisible();
     await expect(resourceDetail.getByRole("heading", { name: "Pod payments/checkout-api-0" })).toBeVisible();
-    await expect(resourceDetail.getByText("restart count", { exact: true }).locator("..")).toContainText("9");
-    await expect(resourceDetail.getByText("Events", { exact: true }).and(resourceDetail.locator(":not([role=tab])")).locator("..")).toHaveText("Events0");
+    await expect(resourceDetail.getByText(/^\d+ restarts$/)).toBeVisible();
+    await expect(resourceDetail.getByRole("heading", { name: "Restarts", exact: true })).toBeVisible();
     await expect(page.getByText(/secret-token/)).toHaveCount(0);
 
     const logs = await page.evaluate(async () => {
@@ -3627,3 +5858,3233 @@ test.describe("Live K12a crash evidence acceptance", () => {
     });
   }
 });
+
+test.describe("Live Break timeline logs and Agent tab acceptance", () => {
+  test.skip(process.env.E2E_KUBERNETES_BREAK_LOGS_LIVE !== "1", "requires the live break-logs harness stack");
+  const namespace = "k13vis";
+  const rootUID = "k13vis-checkout";
+  const rsUID = "k13vis-checkout-rs";
+  const podUID = "k13vis-checkout-pod";
+  const podName = "vis-checkout-6c8d4-x2k4q";
+  const logPath = `/api/v1/namespaces/${namespace}/pods/${podName}/log`;
+  let brokeAt = "";
+  let windowFrom = "";
+  let windowTo = "";
+
+  test.beforeAll(async () => {
+    const state = harnessRuntimeStateDir();
+    const fakePort = Number(process.env.HARNESS_FAKEKUBE_PORT || 19443);
+    const lokiPort = Number(process.env.HARNESS_LOKI_PORT || 13100);
+    const baseURL = process.env.E2E_BASE_URL || "http://127.0.0.1:18080";
+    const secret = process.env.E2E_GATEWAY_SECRET || "";
+    const ca = fs.readFileSync(path.join(state, "fakekube/ca.crt"));
+    const upstream = (endpoint: string, body?: unknown) => new Promise<unknown>((resolve, reject) => {
+      const encoded = body === undefined ? undefined : JSON.stringify(body);
+      const call = https.request(`https://localhost:${fakePort}${endpoint}`, { ca, method: encoded ? "POST" : "GET", headers: encoded ? { "Content-Type": "application/json" } : {} }, (response) => {
+        let text = "";
+        response.on("data", (chunk) => { text += chunk; });
+        response.on("end", () => response.statusCode === 200 ? resolve(JSON.parse(text)) : reject(new Error(`fakekube ${endpoint} HTTP ${response.statusCode} ${text}`)));
+      });
+      call.on("error", reject);
+      call.end(encoded);
+    });
+    const backend = async (endpoint: string, method = "GET", body?: unknown) => {
+      const response = await fetch(`${baseURL}${endpoint}`, {
+        method,
+        headers: { "X-Gateway-Secret": secret, Origin: baseURL, ...(body ? { "Content-Type": "application/json" } : {}) },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      return { status: response.status, json: await response.json() };
+    };
+    const second = (ms: number) => Math.floor(ms / 1000) * 1000;
+    const iso = (ms: number) => new Date(ms).toISOString().replace(".000Z", "Z");
+    const start = second(Date.now());
+    const brokeMs = start - 240_000;
+    const firstTermMs = start - 40_000;
+    brokeAt = iso(brokeMs);
+    windowFrom = iso(firstTermMs - 200_000);
+    const firstLines = Array.from({ length: 12 }, (_, index) => ({
+      at: iso(firstTermMs - 200_000 + index * 10_000),
+      text: index === 2 ? "ERROR payment client timeout password=k13-capture-canary-value" : index % 3 === 0 ? `ERROR payment client timeout attempt ${index}` : `INFO starting worker pool ${index}`,
+    }));
+    await upstream("/_fake/mutate", { operation: "upsert", resource: "namespaces", namespace: "", name: namespace, object: { kind: "Namespace", metadata: {} } });
+    await upstream("/_fake/mutate", {
+      operation: "upsert", resource: "deployments", namespace, name: "vis-checkout",
+      object: { apiVersion: "apps/v1", kind: "Deployment", metadata: { name: "vis-checkout", namespace, uid: rootUID, generation: 1, creationTimestamp: iso(start - 1_800_000), labels: { app: "vis-checkout" } }, spec: { replicas: 1, selector: { matchLabels: { app: "vis-checkout" } }, template: { spec: { containers: [{ name: "api", image: "example.invalid/k13:v1" }] } } }, status: { observedGeneration: 1, replicas: 1, readyReplicas: 1, availableReplicas: 1, updatedReplicas: 1 } },
+    });
+    await upstream("/_fake/mutate", {
+      operation: "upsert", resource: "replicasets", namespace, name: "vis-checkout-6c8d4",
+      object: { apiVersion: "apps/v1", kind: "ReplicaSet", metadata: { name: "vis-checkout-6c8d4", namespace, uid: rsUID, creationTimestamp: iso(start - 1_800_000), labels: { app: "vis-checkout" }, annotations: { "deployment.kubernetes.io/revision": "1" }, ownerReferences: [{ apiVersion: "apps/v1", kind: "Deployment", name: "vis-checkout", uid: rootUID, controller: true }] }, spec: { replicas: 1, template: { spec: { containers: [{ name: "api", image: "example.invalid/k13:v1" }] } } }, status: { replicas: 1, readyReplicas: 1 } },
+    });
+    const podObject = (restarts: number, terminatedAt: number | null) => ({
+      apiVersion: "v1", kind: "Pod", metadata: { name: podName, namespace, uid: podUID, creationTimestamp: iso(start - 1_800_000), labels: { app: "vis-checkout" }, ownerReferences: [{ apiVersion: "apps/v1", kind: "ReplicaSet", name: "vis-checkout-6c8d4", uid: rsUID, controller: true }] },
+      spec: { nodeName: "k13-node", containers: [{ name: "api", image: "example.invalid/k13:v1" }] },
+      status: { phase: "Running", conditions: [{ type: "Ready", status: "False", lastTransitionTime: brokeAt }], containerStatuses: [{ name: "api", ready: false, restartCount: restarts, state: { waiting: { reason: "CrashLoopBackOff" } }, ...(terminatedAt ? { lastState: { terminated: { reason: "OOMKilled", exitCode: 137, finishedAt: iso(terminatedAt) } } } : {}) }] },
+    });
+    await upstream("/_fake/mutate", { operation: "upsert", resource: "pods", namespace, name: podName, object: podObject(0, null) });
+    await upstream("/_fake/log-fixtures", { path: logPath, container: "api", previous: true, lines: firstLines });
+    await upstream("/_fake/mutate", { operation: "upsert", resource: "pods", namespace, name: podName, object: podObject(1, firstTermMs) });
+    await expect.poll(async () => {
+      const res = await backend(`/api/admin/kubernetes/break-logs?namespace=${namespace}&root_uid=${rootUID}&since=${encodeURIComponent(windowFrom)}&until=${encodeURIComponent(iso(firstTermMs))}&limit=500`);
+      return res.status === 200 && (res.json.lines ?? []).filter((line: { source: string }) => line.source === "captured").length === firstLines.length;
+    }, { timeout: 90_000, intervals: [1000, 2000] }).toBe(true);
+
+    const secondTermMs = second(Date.now()) - 5000;
+    windowTo = iso(secondTermMs);
+    const secondLines = Array.from({ length: 6 }, (_, index) => ({ at: iso(secondTermMs - 25_000 + index * 4000), text: `INFO second restart line ${index}` }));
+    await upstream("/_fake/log-fixtures", { path: logPath, container: "api", previous: true, lines: secondLines });
+    await upstream("/_fake/mutate", { operation: "upsert", resource: "pods", namespace, name: podName, object: podObject(3, secondTermMs) });
+    await expect.poll(async () => {
+      const res = await backend(`/api/admin/kubernetes/break-logs?namespace=${namespace}&root_uid=${rootUID}&since=${encodeURIComponent(windowFrom)}&until=${encodeURIComponent(windowTo)}&limit=500`);
+      return res.status === 200 && res.json.coverage?.state === "partial" && res.json.coverage?.reason === "restarted_since" && res.json.coverage?.tip === true;
+    }, { timeout: 90_000, intervals: [1000, 2000] }).toBe(true);
+
+    const lokiEntries = [
+      ...Array.from({ length: 6 }, (_, index) => ({ at: iso(firstTermMs + 3000 + index * 3000), text: `WARN loki between restarts ${index}` })),
+      ...Array.from({ length: 4 }, (_, index) => ({ at: iso(second(Date.now()) - 30_000 + index * 5000), text: `INFO loki recent test link ${index}` })),
+    ];
+    const pushRes = await fetch(`http://127.0.0.1:${lokiPort}/loki/api/v1/push`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ streams: [{ stream: { job: "k8s-break-logs", namespace, pod: podName, container: "api" }, values: lokiEntries.map((entry) => [`${Date.parse(entry.at)}000000`, entry.text]) }] }),
+    });
+    expect(pushRes.status).toBeGreaterThanOrEqual(200);
+    expect(pushRes.status).toBeLessThan(300);
+    await expect.poll(async () => {
+      const query = encodeURIComponent(`{job="k8s-break-logs",pod="${podName}"}`);
+      const res = await fetch(`http://127.0.0.1:${lokiPort}/loki/api/v1/query_range?query=${query}&start=${(firstTermMs - 600_000) * 1e6}&end=${Date.now() * 1e6}&limit=100`);
+      const data = await res.json();
+      return data.data.result.reduce((sum: number, stream: { values: unknown[] }) => sum + stream.values.length, 0) === lokiEntries.length;
+    }, { timeout: 60_000, intervals: [1000, 2000] }).toBe(true);
+  });
+
+  for (const viewport of [{ name: "desktop", width: 1440, height: 900 }, { name: "mobile", width: 390, height: 844 }]) {
+    test(`drives live break logs, coverage tip, Agent test-link and Loki gap fill ${viewport.name}`, async ({ page }) => {
+      test.setTimeout(120_000);
+      const errors: string[] = [];
+      page.on("pageerror", (error) => errors.push(error.message));
+      await page.setViewportSize(viewport);
+      await page.emulateMedia({ colorScheme: "dark" });
+      await page.addInitScript(() => localStorage.setItem("versus.theme", "dark"));
+      const baseURL = process.env.E2E_BASE_URL || "http://127.0.0.1:18080";
+      const secret = process.env.E2E_GATEWAY_SECRET || "";
+      const resetRes = await fetch(`${baseURL}/api/admin/kubernetes/agent-settings`, {
+        method: "PUT",
+        headers: { "X-Gateway-Secret": secret, Origin: baseURL, "Content-Type": "application/json" },
+        body: JSON.stringify({ learning: { logs: true, metrics: false, traces: true, scope: { include: [namespace], exclude: [] } }, break_logs: { linked_source: "", fields: {} } }),
+      });
+      expect(resetRes.status).toBe(200);
+
+      const timelineURL = `/agent/kubernetes?view=timeline&root_uid=${rootUID}&namespace=${namespace}&center=${encodeURIComponent(brokeAt)}&logs_from=${encodeURIComponent(windowFrom)}&logs_to=${encodeURIComponent(windowTo)}`;
+      await openApp(page, timelineURL);
+      const logs = page.getByRole("region", { name: "Logs at break", exact: true });
+      const viewer = logs.getByRole("log");
+      await expect(viewer).toContainText("payment client timeout");
+      await expect(viewer).toContainText("<REDACTED:password>");
+      await expect(viewer).not.toContainText("k13-capture-canary-value");
+      await expect(logs.getByText("Captured at break").first()).toBeVisible();
+      await logs.scrollIntoViewIfNeeded();
+      await logs.getByRole("button", { name: "Log coverage tip" }).click();
+      await expect(logs.getByText(/The container restarted more than once since the break/)).toBeVisible();
+      await expect(logs.getByRole("link", { name: "Link a source in Agent tab" })).toBeVisible();
+      await captureBreakState(page, `live-break-logs-${viewport.name}.png`, "dark", "L/F: live OSS + Postgres + Loki + Elasticsearch stack with fakekube cluster");
+
+      await logs.getByRole("link", { name: "Link a source in Agent tab" }).click();
+      const agent = page.getByRole("region", { name: "Kubernetes Agent" });
+      await expect(agent.getByText("Not available yet.", { exact: true })).toBeVisible();
+      await agent.getByRole("button", { name: "None" }).click();
+      const picker = page.getByLabel("Configured log sources");
+      await expect(picker).toBeVisible();
+      await picker.getByRole("button", { name: /^qa-break-elasticsearch-missing/ }).click();
+      const esForm = agent.getByRole("region", { name: /Elasticsearch mapping$/ });
+      await esForm.getByRole("button", { name: "Test link" }).click();
+      await expect(esForm.getByRole("alert")).toContainText("Source or workload not found. Check the source and cluster.");
+      await expect(esForm.getByRole("button", { name: "Retry" })).toBeVisible();
+
+      await agent.getByRole("button", { name: "qa-break-elasticsearch-missing" }).click();
+      await picker.getByRole("button", { name: /^qa-break-loki/ }).click();
+      const lokiForm = agent.getByRole("region", { name: /Loki mapping$/ });
+      await lokiForm.getByRole("button", { name: "Test link" }).click();
+      await expect(lokiForm).toContainText(/Found \d+ lines/);
+      await expect(lokiForm.locator("pre")).toContainText("vis-checkout-6c8d4-x2k4q");
+      await lokiForm.scrollIntoViewIfNeeded();
+      await captureBreakState(page, `live-break-agent-${viewport.name}.png`, "dark", "L/F: live OSS + Postgres + Loki + Elasticsearch stack with fakekube cluster");
+      const saved = page.waitForResponse((response) => response.request().method() === "PUT" && new URL(response.url()).pathname.endsWith("/agent-settings"));
+      await lokiForm.getByRole("button", { name: "Use this source" }).click();
+      expect((await saved).status()).toBe(200);
+      await expect(lokiForm.getByText("Linked", { exact: true })).toBeVisible();
+
+      await page.goto(timelineURL);
+      await expect(viewer).toContainText("loki between restarts 0");
+      await expect(logs.getByText("qa-break-loki").first()).toBeVisible();
+      await expect(logs.getByText("Coverage: complete")).toBeVisible();
+      await expect(logs.getByRole("button", { name: "Log coverage tip" })).toHaveCount(0);
+      expect(errors).toEqual([]);
+    });
+  }
+});
+
+test.describe("Live K13 and K15 worst-case user acceptance", () => {
+  test.skip(process.env.E2E_K13_K15_LIVE !== "1", "requires the live K13/K15 user-acceptance stack and local receiver");
+
+  test("executes 100% real-user UI journey: default off, Warning enable, HA handoff, crash/restarts/deleted Pod/gaps, Timeline/Agent failure & Loki fill, incident/Ack/partial/on-call outcomes, deep links, disable, reload and mobile", async ({ page }, testInfo) => {
+    test.setTimeout(480_000);
+    const errors: string[] = [];
+    const chatPostRequests: string[] = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    page.on("request", (req) => {
+      const url = new URL(req.url());
+      if (req.method() === "POST" && url.pathname.startsWith("/api/admin/chat/")) {
+        chatPostRequests.push(`${req.method()} ${url.pathname}`);
+      }
+    });
+
+    await page.emulateMedia({ colorScheme: "dark" });
+    await page.addInitScript(() => localStorage.setItem("versus.theme", "dark"));
+
+    const state = harnessRuntimeStateDir();
+    const fakePort = Number(process.env.HARNESS_FAKEKUBE_PORT || 28643);
+    const lokiPort = Number(process.env.HARNESS_LOKI_PORT || 28610);
+    const receiverPort = Number(process.env.HARNESS_RECEIVER_HTTP_PORT || 28690);
+    const haScript = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../../plans/harness-run/tests/kubernetes/kubernetes-ha.sh");
+    const ca = fs.readFileSync(path.join(state, "fakekube/ca.crt"));
+
+    const upstream = (endpoint: string, body?: unknown) => new Promise<unknown>((resolve, reject) => {
+      const encoded = body === undefined ? undefined : JSON.stringify(body);
+      const call = https.request(`https://localhost:${fakePort}${endpoint}`, {
+        ca,
+        method: encoded ? "POST" : "GET",
+        headers: encoded ? { "Content-Type": "application/json" } : {},
+      }, (response) => {
+        let text = "";
+        response.on("data", (chunk) => { text += chunk; });
+        response.on("end", () => response.statusCode === 200 ? resolve(JSON.parse(text)) : reject(new Error(`fakekube ${endpoint} HTTP ${response.statusCode} ${text}`)));
+      });
+      call.on("error", reject);
+      call.end(encoded);
+    });
+
+    type ReceiverState = {
+      emails: Array<{ mailFrom: string; rcptTo: string[]; headers: string; body: string; links: Array<{ label: string; url: string }> }>;
+      lark: Array<{ text: string; links: Array<{ label: string; url: string }> }>;
+      divertLark: Array<{ text: string; links: Array<{ label: string; url: string }> }>;
+      msteams: Array<{ text: string; links: Array<{ label: string; url: string }> }>;
+      servicenow: Array<{ table: string; hasBasicAuth: boolean; payload: { short_description?: string; correlation_id?: string } }>;
+    };
+
+    const receiver = async (endpoint = "/_receipts", method = "GET", body?: unknown): Promise<ReceiverState> => {
+      const res = await fetch(`http://127.0.0.1:${receiverPort}${endpoint}`, {
+        method,
+        headers: body ? { "Content-Type": "application/json" } : {},
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      expect(res.status).toBe(200);
+      return res.json() as Promise<ReceiverState>;
+    };
+
+    const haControl = (op: string, svc?: string) => {
+      const args = [haScript, "--control", op, ...(svc ? [svc] : [])];
+      return execFileSync("bash", args, { env: process.env as NodeJS.ProcessEnv, encoding: "utf8", timeout: 90_000 }).trim();
+    };
+
+    const second = (ms: number) => Math.floor(ms / 1000) * 1000;
+    const iso = (ms: number) => new Date(ms).toISOString().replace(".000Z", "Z");
+    const ns = "k13k15";
+
+    await receiver("/_clear", "POST");
+    await upstream("/_fake/mutate", { operation: "upsert", resource: "namespaces", namespace: "", name: ns, object: { kind: "Namespace", metadata: {} } });
+
+    // Seed a pre-existing broken workload BEFORE alerts are enabled to verify no-backfill.
+    const preBreakMs = second(Date.now()) - 120_000;
+    await upstream("/_fake/mutate", {
+      operation: "upsert", resource: "deployments", namespace: ns, name: "preexisting-api",
+      object: {
+        apiVersion: "apps/v1", kind: "Deployment",
+        metadata: { name: "preexisting-api", namespace: ns, uid: "preexisting-root", generation: 1, creationTimestamp: iso(preBreakMs - 600_000), labels: { app: "preexisting-api" } },
+        spec: { replicas: 2, selector: { matchLabels: { app: "preexisting-api" } }, template: { spec: { containers: [{ name: "api", image: "example.invalid/pre:v1" }] } } },
+        status: { observedGeneration: 1, replicas: 2, readyReplicas: 1, availableReplicas: 1, updatedReplicas: 2 },
+      },
+    });
+    await upstream("/_fake/mutate", {
+      operation: "upsert", resource: "pods", namespace: ns, name: "preexisting-api-pod-0",
+      object: {
+        apiVersion: "v1", kind: "Pod",
+        metadata: { name: "preexisting-api-pod-0", namespace: ns, uid: "preexisting-pod-0", creationTimestamp: iso(preBreakMs - 600_000), ownerReferences: [{ apiVersion: "apps/v1", kind: "Deployment", name: "preexisting-api", uid: "preexisting-root", controller: true }] },
+        spec: { nodeName: "k13-node", containers: [{ name: "api", image: "example.invalid/pre:v1" }] },
+        status: { phase: "Running", conditions: [{ type: "Ready", status: "False", lastTransitionTime: iso(preBreakMs) }], containerStatuses: [{ name: "api", ready: false, restartCount: 4, state: { waiting: { reason: "CrashLoopBackOff", message: "preexisting-canary-msg" } } }] },
+      },
+    });
+
+    // 1. Open Issues tab as a real user at desktop 1440x1000 and verify alerts default off.
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await openApp(page, "/agent/kubernetes?view=issues");
+    const issues = page.getByRole("region", { name: "Kubernetes issues", exact: true });
+    await expect(issues).toBeVisible();
+    await expect(issues.getByRole("article", { name: "Deployment preexisting-api", exact: true }).first()).toBeVisible({ timeout: 60_000 });
+
+    const alertSwitch = issues.getByRole("switch", { name: "Alert on new issues", exact: true });
+    await expect(alertSwitch).toBeVisible();
+    await expect(alertSwitch).toBeEnabled();
+    await expect(alertSwitch).toHaveAttribute("aria-checked", "false");
+    await expect(issues.getByRole("group", { name: "Issue alert level", exact: true })).toHaveCount(0);
+    await expect(issues.getByText("Sends through your alert channels", { exact: true })).toBeVisible();
+    const channelDocs = issues.getByRole("link", { name: "Channel settings", exact: true });
+    await expect(channelDocs).toHaveAttribute("href", "https://docs.versusincident.com/#/agent/channels");
+    await expect(channelDocs).toHaveAttribute("target", "_blank");
+    await expect(channelDocs).toHaveAttribute("rel", "noopener noreferrer");
+    await expect(issues.getByText("No alert channel is on", { exact: true })).toHaveCount(0);
+    await expect(issues.getByText("Set public_host to add Timeline and agent links", { exact: true })).toHaveCount(0);
+    await captureBreakState(page, "live-k15-alerts-off-desktop.png", "dark", "L: live OSS + fakekube + local SMTP/Lark/MSTeams/ServiceNow stack");
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    await captureBreakState(page, "live-k15-alerts-off-mobile.png", "dark", "L: live OSS + fakekube + local SMTP/Lark/MSTeams/ServiceNow stack");
+    await page.setViewportSize({ width: 1440, height: 1000 });
+
+    // Confirm zero notifications while off.
+    const initialReceipts = await receiver();
+    expect(initialReceipts.emails).toHaveLength(0);
+    expect(initialReceipts.lark).toHaveLength(0);
+    expect(initialReceipts.msteams).toHaveLength(0);
+    expect(initialReceipts.servicenow).toHaveLength(0);
+
+    // 2. Enable alerts in the UI -> defaults to Critical -> switch to Warning -> reload & verify persistence.
+    await alertSwitch.click();
+    await expect(page.getByText("Alerts on. Issues that break from now on will alert.", { exact: true })).toBeVisible();
+    await expect(alertSwitch).toHaveAttribute("aria-checked", "true");
+    const levelGroup = issues.getByRole("group", { name: "Issue alert level", exact: true });
+    await expect(levelGroup).toBeVisible();
+    const criticalBtn = levelGroup.getByRole("button", { name: "Critical", exact: true });
+    const warningBtn = levelGroup.getByRole("button", { name: "Warning", exact: true });
+    await expect(criticalBtn).toHaveAttribute("aria-pressed", "true");
+    await expect(warningBtn).toHaveAttribute("aria-pressed", "false");
+    await expect(issues.getByText("Critical sends critical issues only", { exact: true })).toBeVisible();
+    await captureBreakState(page, "live-k15-alerts-critical-desktop.png", "dark", "L: live OSS + fakekube + local SMTP/Lark/MSTeams/ServiceNow stack");
+
+    await warningBtn.click();
+    await expect(page.getByText("Alert level saved.", { exact: true })).toBeVisible();
+    await expect(warningBtn).toHaveAttribute("aria-pressed", "true");
+    await expect(criticalBtn).toHaveAttribute("aria-pressed", "false");
+    await expect(issues.getByText("Warning sends warning and critical issues", { exact: true })).toBeVisible();
+    await captureBreakState(page, "live-k15-alerts-warning-desktop.png", "dark", "L: live OSS + fakekube + local SMTP/Lark/MSTeams/ServiceNow stack");
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    const mobileAlertGeometry = await issues.evaluate(() => {
+      const sw = document.querySelector<HTMLElement>('[role="switch"][aria-label="Alert on new issues"]')!;
+      const row = sw.parentElement!;
+      const grp = document.querySelector<HTMLElement>('[role="group"][aria-label="Issue alert level"]')!;
+      const btns = [...grp.querySelectorAll<HTMLElement>("button")];
+      const rBox = row.getBoundingClientRect();
+      const gBox = grp.getBoundingClientRect();
+      return {
+        wrapped: gBox.top >= rBox.bottom - 1 && Math.abs(gBox.width - rBox.width) <= 2,
+        equalButtons: Math.abs(btns[0].getBoundingClientRect().width - btns[1].getBoundingClientRect().width) <= 2,
+        noOverflow: document.documentElement.scrollWidth <= window.innerWidth,
+      };
+    });
+    expect(mobileAlertGeometry).toEqual({ wrapped: true, equalButtons: true, noOverflow: true });
+    await captureBreakState(page, "live-k15-alerts-warning-mobile.png", "dark", "L: live OSS + fakekube + local SMTP/Lark/MSTeams/ServiceNow stack");
+    await page.setViewportSize({ width: 1440, height: 1000 });
+
+    // Reload to prove persistence.
+    await page.reload();
+    await expect(issues).toBeVisible();
+    await expect(alertSwitch).toHaveAttribute("aria-checked", "true");
+    await expect(warningBtn).toHaveAttribute("aria-pressed", "true");
+
+    // 3. Edit Agent tab settings in UI and verify saving Agent settings does NOT clobber issue alerts.
+    await page.getByRole("tab", { name: "Agent", exact: true }).click();
+    const agentRegion = page.getByRole("region", { name: "Kubernetes Agent", exact: true });
+    await expect(agentRegion.getByText("Not available yet.", { exact: true })).toBeVisible();
+    await expect(agentRegion.getByRole("button", { name: "Edit scope", exact: true })).toBeDisabled();
+
+    await page.getByRole("tab", { name: "Issues", exact: true }).click();
+    await page.reload();
+    await expect(alertSwitch).toHaveAttribute("aria-checked", "true");
+    await expect(warningBtn).toHaveAttribute("aria-pressed", "true");
+
+    // Seed healthy Deployment checkout + ReplicaSets + Pods BEFORE enabling alerts so their owner chain is indexed.
+    const rootUID = "k13k15-checkout";
+    const rsV41UID = "k13k15-checkout-rs-v41";
+    const rsV42UID = "k13k15-checkout-rs-v42";
+    const crashPodName = "checkout-6c8d4-x2k4q";
+    const crashPodUID = "k13k15-checkout-crash-pod";
+    const delPodName = "checkout-6c8d4-d3e4f";
+    const delPodUID = "k13k15-checkout-del-pod";
+    const crashLogPath = `/api/v1/namespaces/${ns}/pods/${crashPodName}/log`;
+    const delLogPath = `/api/v1/namespaces/${ns}/pods/${delPodName}/log`;
+    const seedMs = second(Date.now());
+    const checkoutDeployment = (availableReplicas: number, createdMs = seedMs - 1_800_000) => ({
+      apiVersion: "apps/v1", kind: "Deployment",
+      metadata: { name: "checkout", namespace: ns, uid: rootUID, generation: 2, creationTimestamp: iso(createdMs), labels: { app: "checkout" } },
+      spec: { replicas: 4, selector: { matchLabels: { app: "checkout" } }, template: { metadata: { labels: { app: "checkout" } }, spec: { containers: [{ name: "api", image: "example.invalid/checkout:v42" }] } } },
+      status: { observedGeneration: 2, replicas: 4, readyReplicas: availableReplicas, availableReplicas, updatedReplicas: 4 },
+    });
+    const makeCheckoutPod = (name: string, uid: string, restarts: number, termMs: number | null, brokeAtStr: string, reason = "OOMKilled", exitCode = 137) => ({
+      apiVersion: "v1", kind: "Pod",
+      metadata: { name, namespace: ns, uid, creationTimestamp: iso(seedMs - 240_000), labels: { app: "checkout" }, ownerReferences: [{ apiVersion: "apps/v1", kind: "ReplicaSet", name: "checkout-6c8d4", uid: rsV42UID, controller: true }] },
+      spec: { nodeName: "k13-node", containers: [{ name: "api", image: "example.invalid/checkout:v42" }] },
+      status: {
+        phase: "Running",
+        conditions: [{ type: "Ready", status: restarts > 0 ? "False" : "True", lastTransitionTime: brokeAtStr }],
+        containerStatuses: [{
+          name: "api", ready: restarts === 0, restartCount: restarts,
+          state: restarts > 0 ? { waiting: { reason: "CrashLoopBackOff", message: "raw-termination-canary-msg" } } : { running: { startedAt: brokeAtStr } },
+          ...(termMs ? { lastState: { terminated: { reason, exitCode, finishedAt: iso(termMs), message: "raw-termination-canary-msg" } } } : {}),
+        }],
+      },
+    });
+
+    await upstream("/_fake/mutate", { operation: "upsert", resource: "deployments", namespace: ns, name: "checkout", object: checkoutDeployment(4) });
+    await upstream("/_fake/mutate", {
+      operation: "upsert", resource: "replicasets", namespace: ns, name: "checkout-v41",
+      object: {
+        apiVersion: "apps/v1", kind: "ReplicaSet",
+        metadata: { name: "checkout-v41", namespace: ns, uid: rsV41UID, creationTimestamp: iso(seedMs - 900_000), labels: { app: "checkout" }, annotations: { "deployment.kubernetes.io/revision": "1" }, ownerReferences: [{ apiVersion: "apps/v1", kind: "Deployment", name: "checkout", uid: rootUID, controller: true }] },
+        spec: { replicas: 0, template: { spec: { containers: [{ name: "api", image: "example.invalid/checkout:v41" }] } } },
+        status: { replicas: 0, readyReplicas: 0 },
+      },
+    });
+    await upstream("/_fake/mutate", {
+      operation: "upsert", resource: "replicasets", namespace: ns, name: "checkout-6c8d4",
+      object: {
+        apiVersion: "apps/v1", kind: "ReplicaSet",
+        metadata: { name: "checkout-6c8d4", namespace: ns, uid: rsV42UID, creationTimestamp: iso(seedMs - 240_000), labels: { app: "checkout" }, annotations: { "deployment.kubernetes.io/revision": "2" }, ownerReferences: [{ apiVersion: "apps/v1", kind: "Deployment", name: "checkout", uid: rootUID, controller: true }] },
+        spec: { replicas: 4, template: { spec: { containers: [{ name: "api", image: "example.invalid/checkout:v42" }] } } },
+        status: { replicas: 4, readyReplicas: 4 },
+      },
+    });
+    await upstream("/_fake/mutate", { operation: "upsert", resource: "pods", namespace: ns, name: crashPodName, object: makeCheckoutPod(crashPodName, crashPodUID, 0, null, iso(seedMs - 240_000)) });
+    await upstream("/_fake/mutate", { operation: "upsert", resource: "pods", namespace: ns, name: delPodName, object: makeCheckoutPod(delPodName, delPodUID, 0, null, iso(seedMs - 240_000)) });
+    await upstream("/_fake/mutate", {
+      operation: "upsert", resource: "deployments", namespace: ns, name: "payments-worker",
+      object: {
+        apiVersion: "apps/v1", kind: "Deployment",
+        metadata: { name: "payments-worker", namespace: ns, uid: "k13k15-payments-worker", generation: 1, creationTimestamp: iso(seedMs - 600_000), labels: { app: "payments-worker" } },
+        spec: { replicas: 2, selector: { matchLabels: { app: "payments-worker" } }, template: { spec: { containers: [{ name: "worker", image: "example.invalid/payments:v1" }] } } },
+        status: { observedGeneration: 1, replicas: 2, readyReplicas: 2, availableReplicas: 2, updatedReplicas: 2 },
+      },
+    });
+    await upstream("/_fake/mutate", {
+      operation: "upsert", resource: "pods", namespace: ns, name: "payments-worker-pod-0",
+      object: {
+        apiVersion: "v1", kind: "Pod",
+        metadata: { name: "payments-worker-pod-0", namespace: ns, uid: "k13k15-payments-pod-0", creationTimestamp: iso(seedMs - 600_000), ownerReferences: [{ apiVersion: "apps/v1", kind: "Deployment", name: "payments-worker", uid: "k13k15-payments-worker", controller: true }] },
+        spec: { nodeName: "k13-node", containers: [{ name: "worker", image: "example.invalid/payments:v1" }] },
+        status: { phase: "Running", conditions: [{ type: "Ready", status: "True", lastTransitionTime: iso(seedMs - 600_000) }], containerStatuses: [{ name: "worker", ready: true, restartCount: 0, state: { running: { startedAt: iso(seedMs - 600_000) } } }] },
+      },
+    });
+
+    // Wait until the healthy owner chain is indexed in the continuous capture store.
+    const indexedAfter = new Date().toISOString();
+    await expect.poll(() => {
+      const rows = JSON.parse(haControl("rows")) as Array<{ snapshot: { coverage?: { Pod?: { to?: string }; Deployment?: { to?: string }; ReplicaSet?: { to?: string } } } }>;
+      return rows.some((r) => (r.snapshot.coverage?.Pod?.to ?? "") > indexedAfter && (r.snapshot.coverage?.Deployment?.to ?? "") > indexedAfter && (r.snapshot.coverage?.ReplicaSet?.to ?? "") > indexedAfter);
+    }, { timeout: 90_000, intervals: [1000, 2000] }).toBe(true);
+
+    // Wait a moment so any new break timestamp is strictly after enabled_at and <= server now.
+    await page.waitForTimeout(3000);
+    const afterEnableReceipts = await receiver();
+    expect(afterEnableReceipts.emails).toHaveLength(0);
+
+    const nowMs = second(Date.now());
+    const brokeMs = nowMs - 2000;
+    const firstTermMs = nowMs - 1000;
+    const brokeAtISO = iso(brokeMs);
+    const windowFromISO = iso(brokeMs - 200_000);
+
+    const crashFirstLines = Array.from({ length: 12 }, (_, index) => ({
+      at: iso(firstTermMs - 180_000 + index * 10_000),
+      text: index === 2
+        ? "ERROR payment client timeout Authorization: Bearer k13-live-secret-canary"
+        : index % 3 === 0
+          ? `ERROR payment client timeout attempt ${index}`
+          : `INFO starting checkout worker pool ${index}`,
+    }));
+    const delLines = Array.from({ length: 8 }, (_, index) => ({
+      at: iso(firstTermMs - 140_000 + index * 10_000),
+      text: index % 2 === 0 ? `WARN deleted replica retry ${index}` : `INFO deleted pod request ${index}`,
+    }));
+
+    await upstream("/_fake/log-fixtures", { path: crashLogPath, container: "api", previous: true, lines: crashFirstLines });
+    await upstream("/_fake/log-fixtures", { path: delLogPath, container: "api", previous: true, lines: delLines });
+    await upstream("/_fake/mutate", { operation: "upsert", resource: "pods", namespace: ns, name: crashPodName, object: makeCheckoutPod(crashPodName, crashPodUID, 1, firstTermMs, brokeAtISO, "OOMKilled", 137) });
+    await upstream("/_fake/mutate", { operation: "upsert", resource: "pods", namespace: ns, name: delPodName, object: makeCheckoutPod(delPodName, delPodUID, 1, firstTermMs, brokeAtISO, "Error", 1) });
+    await upstream("/_fake/mutate", { operation: "upsert", resource: "deployments", namespace: ns, name: "checkout", object: checkoutDeployment(3) });
+
+    // Wait for continuous capture to emit the Warning alert to Email (SMTP), Lark, and MS Teams AND capture break logs.
+    await expect.poll(async () => {
+      const r = await receiver();
+      return r.emails.length === 1 && r.lark.length === 1 && r.msteams.length === 1;
+    }, { timeout: 90_000, intervals: [1000, 2000] }).toBe(true);
+
+    const warningReceipts = await receiver();
+    expect(warningReceipts.servicenow).toHaveLength(0);
+    const warningEmail = warningReceipts.emails[0];
+    expect(warningEmail.body).toContain("🟡");
+    expect(warningEmail.body).toContain("Kubernetes issue");
+    expect(warningEmail.body).toContain("Deployment checkout is crash looping");
+    expect(warningEmail.body).toContain("<b>Severity:</b> warning");
+    expect(warningEmail.body).toContain("<b>Cluster:</b> fakekube");
+    expect(warningEmail.body).toContain(`<b>Namespace:</b> ${ns}`);
+    expect(warningEmail.body).toContain("What we saw");
+    expect(warningEmail.body).toContain("Exit 137 OOMKilled");
+    expect(warningEmail.body).toContain("Changes before the break");
+    expect(warningEmail.body).toContain("Image changed");
+    expect(warningEmail.body).not.toContain("k13-live-secret-canary");
+    expect(warningEmail.body).not.toContain("raw-termination-canary-msg");
+    expect(warningEmail.body).not.toContain("payment client timeout");
+    expect(warningEmail.body).not.toContain("&amp;amp;");
+    expect(warningEmail.links.map((l) => l.label)).toEqual(["Open timeline", "Investigate with DevOps Agent"]);
+    expect(warningReceipts.lark[0].links.map((l) => l.label)).toEqual(["Open timeline", "Investigate with DevOps Agent"]);
+    expect(warningReceipts.msteams[0].links.map((l) => l.label)).toEqual(["Open timeline", "Investigate with DevOps Agent"]);
+
+    // 5. Forced two-replica capture-owner handoff: verify zero duplicate notifications across handoff.
+    haControl("recreate", "oss-peer");
+    const rowsBeforeHandoff = JSON.parse(haControl("rows")) as Array<{ key: string; snapshot: { lease?: { owner?: string }; coverage?: { Pod?: { to?: string } } } }>;
+    const leaseBefore = rowsBeforeHandoff.find((r) => r.snapshot.lease?.owner);
+    expect(leaseBefore?.snapshot.lease?.owner).toBeTruthy();
+    const ownerBefore = leaseBefore!.snapshot.lease!.owner!;
+
+    // Stop oss-peer first; if oss-peer was owner, oss takes over. If oss was owner, stop oss so oss-peer takes over, then start oss back.
+    haControl("stop", "oss-peer");
+    await page.waitForTimeout(2000);
+    const currentRows = JSON.parse(haControl("rows")) as typeof rowsBeforeHandoff;
+    const currentOwner = currentRows.find((r) => r.key === leaseBefore!.key)?.snapshot.lease?.owner;
+    if (currentOwner === ownerBefore) {
+      // oss owned the lease; start oss-peer, stop oss so oss-peer takes over and advances coverage, then start oss.
+      haControl("start", "oss-peer");
+      haControl("stop", "oss");
+      await expect.poll(() => {
+        const rows = JSON.parse(haControl("rows")) as typeof rowsBeforeHandoff;
+        const row = rows.find((r) => r.key === leaseBefore!.key);
+        const owner = row?.snapshot.lease?.owner;
+        const podTo = row?.snapshot.coverage?.Pod?.to ?? "";
+        return Boolean(owner && owner !== ownerBefore && podTo > (leaseBefore!.snapshot.coverage?.Pod?.to ?? ""));
+      }, { timeout: 90_000, intervals: [1000, 2000] }).toBe(true);
+      haControl("start", "oss");
+    } else {
+      await expect.poll(() => {
+        const rows = JSON.parse(haControl("rows")) as typeof rowsBeforeHandoff;
+        const row = rows.find((r) => r.key === leaseBefore!.key);
+        const owner = row?.snapshot.lease?.owner;
+        const podTo = row?.snapshot.coverage?.Pod?.to ?? "";
+        return Boolean(owner && owner !== ownerBefore && podTo > (leaseBefore!.snapshot.coverage?.Pod?.to ?? ""));
+      }, { timeout: 90_000, intervals: [1000, 2000] }).toBe(true);
+      haControl("start", "oss-peer");
+    }
+    await expect.poll(async () => {
+      try {
+        const res = await fetch(`${process.env.E2E_BASE_URL || "http://127.0.0.1:28680"}/healthz`);
+        return res.status === 200;
+      } catch { return false; }
+    }, { timeout: 30_000, intervals: [500, 1000] }).toBe(true);
+
+    const handoffReceipts = await receiver();
+    expect(handoffReceipts.emails).toHaveLength(1);
+    expect(handoffReceipts.lark).toHaveLength(1);
+    expect(handoffReceipts.msteams).toHaveLength(1);
+
+    // 6. Delete checkout-del-pod, trigger second restart on checkout-crash-pod, and escalate checkout to Critical (0 of 3 ready).
+    // Wait until initial break-log snapshots for both Pods are persisted before deleting/restarting.
+    await expect.poll(() => {
+      const rows = JSON.parse(haControl("rows")) as Array<{ snapshot: { break_logs?: { snapshots?: Array<{ pod_uid: string }> } } }>;
+      const snaps = rows.flatMap((r) => r.snapshot.break_logs?.snapshots ?? []);
+      return snaps.some((s) => s.pod_uid === crashPodUID) && snaps.some((s) => s.pod_uid === delPodUID);
+    }, { timeout: 90_000, intervals: [1000, 2000] }).toBe(true);
+
+    await upstream("/_fake/mutate", { operation: "delete", resource: "pods", namespace: ns, name: delPodName });
+    const secondTermMs = second(Date.now()) - 2000;
+    const windowToISO = iso(secondTermMs);
+    const secondLines = Array.from({ length: 6 }, (_, index) => ({
+      at: iso(secondTermMs - 25_000 + index * 4000),
+      text: `INFO second restart line ${index}`,
+    }));
+    await upstream("/_fake/log-fixtures", { path: crashLogPath, container: "api", previous: true, lines: secondLines });
+    await upstream("/_fake/mutate", { operation: "upsert", resource: "pods", namespace: ns, name: crashPodName, object: makeCheckoutPod(crashPodName, crashPodUID, 3, secondTermMs, brokeAtISO, "OOMKilled", 137) });
+    await upstream("/_fake/mutate", { operation: "upsert", resource: "deployments", namespace: ns, name: "checkout", object: checkoutDeployment(0) });
+
+    // Wait for Critical escalation notification on the same episode AND second termination break-log snapshot.
+    await expect.poll(async () => {
+      const r = await receiver();
+      return r.emails.length === 2 && r.lark.length === 2 && r.msteams.length === 2;
+    }, { timeout: 90_000, intervals: [1000, 2000] }).toBe(true);
+
+    const criticalReceipts = await receiver();
+    const criticalEmail = criticalReceipts.emails[1];
+    expect(criticalEmail.body).toContain("🔴");
+    expect(criticalEmail.body).toContain("<b>Severity:</b> critical");
+    expect(criticalEmail.links.map((l) => l.label)).toEqual(["Acknowledge", "Open timeline", "Investigate with DevOps Agent"]);
+    expect(criticalReceipts.lark[1].links.map((l) => l.label)).toEqual(["Acknowledge", "Open timeline", "Investigate with DevOps Agent"]);
+    expect(criticalReceipts.msteams[1].links.map((l) => l.label)).toEqual(["Acknowledge", "Open timeline", "Investigate with DevOps Agent"]);
+
+    const ackURL = criticalEmail.links[0].url;
+    const timelineURL = criticalEmail.links[1].url;
+    const agentURL = criticalEmail.links[2].url;
+    expect(ackURL).toContain("/api/ack/");
+    expect(timelineURL).toContain("view=timeline");
+    expect(agentURL).toContain("/agent/chat?");
+    expect(agentURL).toContain("issue=pod.crash_loop");
+
+    // Visit AckURL in the real browser to acknowledge the critical incident before the 1-minute on-call wait expires.
+    await page.goto(ackURL);
+    await expect(page.locator("body")).toContainText('"status":"success"');
+
+    // Open /incidents?status=acked in the real UI and inspect the persisted, acknowledged incident.
+    await openApp(page, "/incidents?status=acked");
+    const checkoutIncidentLink = page.getByRole("link", { name: /Deployment checkout is crash looping/i }).first();
+    await expect(checkoutIncidentLink).toBeVisible();
+    await checkoutIncidentLink.click();
+    await expect(page.getByText("acknowledged", { exact: true }).first()).toBeVisible();
+    await expect(page.getByText("notified email", { exact: true })).toBeVisible();
+    await expect(page.getByText("notified lark", { exact: true })).toBeVisible();
+    await expect(page.getByText("notified msteams", { exact: true })).toBeVisible();
+    await expect(page.getByText("No summary provided.", { exact: true })).toHaveCount(0);
+    await expect(page.getByText("checkout", { exact: true })).toBeVisible();
+    await expect(page.getByRole("region", { name: "Evidence", exact: true })).toContainText("Exit 137 OOMKilled");
+    await expect(page.getByRole("navigation", { name: "Kubernetes issue links", exact: true }).getByRole("link", { name: "Timeline", exact: true })).toBeVisible();
+    await expect(page.getByText("kubernetes:pod.crash_loop", { exact: true })).toBeVisible();
+    await expect(page.locator('a[href^="/agent/logs/"]')).toHaveCount(0);
+
+    // 7. Worst-case partial channel failure (MS Teams 500) + unacknowledged critical on-call paging to ServiceNow.
+    await receiver("/_control/fault", "POST", { target: "msteams", status: 500 });
+    await page.waitForTimeout(2000);
+    const partialBreakMs = second(Date.now()) - 1000;
+    await upstream("/_fake/mutate", {
+      operation: "upsert", resource: "pods", namespace: ns, name: "payments-worker-pod-0",
+      object: {
+        apiVersion: "v1", kind: "Pod",
+        metadata: { name: "payments-worker-pod-0", namespace: ns, uid: "k13k15-payments-pod-0", creationTimestamp: iso(partialBreakMs - 600_000), ownerReferences: [{ apiVersion: "apps/v1", kind: "Deployment", name: "payments-worker", uid: "k13k15-payments-worker", controller: true }] },
+        spec: { nodeName: "k13-node", containers: [{ name: "worker", image: "example.invalid/payments:v1" }] },
+        status: { phase: "Running", conditions: [{ type: "Ready", status: "False", lastTransitionTime: iso(partialBreakMs) }], containerStatuses: [{ name: "worker", ready: false, restartCount: 5, state: { waiting: { reason: "CrashLoopBackOff" } }, lastState: { terminated: { reason: "Error", exitCode: 1, finishedAt: iso(partialBreakMs) } } }] },
+      },
+    });
+    await upstream("/_fake/mutate", {
+      operation: "upsert", resource: "deployments", namespace: ns, name: "payments-worker",
+      object: {
+        apiVersion: "apps/v1", kind: "Deployment",
+        metadata: { name: "payments-worker", namespace: ns, uid: "k13k15-payments-worker", generation: 1, creationTimestamp: iso(partialBreakMs - 600_000), labels: { app: "payments-worker" } },
+        spec: { replicas: 2, selector: { matchLabels: { app: "payments-worker" } }, template: { spec: { containers: [{ name: "worker", image: "example.invalid/payments:v1" }] } } },
+        status: { observedGeneration: 1, replicas: 2, readyReplicas: 0, availableReplicas: 0, updatedReplicas: 2 },
+      },
+    });
+
+    await expect.poll(async () => {
+      const r = await receiver();
+      return r.emails.length === 3 && r.lark.length === 3;
+    }, { timeout: 90_000, intervals: [1000, 2000] }).toBe(true);
+    const partialReceipts = await receiver();
+    expect(partialReceipts.msteams).toHaveLength(2);
+    await receiver("/_control/fault", "POST", { target: "msteams", status: 0 });
+
+    await page.goto("/incidents?status=open");
+    const paymentsIncidentLink = page.getByRole("link", { name: /Deployment payments-worker is crash looping/i }).first();
+    await expect(paymentsIncidentLink).toBeVisible();
+    await page.getByRole("button", { name: "Show notification failure detail", exact: true }).first().click();
+    await expect(page.getByText(/Partial delivery:.*MS Teams API returned 500/i)).toBeVisible();
+    await paymentsIncidentLink.click();
+    await expect(page.getByText("partial", { exact: true }).first()).toBeVisible();
+    await expect(page.getByText("notified email", { exact: true })).toBeVisible();
+    await expect(page.getByText("notified lark", { exact: true })).toBeVisible();
+    await expect(page.getByText(/MS Teams API returned 500/i).first()).toBeVisible();
+    const paymentsIncidentID = new URL(page.url()).pathname.split("/").pop()!;
+    const paymentsDetailRes = await page.request.get(`/api/admin/incidents/${paymentsIncidentID}`);
+    expect(paymentsDetailRes.status()).toBe(200);
+    const paymentsDetail = await paymentsDetailRes.json();
+    expect(paymentsDetail.notify_status).toBe("partial");
+    expect(paymentsDetail.notify_error).toMatch(/MS Teams API returned 500/i);
+
+    // 8. Navigate via the delivered TimelineURL deep link and drive K13 Timeline + Logs at break + Agent tab in the UI.
+    await expect.poll(() => {
+      const rows = JSON.parse(haControl("rows")) as Array<{ snapshot: { break_logs?: { snapshots?: Array<{ pod_uid: string }> } } }>;
+      const snaps = rows.flatMap((r) => r.snapshot.break_logs?.snapshots ?? []);
+      return snaps.filter((s) => s.pod_uid === crashPodUID).length;
+    }, { timeout: 90_000, intervals: [1000, 2000] }).toBe(2);
+
+    const timelineTarget = new URL(timelineURL);
+    timelineTarget.searchParams.set("logs_from", windowFromISO);
+    timelineTarget.searchParams.set("logs_to", windowToISO);
+    await page.goto(timelineTarget.pathname + timelineTarget.search);
+
+    const lane = page.getByRole("region", { name: "Timeline lane checkout", exact: true });
+    await expect(lane).toBeVisible();
+    const chart = lane.getByRole("region", { name: "Resource timeline chart", exact: true });
+    await expect(chart.locator('[data-marker="change"]').first()).toBeVisible();
+    await expect(chart.locator('[data-marker="crash"]').first()).toBeVisible();
+
+    const logs = page.getByRole("region", { name: "Logs at break", exact: true });
+    const viewer = logs.getByRole("log");
+    await expect(viewer).toContainText("payment client timeout");
+    await expect(viewer).toContainText("deleted replica retry");
+    await expect(viewer).toContainText("<REDACTED");
+    await expect(viewer).not.toContainText("k13-live-secret-canary");
+    await expect(logs.getByText("Captured at break").first()).toBeVisible();
+
+    await logs.scrollIntoViewIfNeeded();
+    await logs.getByRole("button", { name: "Log coverage tip" }).click();
+    await expect(logs.getByText(/The container restarted more than once since the break/)).toBeVisible();
+    await expect(logs.getByRole("link", { name: "Link a source in Agent tab" })).toBeVisible();
+    await captureBreakState(page, "live-k13-k15-timeline-desktop.png", "dark", "L: live OSS + fakekube + Postgres + Loki + Elasticsearch stack");
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    await expect(page.getByRole("toolbar", { name: "Break log actions" })).toBeInViewport();
+    await captureBreakState(page, "live-k13-k15-timeline-mobile.png", "dark", "L: live OSS + fakekube + Postgres + Loki + Elasticsearch stack");
+    await page.setViewportSize({ width: 1440, height: 1000 });
+
+    // Exercise crash marker popover -> Logs before crash & Open live logs drawer in UI.
+    await chart.locator('[data-marker="crash"]').last().click();
+    const crashPopover = page.getByRole("region", { name: "Timeline event details", exact: true });
+    await expect(crashPopover.getByRole("button", { name: "Logs before crash" }).first()).toBeVisible();
+    await crashPopover.getByRole("button", { name: "Logs before crash" }).first().click();
+    await expect(page).toHaveURL(/logs_mode=previous/);
+    await logs.getByRole("button", { name: "Open live logs" }).click();
+    const drawer = page.getByRole("dialog", { name: "Details panel" });
+    await expect(drawer.getByRole("region", { name: "Workload live logs" })).toBeVisible();
+    await drawer.getByRole("button", { name: "Close panel" }).click();
+    await expect(drawer).toHaveCount(0);
+
+    // Return to full break window and follow "Link a source in Agent tab".
+    await page.goto(timelineTarget.pathname + timelineTarget.search);
+    await logs.getByRole("button", { name: "Log coverage tip" }).click();
+    await logs.getByRole("link", { name: "Link a source in Agent tab" }).click();
+
+    const agent = page.getByRole("region", { name: "Kubernetes Agent", exact: true });
+    await expect(agent).toBeVisible();
+    await agent.getByRole("button", { name: "None" }).click();
+    const picker = page.getByLabel("Configured log sources");
+    await expect(picker).toBeVisible();
+    await picker.getByRole("button", { name: /^qa-break-elasticsearch-missing/ }).click();
+    const esForm = agent.getByRole("region", { name: /Elasticsearch mapping$/ });
+    await esForm.getByRole("button", { name: "Test link" }).click();
+    await expect(esForm.getByRole("alert")).toContainText("Source or workload not found. Check the source and cluster.");
+
+    // Test invalid mapping field validation in UI.
+    const nsFieldInput = esForm.getByLabel(/Namespace field/i);
+    await nsFieldInput.fill("bad field!");
+    await expect(esForm.getByRole("alert").first()).toContainText("Use distinct namespace, pod and container names");
+    await expect(esForm.getByRole("button", { name: "Use this source" })).toBeDisabled();
+    await nsFieldInput.fill("kubernetes.namespace_name");
+
+    // Save the failing Elasticsearch source and verify Timeline keeps partial coverage and tip.
+    await esForm.getByRole("button", { name: "Use this source" }).click();
+    await expect(esForm.getByText("Linked", { exact: true })).toBeVisible();
+    await page.goto(timelineTarget.pathname + timelineTarget.search);
+    await expect(logs.getByText("Coverage: partial")).toBeVisible();
+    await expect(logs.getByRole("button", { name: "Log coverage tip" })).toBeVisible();
+
+    // Seed between-restarts gap lines into real Loki, link qa-break-loki in UI, and verify gap closes.
+    const lokiEntries = [
+      ...Array.from({ length: 6 }, (_, index) => ({ at: iso(firstTermMs + 3000 + index * 3000), text: `WARN loki between restarts ${index}` })),
+      ...Array.from({ length: 4 }, (_, index) => ({ at: iso(second(Date.now()) - 20_000 + index * 3000), text: `INFO loki recent test link ${index}` })),
+    ];
+    const pushRes = await fetch(`http://127.0.0.1:${lokiPort}/loki/api/v1/push`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ streams: [{ stream: { job: "k8s-break-logs", namespace: ns, pod: crashPodName, container: "api" }, values: lokiEntries.map((entry) => [`${Date.parse(entry.at)}000000`, entry.text]) }] }),
+    });
+    expect(pushRes.status).toBeGreaterThanOrEqual(200);
+    expect(pushRes.status).toBeLessThan(300);
+    await expect.poll(async () => {
+      const q = encodeURIComponent(`{job="k8s-break-logs",pod="${crashPodName}"}`);
+      const res = await fetch(`http://127.0.0.1:${lokiPort}/loki/api/v1/query_range?query=${q}&start=${(firstTermMs - 600_000) * 1e6}&end=${Date.now() * 1e6}&limit=100`);
+      const data = await res.json();
+      return data.data.result.reduce((sum: number, s: { values: unknown[] }) => sum + s.values.length, 0) === lokiEntries.length;
+    }, { timeout: 60_000, intervals: [1000, 2000] }).toBe(true);
+
+    await logs.getByRole("button", { name: "Log coverage tip" }).click();
+    await logs.getByRole("link", { name: "Link a source in Agent tab" }).click();
+    await agent.getByRole("button", { name: "qa-break-elasticsearch-missing" }).click();
+    await expect(picker.getByRole("button", { name: /^qa-break-elasticsearch-missing/ })).toContainText("failing");
+    await picker.getByRole("button", { name: /^qa-break-loki/ }).click();
+    const lokiForm = agent.getByRole("region", { name: /Loki mapping$/ });
+    await lokiForm.getByRole("button", { name: "Test link" }).click();
+    await expect(lokiForm).toContainText(/Found \d+ lines/);
+    await lokiForm.getByRole("button", { name: "Use this source" }).click();
+    await expect(lokiForm.getByText("Linked", { exact: true })).toBeVisible();
+
+    await page.goto(timelineTarget.pathname + timelineTarget.search);
+    await expect(viewer).toContainText("loki between restarts 0");
+    await expect(viewer).toContainText("deleted replica retry");
+    await expect(logs.getByText("qa-break-loki").first()).toBeVisible();
+    await expect(logs.getByText("Coverage: complete")).toBeVisible();
+    await expect(logs.getByRole("button", { name: "Log coverage tip" })).toHaveCount(0);
+
+    // 9. Follow delivered AgentURL deep link into Chat (verify prefill and NO auto-send).
+    const agentTarget = new URL(agentURL);
+    await page.goto(agentTarget.pathname + agentTarget.search);
+    const composer = page.getByRole("textbox", { name: "Message", exact: true });
+    await expect(composer).toHaveValue("Why is Deployment checkout crash looping?");
+    await expect(page.getByText(`${ns}/checkout`, { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Send", exact: true })).toBeEnabled();
+    expect(chatPostRequests).toEqual([]);
+
+    // 10. Disable alerts in UI, reload/persistence, and verify new break does not alert.
+    await page.goto("/agent/kubernetes?view=issues");
+    await expect(alertSwitch).toHaveAttribute("aria-checked", "true");
+    await alertSwitch.click();
+    await expect(page.getByText("Alerts off.", { exact: true })).toBeVisible();
+    await expect(alertSwitch).toHaveAttribute("aria-checked", "false");
+    await page.reload();
+    await expect(alertSwitch).toHaveAttribute("aria-checked", "false");
+    await expect(issues.getByRole("group", { name: "Issue alert level", exact: true })).toHaveCount(0);
+
+    const postDisableMs = second(Date.now()) - 1000;
+    await upstream("/_fake/mutate", {
+      operation: "upsert", resource: "deployments", namespace: ns, name: "post-disable-api",
+      object: {
+        apiVersion: "apps/v1", kind: "Deployment",
+        metadata: { name: "post-disable-api", namespace: ns, uid: "k13k15-post-disable", generation: 1, creationTimestamp: iso(postDisableMs - 600_000), labels: { app: "post-disable-api" } },
+        spec: { replicas: 2, selector: { matchLabels: { app: "post-disable-api" } }, template: { spec: { containers: [{ name: "api", image: "example.invalid/post:v1" }] } } },
+        status: { observedGeneration: 1, replicas: 2, readyReplicas: 0, availableReplicas: 0, updatedReplicas: 2 },
+      },
+    });
+    await upstream("/_fake/mutate", {
+      operation: "upsert", resource: "pods", namespace: ns, name: "post-disable-pod-0",
+      object: {
+        apiVersion: "v1", kind: "Pod",
+        metadata: { name: "post-disable-pod-0", namespace: ns, uid: "k13k15-post-disable-pod-0", creationTimestamp: iso(postDisableMs - 600_000), ownerReferences: [{ apiVersion: "apps/v1", kind: "Deployment", name: "post-disable-api", uid: "k13k15-post-disable", controller: true }] },
+        spec: { nodeName: "k13-node", containers: [{ name: "api", image: "example.invalid/post:v1" }] },
+        status: { phase: "Running", conditions: [{ type: "Ready", status: "False", lastTransitionTime: iso(postDisableMs) }], containerStatuses: [{ name: "api", ready: false, restartCount: 3, state: { waiting: { reason: "CrashLoopBackOff" } }, lastState: { terminated: { reason: "Error", exitCode: 1, finishedAt: iso(postDisableMs) } } }] },
+      },
+    });
+    await expect(issues.getByRole("article", { name: "Deployment post-disable-api", exact: true }).first()).toBeVisible({ timeout: 60_000 });
+
+    // Also wait for the 1-minute on-call wait window on the unacknowledged payments-worker critical incident to page ServiceNow.
+    await expect.poll(async () => {
+      const r = await receiver();
+      return r.servicenow.length;
+    }, { timeout: 90_000, intervals: [1000, 2000] }).toBe(1);
+
+    const finalReceipts = await receiver();
+    expect(finalReceipts.emails).toHaveLength(3);
+    expect(finalReceipts.lark).toHaveLength(3);
+    expect(finalReceipts.msteams).toHaveLength(2);
+    expect(finalReceipts.servicenow).toHaveLength(1);
+    expect(finalReceipts.servicenow[0].hasBasicAuth).toBe(true);
+    expect(finalReceipts.servicenow[0].table).toBe("incident");
+    expect(errors).toEqual([]);
+    await testInfo.attach("live-k13-k15-receipts", { body: JSON.stringify(finalReceipts, null, 2), contentType: "application/json" });
+  });
+
+  test("verifies concurrent partial and stale-ready owner chain, partial channel delivery UI, Kubernetes vs log-pattern incident detail, and mobile timeline caption and handles", async ({ page }, testInfo) => {
+    test.setTimeout(360_000);
+    const errors: string[] = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+
+    await page.emulateMedia({ colorScheme: "dark" });
+    await page.addInitScript(() => localStorage.setItem("versus.theme", "dark"));
+
+    const state = harnessRuntimeStateDir();
+    const fakePort = Number(process.env.HARNESS_FAKEKUBE_PORT || 28643);
+    const receiverPort = Number(process.env.HARNESS_RECEIVER_HTTP_PORT || 28690);
+    const haScript = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../../plans/harness-run/tests/kubernetes/kubernetes-ha.sh");
+    const ca = fs.readFileSync(path.join(state, "fakekube/ca.crt"));
+
+    const upstream = (endpoint: string, body?: unknown) => new Promise<unknown>((resolve, reject) => {
+      const encoded = body === undefined ? undefined : JSON.stringify(body);
+      const call = https.request(`https://localhost:${fakePort}${endpoint}`, {
+        ca,
+        method: encoded ? "POST" : "GET",
+        headers: encoded ? { "Content-Type": "application/json" } : {},
+      }, (response) => {
+        let text = "";
+        response.on("data", (chunk) => { text += chunk; });
+        response.on("end", () => response.statusCode === 200 ? resolve(JSON.parse(text)) : reject(new Error(`fakekube ${endpoint} HTTP ${response.statusCode} ${text}`)));
+      });
+      call.on("error", reject);
+      call.end(encoded);
+    });
+
+    type ReceiverState = {
+      emails: Array<{ mailFrom: string; rcptTo: string[]; headers: string; body: string; links: Array<{ label: string; url: string }> }>;
+      lark: Array<{ text: string; links: Array<{ label: string; url: string }> }>;
+      msteams: Array<{ text: string; links: Array<{ label: string; url: string }> }>;
+      servicenow: Array<{ table: string; hasBasicAuth: boolean; payload: { short_description?: string; correlation_id?: string } }>;
+    };
+
+    const receiver = async (endpoint = "/_receipts", method = "GET", body?: unknown): Promise<ReceiverState> => {
+      const res = await fetch(`http://127.0.0.1:${receiverPort}${endpoint}`, {
+        method,
+        headers: body ? { "Content-Type": "application/json" } : {},
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      expect(res.status).toBe(200);
+      return res.json() as Promise<ReceiverState>;
+    };
+
+    const haControl = (op: string, svc?: string) => {
+      const args = [haScript, "--control", op, ...(svc ? [svc] : [])];
+      return execFileSync("bash", args, { env: process.env as NodeJS.ProcessEnv, encoding: "utf8", timeout: 90_000 }).trim();
+    };
+
+    const second = (ms: number) => Math.floor(ms / 1000) * 1000;
+    const iso = (ms: number) => new Date(ms).toISOString().replace(".000Z", "Z");
+    const ns = "k13k15";
+
+    await receiver("/_clear", "POST");
+    await upstream("/_fake/mutate", { operation: "upsert", resource: "namespaces", namespace: "", name: ns, object: { kind: "Namespace", metadata: {} } });
+
+    const preBreakMs = second(Date.now()) - 120_000;
+    await upstream("/_fake/mutate", {
+      operation: "upsert", resource: "deployments", namespace: ns, name: "preexisting-api",
+      object: {
+        apiVersion: "apps/v1", kind: "Deployment",
+        metadata: { name: "preexisting-api", namespace: ns, uid: "preexisting-root", generation: 1, creationTimestamp: iso(preBreakMs - 600_000), labels: { app: "preexisting-api" } },
+        spec: { replicas: 2, selector: { matchLabels: { app: "preexisting-api" } }, template: { spec: { containers: [{ name: "api", image: "example.invalid/pre:v1" }] } } },
+        status: { observedGeneration: 1, replicas: 2, readyReplicas: 1, availableReplicas: 1, updatedReplicas: 2 },
+      },
+    });
+    await upstream("/_fake/mutate", {
+      operation: "upsert", resource: "pods", namespace: ns, name: "preexisting-api-pod-0",
+      object: {
+        apiVersion: "v1", kind: "Pod",
+        metadata: { name: "preexisting-api-pod-0", namespace: ns, uid: "preexisting-pod-0", creationTimestamp: iso(preBreakMs - 600_000), ownerReferences: [{ apiVersion: "apps/v1", kind: "Deployment", name: "preexisting-api", uid: "preexisting-root", controller: true }] },
+        spec: { nodeName: "k13-node", containers: [{ name: "api", image: "example.invalid/pre:v1" }] },
+        status: { phase: "Running", conditions: [{ type: "Ready", status: "False", lastTransitionTime: iso(preBreakMs) }], containerStatuses: [{ name: "api", ready: false, restartCount: 4, state: { waiting: { reason: "CrashLoopBackOff", message: "preexisting-canary-msg" } } }] },
+      },
+    });
+
+    // 1. Open Issues tab in the real browser, ensure Pod/ReplicaSet/Deployment are indexed (ready+complete), and enable Warning alerts.
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await openApp(page, "/agent/kubernetes?view=issues");
+    const issues = page.getByRole("region", { name: "Kubernetes issues", exact: true });
+    await expect(issues).toBeVisible();
+    await expect(issues.getByRole("article", { name: "Deployment preexisting-api", exact: true }).first()).toBeVisible({ timeout: 60_000 });
+
+    const alertSwitch = issues.getByRole("switch", { name: "Alert on new issues", exact: true });
+    await expect(alertSwitch).toHaveAttribute("aria-checked", "false");
+    await alertSwitch.click();
+    await expect(page.getByText("Alerts on. Issues that break from now on will alert.", { exact: true })).toBeVisible();
+    const warningBtn = issues.getByRole("group", { name: "Issue alert level", exact: true }).getByRole("button", { name: "Warning", exact: true });
+    await warningBtn.click();
+    await expect(page.getByText("Alert level saved.", { exact: true })).toBeVisible();
+
+    // Ensure at least one complete continuous capture cycle has established the owned baseline and Pod/ReplicaSet/Deployment coverage.
+    await expect.poll(() => {
+      const rows = JSON.parse(haControl("rows")) as Array<{ snapshot: { coverage?: { Pod?: { to?: string }; Deployment?: { to?: string }; ReplicaSet?: { to?: string } } } }>;
+      return rows.some((r) => Boolean(r.snapshot.coverage?.Pod?.to && r.snapshot.coverage?.Deployment?.to && r.snapshot.coverage?.ReplicaSet?.to));
+    }, { timeout: 90_000, intervals: [1000, 2000] }).toBe(true);
+
+    // Wait past the 15s index refresh interval so Pod can refresh immediately while ReplicaSet remains in its older ready+complete state.
+    await page.waitForTimeout(16_000);
+
+    // 2. Concurrent partial owner chain + ready-but-stale owner snapshot:
+    // Hold ReplicaSet list reads in fakekube while creating Deployment checkout, ReplicaSets, and crashing Pods (ownerReferences -> ReplicaSet checkout-6c8d4).
+    const rootUID = "k13k15-checkout";
+    const rsV41UID = "k13k15-checkout-rs-v41";
+    const rsV42UID = "k13k15-checkout-rs-v42";
+    const crashPodName = "checkout-6c8d4-x2k4q";
+    const crashPodUID = "k13k15-checkout-crash-pod";
+    const delPodName = "checkout-6c8d4-d3e4f";
+    const delPodUID = "k13k15-checkout-del-pod";
+    const crashLogPath = `/api/v1/namespaces/${ns}/pods/${crashPodName}/log`;
+    const delLogPath = `/api/v1/namespaces/${ns}/pods/${delPodName}/log`;
+
+    const nowMs = second(Date.now());
+    const seedMs = nowMs;
+    const brokeMs = nowMs - 2000;
+    const firstTermMs = nowMs - 1000;
+    const brokeAtISO = iso(brokeMs);
+    const windowFromISO = iso(brokeMs - 200_000);
+
+    const checkoutDeployment = (availableReplicas: number, createdMs = seedMs - 1_800_000) => ({
+      apiVersion: "apps/v1", kind: "Deployment",
+      metadata: { name: "checkout", namespace: ns, uid: rootUID, generation: 2, creationTimestamp: iso(createdMs), labels: { app: "checkout" } },
+      spec: { replicas: 4, selector: { matchLabels: { app: "checkout" } }, template: { metadata: { labels: { app: "checkout" } }, spec: { containers: [{ name: "api", image: "example.invalid/checkout:v42" }] } } },
+      status: { observedGeneration: 2, replicas: 4, readyReplicas: availableReplicas, availableReplicas, updatedReplicas: 4 },
+    });
+    const makeCheckoutPod = (name: string, uid: string, restarts: number, termMs: number | null, brokeAtStr: string, reason = "OOMKilled", exitCode = 137) => ({
+      apiVersion: "v1", kind: "Pod",
+      metadata: { name, namespace: ns, uid, creationTimestamp: iso(seedMs - 240_000), labels: { app: "checkout" }, ownerReferences: [{ apiVersion: "apps/v1", kind: "ReplicaSet", name: "checkout-6c8d4", uid: rsV42UID, controller: true }] },
+      spec: { nodeName: "k13-node", containers: [{ name: "api", image: "example.invalid/checkout:v42" }] },
+      status: {
+        phase: "Running",
+        conditions: [{ type: "Ready", status: restarts > 0 ? "False" : "True", lastTransitionTime: brokeAtStr }],
+        containerStatuses: [{
+          name: "api", ready: restarts === 0, restartCount: restarts,
+          state: restarts > 0 ? { waiting: { reason: "CrashLoopBackOff", message: "raw-termination-canary-msg" } } : { running: { startedAt: brokeAtStr } },
+          ...(termMs ? { lastState: { terminated: { reason, exitCode, finishedAt: iso(termMs), message: "raw-termination-canary-msg" } } } : {}),
+        }],
+      },
+    });
+
+    const crashFirstLines = Array.from({ length: 12 }, (_, index) => ({
+      at: iso(firstTermMs - 180_000 + index * 10_000),
+      text: index === 2
+        ? "ERROR payment client timeout Authorization: ******"
+        : index % 3 === 0
+          ? `ERROR payment client timeout attempt ${index}`
+          : `INFO starting checkout worker pool ${index}`,
+    }));
+    const delLines = Array.from({ length: 8 }, (_, index) => ({
+      at: iso(firstTermMs - 140_000 + index * 10_000),
+      text: index % 2 === 0 ? `WARN deleted replica retry ${index}` : `INFO deleted pod request ${index}`,
+    }));
+
+    await upstream("/_fake/list-holds", { resource: "replicasets", hold: true, remaining: 2 });
+    await upstream("/_fake/list-holds", { resource: "deployments", hold: true, remaining: 2 });
+    await upstream("/_fake/mutate", { operation: "upsert", resource: "deployments", namespace: ns, name: "checkout", object: checkoutDeployment(3) });
+    await upstream("/_fake/mutate", {
+      operation: "upsert", resource: "replicasets", namespace: ns, name: "checkout-v41",
+      object: {
+        apiVersion: "apps/v1", kind: "ReplicaSet",
+        metadata: { name: "checkout-v41", namespace: ns, uid: rsV41UID, creationTimestamp: iso(seedMs - 900_000), labels: { app: "checkout" }, annotations: { "deployment.kubernetes.io/revision": "1" }, ownerReferences: [{ apiVersion: "apps/v1", kind: "Deployment", name: "checkout", uid: rootUID, controller: true }] },
+        spec: { replicas: 0, template: { spec: { containers: [{ name: "api", image: "example.invalid/checkout:v41" }] } } },
+        status: { replicas: 0, readyReplicas: 0 },
+      },
+    });
+    await upstream("/_fake/mutate", {
+      operation: "upsert", resource: "replicasets", namespace: ns, name: "checkout-6c8d4",
+      object: {
+        apiVersion: "apps/v1", kind: "ReplicaSet",
+        metadata: { name: "checkout-6c8d4", namespace: ns, uid: rsV42UID, creationTimestamp: iso(seedMs - 240_000), labels: { app: "checkout" }, annotations: { "deployment.kubernetes.io/revision": "2" }, ownerReferences: [{ apiVersion: "apps/v1", kind: "Deployment", name: "checkout", uid: rootUID, controller: true }] },
+        spec: { replicas: 4, template: { spec: { containers: [{ name: "api", image: "example.invalid/checkout:v42" }] } } },
+        status: { replicas: 4, readyReplicas: 3 },
+      },
+    });
+    await upstream("/_fake/mutate", { operation: "upsert", resource: "pods", namespace: ns, name: crashPodName, object: makeCheckoutPod(crashPodName, crashPodUID, 1, firstTermMs, brokeAtISO, "OOMKilled", 137) });
+    await upstream("/_fake/mutate", { operation: "upsert", resource: "pods", namespace: ns, name: delPodName, object: makeCheckoutPod(delPodName, delPodUID, 1, firstTermMs, brokeAtISO, "Error", 1) });
+    await upstream("/_fake/log-fixtures", { path: crashLogPath, container: "api", previous: true, lines: crashFirstLines });
+    await upstream("/_fake/log-fixtures", { path: delLogPath, container: "api", previous: true, lines: delLines });
+    await upstream("/_fake/mutate", {
+      operation: "upsert", resource: "pods", namespace: ns, name: "orphan-rs-pod-0",
+      object: {
+        apiVersion: "v1", kind: "Pod",
+        metadata: { name: "orphan-rs-pod-0", namespace: ns, uid: "k13k15-orphan-rs-pod-0", creationTimestamp: iso(seedMs - 240_000), labels: { app: "orphan-rs" }, ownerReferences: [{ apiVersion: "apps/v1", kind: "ReplicaSet", name: "missing-rs", uid: "k13k15-missing-rs", controller: true }] },
+        spec: { nodeName: "k13-node", containers: [{ name: "api", image: "example.invalid/orphan:v1" }] },
+        status: {
+          phase: "Running",
+          conditions: [{ type: "Ready", status: "False", lastTransitionTime: brokeAtISO }],
+          containerStatuses: [{ name: "api", ready: false, restartCount: 2, state: { waiting: { reason: "CrashLoopBackOff" } }, lastState: { terminated: { reason: "Error", exitCode: 1, finishedAt: iso(firstTermMs) } } }],
+        },
+      },
+    });
+
+    // Trigger a Pod-only refresh while ReplicaSet and Deployment remain in their older ready+complete snapshot (and held if any concurrent list starts).
+    const podOnlyRes = await page.request.get("/api/admin/kubernetes/resources?resource_id=core~v1~pods&limit=200");
+    expect(podOnlyRes.status()).toBe(200);
+    const podOnlyData = await podOnlyRes.json() as { items?: Array<{ name: string }> };
+    expect((podOnlyData.items ?? []).some((item) => item.name === crashPodName)).toBe(true);
+    await page.waitForTimeout(4000);
+
+    // Assert zero transient ReplicaSet 2-of-0 alert (and zero premature missing-owner alert) was emitted during the ready-but-stale-owner snapshot.
+    const staleOwnerReceipts = await receiver();
+    expect(staleOwnerReceipts.emails).toHaveLength(0);
+    expect(staleOwnerReceipts.lark).toHaveLength(0);
+    expect(staleOwnerReceipts.msteams).toHaveLength(0);
+
+    // Wait past the 15s refresh interval so Pod, ReplicaSet, and Deployment all re-list in the same refresh cycle (testing stable initial OwnerObservedAt boundary).
+    await page.waitForTimeout(16_000);
+    await upstream("/_fake/list-holds", { resource: "replicasets", hold: false, remaining: 0 });
+    await upstream("/_fake/list-holds", { resource: "deployments", hold: false, remaining: 0 });
+    await page.getByRole("button", { name: "Refresh Kubernetes data", exact: true }).click();
+
+    await expect.poll(async () => {
+      const r = await receiver();
+      return r.emails.length === 2 && r.lark.length === 2 && r.msteams.length === 2;
+    }, { timeout: 90_000, intervals: [1000, 2000] }).toBe(true);
+
+    const warningReceipts = await receiver();
+    for (const msg of [...warningReceipts.emails.map((e) => e.body), ...warningReceipts.lark.map((l) => l.text), ...warningReceipts.msteams.map((m) => m.text)]) {
+      expect(msg).not.toContain("ReplicaSet checkout-6c8d4");
+      expect(msg).not.toContain("2 of 0 pods");
+    }
+    const warningEmail = warningReceipts.emails.find((e) => e.body.includes("Deployment checkout is crash looping"))!;
+    expect(warningEmail).toBeTruthy();
+    expect(warningEmail.body).toContain("🟡");
+    expect(warningEmail.body).toContain("<b>Affected:</b> 2 of 4 pods");
+    expect(warningEmail.body).toContain("Exit 137 OOMKilled");
+    expect(warningEmail.body).toContain("Image changed");
+    expect(warningEmail.links.map((l) => l.label)).toEqual(["Open timeline", "Investigate with DevOps Agent"]);
+    const orphanEmail = warningReceipts.emails.find((e) => e.body.includes("ReplicaSet missing-rs is crash looping"))!;
+    expect(orphanEmail).toBeTruthy();
+    expect(orphanEmail.body).toContain("<b>Affected:</b> 1 of 0 pods");
+    const timelineURL = warningEmail.links[0].url;
+
+    // Wait until initial break-log snapshots for both Pods are persisted before deleting/restarting for the Timeline view.
+    await expect.poll(() => {
+      const rows = JSON.parse(haControl("rows")) as Array<{ snapshot: { break_logs?: { snapshots?: Array<{ pod_uid: string }> } } }>;
+      const snaps = rows.flatMap((r) => r.snapshot.break_logs?.snapshots ?? []);
+      return snaps.some((s) => s.pod_uid === crashPodUID) && snaps.some((s) => s.pod_uid === delPodUID);
+    }, { timeout: 90_000, intervals: [1000, 2000] }).toBe(true);
+
+    // 3. Inspect Kubernetes issue incident detail in real UI (facts, evidence, changes, deep links, and no broken /agent/logs/ link).
+    await page.goto("/incidents?status=open");
+    const checkoutLink = page.getByRole("link", { name: /Deployment checkout is crash looping/i }).first();
+    await expect(checkoutLink).toBeVisible();
+    await checkoutLink.click();
+
+    await expect(page.getByText("No summary provided.", { exact: true })).toHaveCount(0);
+    await expect(page.getByText("fakekube", { exact: true })).toBeVisible();
+    await expect(page.getByText(ns, { exact: true }).first()).toBeVisible();
+    await expect(page.getByText("checkout", { exact: true })).toBeVisible();
+    await expect(page.getByText("2 of 4 pods", { exact: true })).toBeVisible();
+    const evidenceSection = page.getByRole("region", { name: "Evidence", exact: true });
+    await expect(evidenceSection).toContainText("Exit 137 OOMKilled");
+    await expect(evidenceSection).toContainText("Exit 1 Error");
+    const changesSection = page.getByRole("region", { name: "Changes", exact: true });
+    await expect(changesSection).toContainText("Image changed");
+    const k8sLinksNav = page.getByRole("navigation", { name: "Kubernetes issue links", exact: true });
+    const detailTimelineLink = k8sLinksNav.getByRole("link", { name: "Timeline", exact: true });
+    const detailAgentLink = k8sLinksNav.getByRole("link", { name: "Agent", exact: true });
+    await expect(detailTimelineLink).toHaveAttribute("href", /\/agent\/kubernetes\?.*root_uid=k13k15-checkout.*view=timeline/);
+    await expect(detailAgentLink).toHaveAttribute("href", /\/agent\/chat\?.*issue=pod\.crash_loop.*provider=kubernetes/);
+    await expect(page.getByText("Rule", { exact: true })).toBeVisible();
+    await expect(page.getByText("kubernetes:pod.crash_loop", { exact: true })).toBeVisible();
+    await expect(page.locator('a[href^="/agent/logs/"]')).toHaveCount(0);
+    await captureBreakState(page, "live-repaired-k8s-incident-detail-desktop.png", "dark", "L: live OSS Kubernetes issue incident detail");
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    await captureBreakState(page, "live-repaired-k8s-incident-detail-mobile.png", "dark", "L: live OSS Kubernetes issue incident detail mobile");
+    await page.setViewportSize({ width: 1440, height: 1000 });
+
+    // 4. Critical partial channel failure: MS Teams HTTP 500 while Email + Lark succeed -> list, peek drawer, and detail UI.
+    await receiver("/_control/fault", "POST", { target: "msteams", status: 500 });
+    await page.waitForTimeout(16_000);
+    const partialBreakMs = second(Date.now()) - 1000;
+    await upstream("/_fake/mutate", {
+      operation: "upsert", resource: "deployments", namespace: ns, name: "payments-worker",
+      object: {
+        apiVersion: "apps/v1", kind: "Deployment",
+        metadata: { name: "payments-worker", namespace: ns, uid: "k13k15-payments-worker", generation: 1, creationTimestamp: iso(partialBreakMs - 600_000), labels: { app: "payments-worker" } },
+        spec: { replicas: 2, selector: { matchLabels: { app: "payments-worker" } }, template: { spec: { containers: [{ name: "worker", image: "example.invalid/payments:v1" }] } } },
+        status: { observedGeneration: 1, replicas: 2, readyReplicas: 0, availableReplicas: 0, updatedReplicas: 2 },
+      },
+    });
+    await upstream("/_fake/mutate", {
+      operation: "upsert", resource: "pods", namespace: ns, name: "payments-worker-pod-0",
+      object: {
+        apiVersion: "v1", kind: "Pod",
+        metadata: { name: "payments-worker-pod-0", namespace: ns, uid: "k13k15-payments-pod-0", creationTimestamp: iso(partialBreakMs - 600_000), ownerReferences: [{ apiVersion: "apps/v1", kind: "Deployment", name: "payments-worker", uid: "k13k15-payments-worker", controller: true }] },
+        spec: { nodeName: "k13-node", containers: [{ name: "worker", image: "example.invalid/payments:v1" }] },
+        status: { phase: "Running", conditions: [{ type: "Ready", status: "False", lastTransitionTime: iso(partialBreakMs) }], containerStatuses: [{ name: "worker", ready: false, restartCount: 5, state: { waiting: { reason: "CrashLoopBackOff" } }, lastState: { terminated: { reason: "Error", exitCode: 1, finishedAt: iso(partialBreakMs) } } }] },
+      },
+    });
+
+    await page.goto("/agent/kubernetes?view=issues");
+    await page.getByRole("button", { name: "Refresh Kubernetes data", exact: true }).click();
+    await expect.poll(async () => {
+      const r = await receiver();
+      return r.emails.length === 3 && r.lark.length === 3;
+    }, { timeout: 90_000, intervals: [1000, 2000] }).toBe(true);
+    expect((await receiver()).msteams).toHaveLength(2);
+    await receiver("/_control/fault", "POST", { target: "msteams", status: 0 });
+
+    await page.goto("/incidents?status=open");
+    const paymentsLink = page.getByRole("link", { name: /Deployment payments-worker is crash looping/i }).first();
+    await expect(paymentsLink).toBeVisible();
+    const paymentsRow = paymentsLink.locator("xpath=ancestor::tr[1]");
+
+    // Expand inline partial-delivery failure detail in the table row.
+    const notifyExpandBtn = paymentsRow.getByRole("button", { name: "Show notification failure detail", exact: true });
+    await expect(notifyExpandBtn).toBeVisible();
+    await expect(notifyExpandBtn).toContainText("partial");
+    await notifyExpandBtn.click();
+    await expect(page.getByText(/Partial delivery:.*MS Teams API returned 500 status code/i)).toBeVisible();
+
+    // Open Peek drawer on the same row and verify Partial delivery error banner is visible.
+    await paymentsRow.getByRole("button", { name: /^View incident / }).click();
+    const peekDialog = page.getByRole("dialog");
+    await expect(peekDialog).toBeVisible();
+    await expect(peekDialog).toContainText("partial");
+    await expect(peekDialog.getByText(/Partial delivery:.*MS Teams API returned 500 status code/i)).toBeVisible();
+    await captureBreakState(page, "live-repaired-incidents-list-peek-partial-desktop.png", "dark", "L: live OSS incidents list + peek drawer partial channel failure");
+
+    await page.keyboard.press("Escape");
+    await page.setViewportSize({ width: 390, height: 844 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    await captureBreakState(page, "live-repaired-incidents-list-partial-mobile.png", "dark", "L: live OSS incidents list partial channel failure mobile");
+    await page.setViewportSize({ width: 1440, height: 1000 });
+
+    // Open IncidentDetailPage for the partial-delivery incident and verify sent badges on succeeded channels + inline error + Timeline row.
+    await paymentsLink.click();
+    const notifiedCard = page.locator(".card", { has: page.locator(".card-title", { hasText: "Notified" }) });
+    await expect(notifiedCard.locator("li", { hasText: "email" })).toContainText("sent");
+    await expect(notifiedCard.locator("li", { hasText: "lark" })).toContainText("sent");
+    await expect(notifiedCard.getByText(/MS Teams API returned 500 status code/i)).toBeVisible();
+    const timelineCard = page.locator(".card", { has: page.locator(".card-title", { hasText: "Timeline" }) });
+    await expect(timelineCard).toContainText("notified email");
+    await expect(timelineCard).toContainText("notified lark");
+    await expect(timelineCard).toContainText("Partial delivery");
+    await expect(timelineCard.getByText(/MS Teams API returned 500 status code/i)).toBeVisible();
+    await captureBreakState(page, "live-repaired-incident-detail-partial-desktop.png", "dark", "L: live OSS incident detail partial channel failure");
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    await captureBreakState(page, "live-repaired-incident-detail-partial-mobile.png", "dark", "L: live OSS incident detail partial channel failure mobile");
+    await page.setViewportSize({ width: 1440, height: 1000 });
+
+    // 5. Ordinary log-pattern incident UI preserved.
+    const createOrdinaryRes = await page.request.post("/api/incidents", {
+      headers: { Origin: new URL(page.url()).origin },
+      data: {
+        AlertName: "Spike in payment gateway timeouts",
+        Severity: "warning",
+        ServiceName: "payments-api",
+        Summary: "Ordinary log-miner pattern summary preserved.",
+        PatternID: "pat-ordinary-log-01",
+        PatternTemplate: "ERROR timeout waiting for upstream <*> after <*>ms",
+        Logs: "2026-10-20T12:00:00Z ERROR timeout waiting for upstream ledger after 5000ms",
+      },
+    });
+    expect(createOrdinaryRes.status()).toBe(201);
+
+    await page.goto("/incidents?status=open");
+    const ordinaryLink = page.getByRole("link", { name: "Spike in payment gateway timeouts", exact: true }).first();
+    await expect(ordinaryLink).toBeVisible();
+    await ordinaryLink.click();
+    await expect(page.getByText("Ordinary log-miner pattern summary preserved.", { exact: true })).toBeVisible();
+    await expect(page.getByRole("navigation", { name: "Kubernetes issue links", exact: true })).toHaveCount(0);
+    await expect(page.getByText("Pattern", { exact: true }).first()).toBeVisible();
+    const patternLink = page.getByRole("link", { name: "pat-ordinary", exact: true });
+    await expect(patternLink).toHaveAttribute("href", "/agent/logs/pat-ordinary-log-01");
+    await captureBreakState(page, "live-repaired-ordinary-log-incident-desktop.png", "dark", "L: live OSS ordinary log-pattern incident detail preserved");
+
+    // 6. Trigger 2nd restart + deleted Pod on checkout and verify mobile 390 Timeline log-window caption & handles (including right edge).
+    await upstream("/_fake/mutate", { operation: "delete", resource: "pods", namespace: ns, name: delPodName });
+    const secondTermMs = second(Date.now()) - 2000;
+    const windowToISO = iso(secondTermMs);
+    const secondLines = Array.from({ length: 6 }, (_, index) => ({
+      at: iso(secondTermMs - 25_000 + index * 4000),
+      text: `INFO second restart line ${index}`,
+    }));
+    await upstream("/_fake/log-fixtures", { path: crashLogPath, container: "api", previous: true, lines: secondLines });
+    await upstream("/_fake/mutate", { operation: "upsert", resource: "pods", namespace: ns, name: crashPodName, object: makeCheckoutPod(crashPodName, crashPodUID, 3, secondTermMs, brokeAtISO, "OOMKilled", 137) });
+    await upstream("/_fake/mutate", { operation: "upsert", resource: "deployments", namespace: ns, name: "checkout", object: checkoutDeployment(0) });
+
+    await page.waitForTimeout(16_000);
+    await page.goto("/agent/kubernetes?view=issues");
+    await page.getByRole("button", { name: "Refresh Kubernetes data", exact: true }).click();
+    await expect.poll(() => {
+      const rows = JSON.parse(haControl("rows")) as Array<{ snapshot: { break_logs?: { snapshots?: Array<{ pod_uid: string }> } } }>;
+      const snaps = rows.flatMap((r) => r.snapshot.break_logs?.snapshots ?? []);
+      return snaps.filter((s) => s.pod_uid === crashPodUID).length;
+    }, { timeout: 90_000, intervals: [1000, 2000] }).toBe(2);
+
+    const timelineTarget = new URL(timelineURL);
+    timelineTarget.searchParams.set("logs_from", windowFromISO);
+    timelineTarget.searchParams.set("logs_to", windowToISO);
+    await page.goto(timelineTarget.pathname + timelineTarget.search);
+
+    const lane = page.getByRole("region", { name: "Timeline lane checkout", exact: true });
+    await expect(lane).toBeVisible();
+    const chart = lane.getByRole("region", { name: "Resource timeline chart", exact: true });
+    const logs = page.getByRole("region", { name: "Logs at break", exact: true });
+    const viewer = logs.getByRole("log");
+    await expect(viewer).toContainText("payment client timeout");
+    await expect(viewer).toContainText("deleted replica retry");
+    await expect(logs.getByText("Captured at break").first()).toBeVisible();
+
+    await logs.scrollIntoViewIfNeeded();
+    await logs.getByRole("button", { name: "Log coverage tip" }).click();
+    await expect(logs.getByText(/The container restarted more than once since the break/)).toBeVisible();
+    await captureBreakState(page, "live-k13-k15-timeline-desktop.png", "dark", "L: live OSS + fakekube + Postgres + Loki + Elasticsearch stack");
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    await expect(page.getByRole("toolbar", { name: "Break log actions" })).toBeInViewport();
+    const caption = chart.locator(".break-log-window-caption");
+    await expect(caption).toBeVisible();
+    await expect(caption).toHaveText(/^log window [+-]?\d+(?:\.\d+)? m \.\.\. [+-]?\d+(?:\.\d+)? m$/);
+
+    const verifyMobileCaptionBounds = async () => {
+      const bounds = await caption.evaluate((element) => {
+        const rect = element.getBoundingClientRect();
+        const plot = element.closest(".break-log-bracket-plot")!.getBoundingClientRect();
+        const scroll = element.closest(".resource-timeline-scroll")!.getBoundingClientRect();
+        const range = document.createRange();
+        range.selectNodeContents(element);
+        const text = Array.from(range.getClientRects()).map((line) => ({ left: line.left, right: line.right, top: line.top, bottom: line.bottom }));
+        return {
+          textContent: element.textContent,
+          caption: { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom },
+          plot: { left: plot.left, right: plot.right },
+          visible: { left: scroll.left + 132, right: scroll.right },
+          text,
+          captionOverflow: element.scrollWidth > element.clientWidth,
+          pageOverflow: document.documentElement.scrollWidth > window.innerWidth,
+          controlsOverlap: Array.from(document.querySelectorAll(".resource-timeline-break-pill, .resource-timeline-now-label, .break-log-handle")).some((control) => {
+            const other = control.getBoundingClientRect();
+            return rect.left < other.right && rect.right > other.left && rect.top < other.bottom && rect.bottom > other.top;
+          }),
+        };
+      });
+      expect(bounds.caption.left).toBeGreaterThanOrEqual(bounds.plot.left - 1);
+      expect(bounds.caption.right).toBeLessThanOrEqual(bounds.plot.right + 1);
+      expect(bounds.caption.left).toBeGreaterThanOrEqual(bounds.visible.left - 1);
+      expect(bounds.caption.right).toBeLessThanOrEqual(bounds.visible.right + 1);
+      expect(bounds.captionOverflow).toBe(false);
+      expect(bounds.pageOverflow).toBe(false);
+      expect(bounds.controlsOverlap).toBe(false);
+      expect(bounds.text.length).toBeGreaterThan(0);
+      for (const line of bounds.text) {
+        expect(line.left).toBeGreaterThanOrEqual(bounds.caption.left - 1);
+        expect(line.right).toBeLessThanOrEqual(bounds.caption.right + 1);
+        expect(line.top).toBeGreaterThanOrEqual(bounds.caption.top - 1);
+        expect(line.bottom).toBeLessThanOrEqual(bounds.caption.bottom + 1);
+      }
+      return bounds;
+    };
+
+    const centeredBounds = await verifyMobileCaptionBounds();
+    await captureBreakState(page, "live-k13-k15-timeline-mobile.png", "dark", "L: live OSS + fakekube + Postgres + Loki + Elasticsearch stack");
+
+    // Push log window bracket to the right edge of the chart on mobile 390x844 and verify caption + both slider handles remain accessible.
+    const chartUntil = Date.parse((await chart.getAttribute("data-until"))!);
+    const rightEdgeURL = new URL(page.url());
+    rightEdgeURL.searchParams.set("logs_from", new Date(chartUntil - 180_000).toISOString());
+    rightEdgeURL.searchParams.set("logs_to", new Date(chartUntil - 30_000).toISOString());
+    await page.goto(rightEdgeURL.pathname + rightEdgeURL.search);
+    await expect(caption).toBeVisible();
+    await chart.evaluate((element) => { element.scrollLeft = element.scrollWidth - element.clientWidth; });
+    await expect.poll(async () => {
+      const b = await verifyMobileCaptionBounds();
+      return b.captionOverflow === false;
+    }).toBe(true);
+    const rightEdgeBounds = await verifyMobileCaptionBounds();
+
+    const startHandle = chart.getByRole("slider", { name: "Log window start", exact: true });
+    const endHandle = chart.getByRole("slider", { name: "Log window end", exact: true });
+    await expect(startHandle).toBeInViewport();
+    await expect(endHandle).toBeInViewport();
+    await endHandle.focus();
+    await expect(endHandle).toBeFocused();
+    const prevEndVal = await endHandle.getAttribute("aria-valuenow");
+    await page.keyboard.press("ArrowLeft");
+    await expect(endHandle).not.toHaveAttribute("aria-valuenow", prevEndVal!);
+    await startHandle.focus();
+    await expect(startHandle).toBeFocused();
+    const prevStartVal = await startHandle.getAttribute("aria-valuenow");
+    await page.keyboard.press("ArrowRight");
+    await expect(startHandle).not.toHaveAttribute("aria-valuenow", prevStartVal!);
+    await captureBreakState(page, "live-repaired-timeline-right-edge-mobile.png", "dark", "L: live OSS mobile 390 timeline right-edge caption and handles");
+
+    expect(errors).toEqual([]);
+    await testInfo.attach("repaired-flows-evidence", {
+      body: JSON.stringify({ centeredBounds, rightEdgeBounds, receipts: await receiver() }, null, 2),
+      contentType: "application/json",
+    });
+  });
+});
+
+test.describe("Live Enterprise K15 user and receiver acceptance", () => {
+  test.skip(process.env.E2E_K15_ENTERPRISE_LIVE !== "1", "requires the live licensed Enterprise fakekube stack and local receiver");
+
+  test("verifies unauthenticated deep-link login return, UI alert enable, custom-channel diversion, critical priority floor and on-call paging", async ({ page }, testInfo) => {
+    test.setTimeout(480_000);
+    const errors: string[] = [];
+    const chatPostRequests: string[] = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    page.on("request", (req) => {
+      const url = new URL(req.url());
+      if (req.method() === "POST" && url.pathname.startsWith("/api/admin/chat/")) {
+        chatPostRequests.push(`${req.method()} ${url.pathname}`);
+      }
+    });
+
+    await page.emulateMedia({ colorScheme: "dark" });
+    await page.addInitScript(() => localStorage.setItem("versus.theme", "dark"));
+
+    const state = harnessRuntimeStateDir();
+    const fakePort = Number(process.env.HARNESS_FAKEKUBE_PORT || 28743);
+    const receiverPort = Number(process.env.HARNESS_RECEIVER_HTTP_PORT || 28690);
+    const ca = fs.readFileSync(path.join(state, "fakekube/ca.crt"));
+
+    const upstream = (endpoint: string, body?: unknown) => new Promise<unknown>((resolve, reject) => {
+      const encoded = body === undefined ? undefined : JSON.stringify(body);
+      const call = https.request(`https://localhost:${fakePort}${endpoint}`, {
+        ca,
+        method: encoded ? "POST" : "GET",
+        headers: encoded ? { "Content-Type": "application/json" } : {},
+      }, (response) => {
+        let text = "";
+        response.on("data", (chunk) => { text += chunk; });
+        response.on("end", () => response.statusCode === 200 ? resolve(JSON.parse(text)) : reject(new Error(`fakekube ${endpoint} HTTP ${response.statusCode} ${text}`)));
+      });
+      call.on("error", reject);
+      call.end(encoded);
+    });
+
+    type ReceiverState = {
+      emails: Array<{ body: string; links: Array<{ label: string; url: string }> }>;
+      lark: Array<{ text: string; links: Array<{ label: string; url: string }> }>;
+      divertLark: Array<{ text: string; links: Array<{ label: string; url: string }> }>;
+      msteams: Array<{ text: string; links: Array<{ label: string; url: string }> }>;
+      servicenow: Array<{ table: string; hasBasicAuth: boolean; payload: { correlation_id?: string } }>;
+    };
+
+    const receiver = async (endpoint = "/_receipts", method = "GET", body?: unknown): Promise<ReceiverState> => {
+      const res = await fetch(`http://127.0.0.1:${receiverPort}${endpoint}`, {
+        method,
+        headers: body ? { "Content-Type": "application/json" } : {},
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      expect(res.status).toBe(200);
+      return res.json() as Promise<ReceiverState>;
+    };
+
+    await receiver("/_clear", "POST");
+
+    // 1. Unauthenticated deep link to Chat -> real local-admin login in UI -> preserves deep link and prefills without auto-send.
+    const deepChatPath = "/agent/chat?provider=kubernetes&cluster=fakekube&resource_id=apps~v1~deployments&name=ent-checkout&namespace=shop&uid=ent-checkout-root&include_changes=true&issue=pod.crash_loop";
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await page.goto(deepChatPath);
+    await expect(page.getByTestId("local-login-form")).toBeVisible();
+    await page.getByTestId("local-login-username").fill(process.env.E2E_ADMIN_USERNAME || "admin");
+    await page.getByTestId("local-login-password").fill(process.env.E2E_ADMIN_PASSWORD || "");
+    await page.getByTestId("local-login-submit").click();
+    await expect(page.getByTestId("app-authenticated")).toBeVisible();
+    expect(new URL(page.url()).pathname + new URL(page.url()).search).toBe(deepChatPath);
+    await expect(page.getByRole("textbox", { name: "Message", exact: true })).toHaveValue("Why is Deployment ent-checkout crash looping?");
+    await expect(page.getByText("shop/ent-checkout", { exact: true })).toBeVisible();
+    expect(chatPostRequests).toEqual([]);
+
+    // 2. Enable issue alerts at Warning in the real Enterprise UI.
+    await page.goto("/agent/kubernetes?view=issues");
+    const issues = page.getByRole("region", { name: "Kubernetes issues", exact: true });
+    await expect(issues).toBeVisible();
+    const alertSwitch = issues.getByRole("switch", { name: "Alert on new issues", exact: true });
+    await expect(alertSwitch).toHaveAttribute("aria-checked", "false");
+    await alertSwitch.click();
+    await expect(alertSwitch).toHaveAttribute("aria-checked", "true");
+    const warningBtn = issues.getByRole("group", { name: "Issue alert level", exact: true }).getByRole("button", { name: "Warning", exact: true });
+    await warningBtn.click();
+    await expect(warningBtn).toHaveAttribute("aria-pressed", "true");
+
+    // Configure custom fatigue channel to /divert-lark through the authenticated session.
+    const origin = new URL(page.url()).origin;
+    const setCustomRes = await page.request.put("/enterprise/api/alert-fatigue/custom-channel", {
+      headers: { Origin: origin },
+      data: {
+        channel_type: "lark",
+        enabled: true,
+        config: { webhook_url: `http://host.docker.internal:${receiverPort}/divert-lark`, use_proxy: "false" },
+      },
+    });
+    expect(setCustomRes.status()).toBe(200);
+
+    // Ensure alert fatigue starts OFF by default.
+    const fatigueCfgRes = await page.request.get("/enterprise/api/alert-fatigue/config");
+    expect(fatigueCfgRes.status()).toBe(200);
+    expect((await fatigueCfgRes.json()).enabled).toBe(false);
+
+    const second = (ms: number) => Math.floor(ms / 1000) * 1000;
+    const iso = (ms: number) => new Date(ms).toISOString().replace(".000Z", "Z");
+    const ns = "shop";
+    const wName = "ent-checkout";
+    const rootUID = "ent-checkout-root";
+    const podName = "ent-checkout-pod-0";
+
+    const deployObj = (avail: number) => ({
+      apiVersion: "apps/v1", kind: "Deployment",
+      metadata: { name: wName, namespace: ns, uid: rootUID, generation: 1, creationTimestamp: iso(Date.now() - 600_000), labels: { app: wName } },
+      spec: { replicas: 3, selector: { matchLabels: { app: wName } }, template: { metadata: { labels: { app: wName } }, spec: { containers: [{ name: "api", image: "example.invalid/ent:v1" }] } } },
+      status: { observedGeneration: 1, replicas: 3, readyReplicas: avail, availableReplicas: avail, updatedReplicas: 3 },
+    });
+    const podObj = (broken: boolean, brokeMs: number) => ({
+      apiVersion: "v1", kind: "Pod",
+      metadata: { name: podName, namespace: ns, uid: "ent-checkout-pod-uid", creationTimestamp: iso(Date.now() - 600_000), ownerReferences: [{ apiVersion: "apps/v1", kind: "Deployment", name: wName, uid: rootUID, controller: true }] },
+      spec: { nodeName: "k13-node", containers: [{ name: "api", image: "example.invalid/ent:v1" }] },
+      status: {
+        phase: "Running",
+        conditions: [{ type: "Ready", status: broken ? "False" : "True", lastTransitionTime: iso(brokeMs) }],
+        containerStatuses: [{
+          name: "api", ready: !broken, restartCount: broken ? 6 : 0,
+          state: broken ? { waiting: { reason: "CrashLoopBackOff" } } : { running: { startedAt: iso(brokeMs) } },
+          ...(broken ? { lastState: { terminated: { reason: "Error", exitCode: 1, finishedAt: iso(brokeMs) } } } : {}),
+        }],
+      },
+    });
+
+    const waitHealthy = async () => {
+      const t = second(Date.now());
+      await upstream("/_fake/mutate", { operation: "upsert", resource: "pods", namespace: ns, name: podName, object: podObj(false, t) });
+      await upstream("/_fake/mutate", { operation: "upsert", resource: "deployments", namespace: ns, name: wName, object: deployObj(3) });
+      await expect.poll(async () => {
+        const res = await page.request.get(`/api/admin/kubernetes/issues?cluster=fakekube&broken=true&limit=200`);
+        const body = await res.json();
+        return !(body.items ?? []).some((item: { root?: { name?: string } }) => item.root?.name === wName);
+      }, { timeout: 90_000, intervals: [1000, 2000] }).toBe(true);
+    };
+
+    const resolveOpenIncidents = async () => {
+      const res = await page.request.get("/api/admin/incidents?status=open&limit=50");
+      const list = (await res.json()).incidents ?? [];
+      for (const inc of list) {
+        if ((inc.service ?? "").includes(wName)) {
+          const r = await page.request.post(`/api/admin/incidents/${inc.id}/resolve`, { headers: { Origin: origin }, data: {} });
+          expect(r.status()).toBe(200);
+        }
+      }
+    };
+
+    // Enable Alert Fatigue (enabled: true, pending_review: false) via API/UI.
+    const enableFatigueRes = await page.request.put("/enterprise/api/alert-fatigue/config", {
+      headers: { Origin: origin },
+      data: { enabled: true, pending_review: false },
+    });
+    expect(enableFatigueRes.status()).toBe(200);
+
+    // 1st Warning episode under Alert Fatigue ON -> proceeds to primary /lark.
+    await waitHealthy();
+    await page.waitForTimeout(3000);
+    const firstBrokeMs = second(Date.now()) - 1000;
+    await upstream("/_fake/mutate", { operation: "upsert", resource: "pods", namespace: ns, name: podName, object: podObj(true, firstBrokeMs) });
+    await upstream("/_fake/mutate", { operation: "upsert", resource: "deployments", namespace: ns, name: wName, object: deployObj(2) });
+    await expect.poll(async () => (await receiver()).lark.length, { timeout: 90_000, intervals: [1000, 2000] }).toBe(1);
+    expect((await receiver()).divertLark).toHaveLength(0);
+
+    // Recover and resolve 1st episode, then trigger 2nd Warning episode -> DIVERTED to /divert-lark!
+    await waitHealthy();
+    await resolveOpenIncidents();
+    await page.waitForTimeout(3000);
+    const secondBrokeMs = second(Date.now()) - 1000;
+    await upstream("/_fake/mutate", { operation: "upsert", resource: "pods", namespace: ns, name: podName, object: podObj(true, secondBrokeMs) });
+    await upstream("/_fake/mutate", { operation: "upsert", resource: "deployments", namespace: ns, name: wName, object: deployObj(2) });
+    await expect.poll(async () => (await receiver()).divertLark.length, { timeout: 90_000, intervals: [1000, 2000] }).toBe(1);
+    const afterDivert = await receiver();
+    expect(afterDivert.lark).toHaveLength(1);
+    expect(afterDivert.divertLark[0].text).toContain("Deployment ent-checkout is crash looping");
+    expect(afterDivert.divertLark[0].links.map((l) => l.label)).toEqual(["Open timeline", "Investigate with DevOps Agent"]);
+
+    // Verify fingerprint review table stamps status="fatigued" and routed_channel="custom:lark".
+    const fpRes = await page.request.get("/enterprise/api/alert-fatigue/fingerprints");
+    expect(fpRes.status()).toBe(200);
+    const fpItems = (await fpRes.json()).fingerprints ?? [];
+    expect(fpItems.some((item: { status: string; routed_channel: string }) => item.status === "fatigued" && item.routed_channel === "custom:lark")).toBe(true);
+
+    // Escalate 2nd episode to Critical (0 of 3 ready) -> priority floor overrides fatigue and delivers to primary /lark + pages ServiceNow!
+    await upstream("/_fake/mutate", { operation: "upsert", resource: "deployments", namespace: ns, name: wName, object: deployObj(0) });
+    await expect.poll(async () => (await receiver()).lark.length, { timeout: 90_000, intervals: [1000, 2000] }).toBe(2);
+    expect((await receiver()).divertLark).toHaveLength(1);
+
+    // Wait for the 1-minute on-call wait window to page ServiceNow on the critical escalation.
+    await expect.poll(async () => (await receiver()).servicenow.length, { timeout: 90_000, intervals: [1000, 2000] }).toBe(1);
+    const entFinal = await receiver();
+    expect(entFinal.servicenow[0].hasBasicAuth).toBe(true);
+
+    // Cleanup Enterprise settings.
+    await page.request.delete("/enterprise/api/alert-fatigue/custom-channel", { headers: { Origin: origin } });
+    await page.request.put("/enterprise/api/alert-fatigue/config", { headers: { Origin: origin }, data: { enabled: false, pending_review: false } });
+    await page.request.put("/api/admin/kubernetes/issue-alerts?cluster=fakekube", { headers: { Origin: origin }, data: { enabled: false, level: "critical" } });
+    expect(errors).toEqual([]);
+    await testInfo.attach("live-enterprise-k15-receipts", { body: JSON.stringify(entFinal, null, 2), contentType: "application/json" });
+  });
+});
+
+test.describe("Resource detail drawer and workload log streaming acceptance", () => {
+  test("fixture thresholds, usage history, quiet rotation, and crash handoff desktop and mobile", async ({ page, context }) => {
+    test.setTimeout(180_000);
+    await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+    const errors: string[] = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    const nowMs = Date.now();
+    const iso = (offsetMinutes: number) => new Date(nowMs - offsetMinutes * 60_000).toISOString();
+
+    let podStreamReadCount = 0;
+    const workloadStreamRequests: URL[] = [];
+
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await page.emulateMedia({ colorScheme: "dark" });
+    await page.addInitScript(() => localStorage.setItem("versus.theme", "dark"));
+    await openApp(page, "/now");
+
+    await page.route("**/api/admin/kubernetes/**", (route) =>
+      route.fulfill({ json: { items: [], totals: {}, counts: {}, pods: [], nodes: [], edges: [], available: false, truncated: false, sync: { state: "ready", age_s: 1, partial: false } } }),
+    );
+    await page.route("**/api/admin/config/agent", (route) =>
+      route.fulfill({ json: { enable: true, mode: "shadow", sources: [], ai: { enable: true }, catalog: {}, miner: {}, regex: { rules: [] }, redaction: {}, service_patterns: [] } }),
+    );
+    await page.route("**/api/admin/kubernetes/clusters", (route) =>
+      route.fulfill({ json: { multiple: false, clusters: [{ id: "default", provider: "generic", health: "healthy", nodes: 2, ready_nodes: 2, pods: 6, running_pods: 6, warnings: 2 }] } }),
+    );
+    await page.route("**/api/admin/kubernetes/stream**", (route) =>
+      route.fulfill({ contentType: "text/event-stream", body: `event: sync\ndata: ${JSON.stringify({ state: "ready", age_s: 1, partial: false })}\n\nevent: heartbeat\ndata: {}\n\n` }),
+    );
+    await page.route("**/api/admin/kubernetes/overview**", (route) =>
+      route.fulfill({ json: { connector: "kubernetes", cluster_id: "default", observed_at: iso(0), nodes: 2, ready_nodes: 2, pods: 6, running_pods: 6, namespaces: 2, active_namespaces: 2, workloads: 3, warnings: 2, truncated: false } }),
+    );
+    await page.route("**/api/admin/kubernetes/usage-history**", (route) => {
+      const url = new URL(route.request().url());
+      const pod = url.searchParams.get("pod");
+      if (pod === "checkout-7d9f8c-x2k4q") {
+        return route.fulfill({
+          json: {
+            observed_at: iso(0),
+            source: "capture",
+            availability: "available",
+            live_since: iso(60),
+            retention_seconds: 21600,
+            samples: [
+              { timestamp: iso(20), cpu_milli: 410, memory_bytes: 360 * 1024 * 1024 },
+              { timestamp: iso(10), cpu_milli: 780, memory_bytes: 400 * 1024 * 1024 },
+              { timestamp: iso(2), cpu_milli: 820, memory_bytes: 480 * 1024 * 1024 },
+            ],
+          },
+        });
+      }
+      return route.fulfill({
+        json: { observed_at: iso(0), source: "capture", availability: "unavailable", live_since: iso(5), retention_seconds: 21600, samples: [] },
+      });
+    });
+    await page.route("**/api/admin/kubernetes/usage**", (route) => {
+      const url = new URL(route.request().url());
+      if (url.pathname.endsWith("/usage-history")) return route.fallback();
+      return route.fulfill({
+        json: {
+          observed_at: iso(0),
+          availability: "available",
+          fresh: true,
+          truncated: false,
+          pods: [{ kind: "Pod", namespace: "shop", name: "checkout-7d9f8c-x2k4q", cpu: "820m", memory: "480Mi", window: "30s" }],
+          nodes: [],
+        },
+      });
+    });
+    await page.route("**/api/admin/kubernetes/crashes**", (route) =>
+      route.fulfill({
+        json: {
+          items: [
+            {
+              id: "crash-oom-1",
+              sequence: 1,
+              cluster: "default",
+              namespace: "shop",
+              pod: "checkout-7d9f8c-x2k4q",
+              pod_uid: "pod-x2k4q",
+              root_uid: "deploy-checkout",
+              root_kind: "Deployment",
+              root_name: "checkout",
+              container: "api",
+              type: "termination",
+              termination_slot: "previous",
+              exit_code: 137,
+              reason: "OOMKilled",
+              restart_count: 6,
+              at: iso(8),
+              time_source: "finished_at",
+              observed_at: iso(8),
+            },
+          ],
+          since: iso(1440),
+          until: iso(0),
+          started_at: iso(120),
+          gaps: [{ from: iso(90), to: iso(85) }],
+          capture: { mode: "continuous", behind: false, last_cycle_at: iso(1) },
+          coverage: { Pod: { from: iso(120), to: iso(0) } },
+          sync: { state: "ready", age_s: 1, partial: false },
+        },
+      }),
+    );
+    await page.route("**/api/admin/kubernetes/changes**", (route) =>
+      route.fulfill({
+        json: {
+          items: [
+            {
+              id: "chg-image-42",
+              cluster: "default",
+              kind: "Pod",
+              namespace: "shop",
+              name: "checkout-7d9f8c-x2k4q",
+              uid: "pod-x2k4q",
+              type: "image_changed",
+              at: iso(12),
+              fields: [{ path: "image", from: "checkout:v41", to: "checkout:v42" }],
+            },
+          ],
+          gaps: [],
+          sync: { state: "ready", age_s: 1, partial: false },
+        },
+      }),
+    );
+    await page.route("**/api/admin/kubernetes/issues**", (route) =>
+      route.fulfill({
+        json: {
+          items: [
+            {
+              root: { kind: "Pod", namespace: "shop", name: "checkout-7d9f8c-x2k4q", uid: "pod-x2k4q" },
+              rule: "pod.crash_loop",
+              severity: "critical",
+              count: 1,
+              of: 1,
+              broken: true,
+              broke_at: iso(9),
+              history: "complete",
+            },
+          ],
+          totals: { critical: 1, warning: 0 },
+          broken: { total: 1, by_severity: { critical: 1 } },
+          truncated: false,
+          sync: { state: "ready", age_s: 1, partial: false },
+        },
+      }),
+    );
+    await page.route("**/api/admin/kubernetes/resources/core~v1~pods/checkout-7d9f8c-x2k4q/describe**", (route) =>
+      route.fulfill({
+        json: {
+          resource: {
+            resource_id: "core~v1~pods",
+            api_version: "v1",
+            kind: "Pod",
+            namespace: "shop",
+            name: "checkout-7d9f8c-x2k4q",
+            uid: "pod-x2k4q",
+            created_at: iso(180),
+            owners: [{ api_version: "apps/v1", kind: "ReplicaSet", namespace: "shop", name: "checkout-7d9f8c", uid: "rs-7d9f8c" }],
+            conditions: [
+              { type: "Ready", status: "True", reason: "ContainersReady", last_transition_at: iso(134) },
+              { type: "Initialized", status: "True", reason: "PodCompleted", last_transition_at: "0001-01-01T00:00:00Z" },
+            ],
+            summary: {
+              phase: "Running",
+              node: "node-a",
+              pod_ip: "10.42.1.17",
+              qos_class: "Burstable",
+              restart_count: 6,
+              main_container: "api",
+              containers: [
+                { name: "api", image: "checkout:v42", requests: { cpu: "500m", memory: "256Mi" }, limits: { cpu: "1000m", memory: "512Mi" } },
+              ],
+              log_containers: [
+                { name: "api", type: "regular" },
+                { name: "istio-proxy", type: "regular" },
+                { name: "migrate", type: "init" },
+                { name: "certs", type: "init" },
+                { name: "debug", type: "ephemeral" },
+              ],
+              log_container_states: [
+                {
+                  name: "api",
+                  ready: true,
+                  running: true,
+                  started_at: iso(134),
+                  restart_count: 6,
+                  last_terminated_reason: "OOMKilled",
+                  last_terminated_exit_code: 137,
+                  last_terminated_at: iso(8),
+                },
+                { name: "istio-proxy", ready: true, running: true, started_at: iso(180), restart_count: 0 },
+                { name: "migrate", init: true, ready: true, running: false, restart_count: 0, last_terminated_at: "0001-01-01T00:00:00Z" },
+                { name: "certs", init: true, ready: true, running: false, restart_count: 0 },
+                { name: "debug", ready: true, running: true, restart_count: 0 },
+              ],
+              config_maps: ["checkout-cfg"],
+              secrets: ["checkout-secret"],
+              env: [{ name: "DB_PASSWORD", value: "raw-secret-never-shown" }],
+            },
+          },
+          related_resources: [
+            { kind: "ReplicaSet", namespace: "shop", name: "checkout-7d9f8c", uid: "rs-7d9f8c" },
+            { kind: "Service", namespace: "shop", name: "checkout" },
+            { kind: "ConfigMap", namespace: "shop", name: "checkout-cfg" },
+            { kind: "Secret", namespace: "shop", name: "checkout-secret" },
+          ],
+          events: [
+            {
+              resource_id: "core~v1~events",
+              kind: "Event",
+              namespace: "shop",
+              name: "checkout-backoff",
+              uid: "evt-1",
+              summary: {
+                type: "Warning",
+                reason: "BackOff",
+                count: 9,
+                message: "Back-off restarting failed container api",
+                first_timestamp: iso(40),
+                last_timestamp: iso(3),
+                source_component: "kubelet",
+                source_host: "node-a",
+              },
+            },
+            {
+              resource_id: "core~v1~events",
+              kind: "Event",
+              namespace: "shop",
+              name: "checkout-pulled",
+              uid: "evt-2",
+              summary: {
+                type: "Normal",
+                reason: "Pulled",
+                count: 4,
+                message: "Container image checkout:v42 already present on node",
+                first_timestamp: iso(50),
+                last_timestamp: iso(10),
+                source_component: "kubelet",
+                source_host: "node-a",
+              },
+            },
+          ],
+        },
+      }),
+    );
+    await page.route("**/api/admin/kubernetes/workloads/Pod/checkout-7d9f8c-x2k4q**", (route) =>
+      route.fulfill({
+        json: {
+          uid: "pod-x2k4q",
+          resource_id: "core~v1~pods",
+          kind: "Pod",
+          namespace: "shop",
+          name: "checkout-7d9f8c-x2k4q",
+          containers: [
+            { name: "api", image: "checkout:v42", requests: { cpu: "500m", memory: "256Mi" }, limits: { cpu: "1000m", memory: "512Mi" } },
+          ],
+          pods: [
+            { name: "checkout-7d9f8c-x2k4q", uid: "pod-x2k4q", phase: "Running", node: "node-a", restart_count: 6, started_at: iso(134), created_at: "0001-01-01T00:00:00Z" },
+          ],
+          nodes: ["node-a"],
+          usage: [{ kind: "Pod", namespace: "shop", name: "checkout-7d9f8c-x2k4q", cpu: "820m", memory: "480Mi" }],
+          truncated: false,
+        },
+      }),
+    );
+    await page.route("**/api/admin/kubernetes/graph/neighborhood**", (route) => {
+      const url = new URL(route.request().url());
+      if (url.searchParams.get("kind") === "Deployment") {
+        return route.fulfill({
+          json: {
+            nodes: [
+              { id: "hpa-checkout", kind: "HorizontalPodAutoscaler", namespace: "shop", name: "checkout-hpa", health: "healthy" },
+              { id: "deploy-checkout", kind: "Deployment", namespace: "shop", name: "checkout", health: "degraded" },
+              { id: "rs-7d9f8c", kind: "ReplicaSet", namespace: "shop", name: "checkout-7d9f8c", health: "healthy" },
+              { id: "pod-x2k4q", kind: "Pod", namespace: "shop", name: "checkout-7d9f8c-x2k4q", health: "degraded" },
+              { id: "svc-checkout", kind: "Service", namespace: "shop", name: "checkout", health: "healthy" },
+            ],
+            edges: [
+              { from: "hpa-checkout", to: "deploy-checkout", type: "scales" },
+              { from: "deploy-checkout", to: "rs-7d9f8c", type: "manages" },
+              { from: "rs-7d9f8c", to: "pod-x2k4q", type: "manages" },
+              { from: "svc-checkout", to: "pod-x2k4q", type: "exposes" },
+            ],
+            omitted: {},
+            sync: { state: "ready", age_s: 1, partial: false },
+          },
+        });
+      }
+      return route.fulfill({
+        json: {
+          nodes: [
+            { id: "deploy-checkout", kind: "Deployment", namespace: "shop", name: "checkout", health: "degraded" },
+            { id: "rs-7d9f8c", kind: "ReplicaSet", namespace: "shop", name: "checkout-7d9f8c", health: "healthy" },
+            { id: "pod-x2k4q", kind: "Pod", namespace: "shop", name: "checkout-7d9f8c-x2k4q", health: "degraded" },
+            { id: "svc-checkout", kind: "Service", namespace: "shop", name: "checkout", health: "healthy" },
+            { id: "cm-checkout", kind: "ConfigMap", namespace: "shop", name: "checkout-cfg", health: "healthy" },
+            { id: "sec-checkout", kind: "Secret", namespace: "shop", name: "checkout-secret", health: "healthy" },
+            { id: "node-a", kind: "Node", name: "node-a", health: "healthy" },
+          ],
+          edges: [
+            { from: "deploy-checkout", to: "rs-7d9f8c", type: "manages" },
+            { from: "rs-7d9f8c", to: "pod-x2k4q", type: "manages" },
+            { from: "svc-checkout", to: "pod-x2k4q", type: "exposes" },
+            { from: "pod-x2k4q", to: "cm-checkout", type: "uses" },
+            { from: "pod-x2k4q", to: "sec-checkout", type: "uses" },
+            { from: "pod-x2k4q", to: "node-a", type: "runs_on" },
+          ],
+          omitted: {},
+          sync: { state: "ready", age_s: 1, partial: false },
+        },
+      });
+    });
+    await page.route("**/api/admin/kubernetes/pods/shop/checkout-7d9f8c-x2k4q/logs/stream**", (route) => {
+      const url = new URL(route.request().url());
+      if (url.searchParams.get("previous") === "true") {
+        return route.fulfill({
+          contentType: "text/event-stream",
+          body: [
+            `event: line\ndata: ${JSON.stringify({ text: "ERROR out of memory: cannot allocate 64 MiB", container: "api", timestamp: iso(9), sequence: 1, ordinal: 1 })}\n\n`,
+            `event: end\ndata: {"reason":"complete"}\n\n`,
+          ].join(""),
+        });
+      }
+      podStreamReadCount++;
+      if (podStreamReadCount === 1) {
+        // First read rotates quietly on limit with cursor-rot-1
+        return route.fulfill({
+          contentType: "text/event-stream",
+          body: [
+            `event: line\ndata: ${JSON.stringify({ text: "INFO GET /cart 200 18 ms", container: "api", timestamp: iso(2), sequence: 1, ordinal: 1, cursor: "cursor-rot-1" })}\n\n`,
+            `event: limit\ndata: ${JSON.stringify({ reason: "duration", cursor: "cursor-rot-1" })}\n\n`,
+          ].join(""),
+        });
+      }
+      return route.fulfill({
+        contentType: "text/event-stream",
+        body: [
+          `event: line\ndata: ${JSON.stringify({ text: "WARN slow query orders.find 812 ms", container: "api", timestamp: iso(1), sequence: 2, ordinal: 2, cursor: "cursor-rot-2", replay_uncertain: true })}\n\n`,
+          `event: line\ndata: ${JSON.stringify({ text: "ERROR payment client timeout after 5 s (ledger)", container: "api", timestamp: iso(0), sequence: 3, ordinal: 3, cursor: "cursor-rot-3" })}\n\n`,
+          `event: heartbeat\ndata: {"cursor":"cursor-rot-3"}\n\n`,
+          `event: end\ndata: {"reason":"complete","cursor":"cursor-rot-3"}\n\n`,
+        ].join(""),
+      });
+    });
+
+    // 25-Pod Deployment fixture for over-limit dropdown and focused Pod capacity preservation
+    const overLimitPods = Array.from({ length: 25 }, (_, i) => ({
+      uid: `pod-uid-${i}`,
+      name: `checkout-pod-${String(i).padStart(2, "0")}`,
+      containers: ["api", "istio-proxy"],
+      init_containers: ["migrate"],
+      main_container: "api",
+      admitted: i < 20,
+      ...(i >= 20 ? { reason: "source_limit" } : {}),
+      all_pods_admitted: i < 20,
+      ...(i >= 20 ? { all_pods_reason: "source_limit" } : {}),
+    }));
+    await page.route("**/api/admin/kubernetes/resources/apps~v1~deployments/checkout/describe**", (route) =>
+      route.fulfill({
+        json: {
+          resource: {
+            resource_id: "apps~v1~deployments",
+            api_version: "apps/v1",
+            kind: "Deployment",
+            namespace: "shop",
+            name: "checkout",
+            uid: "deploy-checkout",
+            created_at: "0001-01-01T00:00:00Z",
+            conditions: [{ type: "Available", status: "True", reason: "MinimumReplicasAvailable", last_transition_at: "0001-01-01T00:00:00Z" }],
+            summary: { ready_replicas: 3, desired_replicas: 4, containers: [{ name: "api", image: "checkout:v42" }] },
+          },
+          related_resources: [{ kind: "ReplicaSet", namespace: "shop", name: "checkout-7d9f8c", uid: "rs-7d9f8c" }],
+          events: [],
+        },
+      }),
+    );
+    await page.route("**/api/admin/kubernetes/workloads/Deployment/checkout**", (route) => {
+      const url = new URL(route.request().url());
+      if (url.pathname.endsWith("/logs/stream")) {
+        workloadStreamRequests.push(url);
+        const focusedUID = url.searchParams.get("pod_uid");
+        const isPrevious = url.searchParams.get("previous") === "true";
+        const isAllContainers = url.searchParams.get("container") === "*";
+        const podsPayload = overLimitPods.map((p, idx) => ({
+          ...p,
+          admitted: focusedUID ? p.uid === focusedUID : idx < 20,
+          reason: focusedUID ? (p.uid === focusedUID ? "" : "not_selected") : idx >= 20 ? "source_limit" : "",
+        }));
+        if (isPrevious) {
+          return route.fulfill({
+            contentType: "text/event-stream",
+            body: [
+              `event: sources\ndata: ${JSON.stringify({ workload_uid: "deploy-checkout", pods: podsPayload, truncated: false })}\n\n`,
+              `event: line\ndata: ${JSON.stringify({ workload_uid: "deploy-checkout", pod_uid: "pod-uid-0", pod: "checkout-pod-00", namespace: "shop", container: "api", incarnation: "1", source_id: "src-0", text: "previous crash panic: nil pointer", timestamp: iso(5), sequence: 1, ordinal: 1 })}\n\n`,
+              `event: end\ndata: {"reason":"complete"}\n\n`,
+            ].join(""),
+          });
+        }
+        return route.fulfill({
+          contentType: "text/event-stream",
+          body: [
+            `event: sources\ndata: ${JSON.stringify({ workload_uid: "deploy-checkout", pods: podsPayload, truncated: false })}\n\n`,
+            `event: line\ndata: ${JSON.stringify({ workload_uid: "deploy-checkout", pod_uid: "pod-uid-0", pod: "checkout-pod-00", namespace: "shop", container: "api", incarnation: "1", source_id: "src-0", text: "GET /cart 200 18 ms", timestamp: iso(2), sequence: 1, ordinal: 1, cursor: "wl-cur-1" })}\n\n`,
+            ...(focusedUID
+              ? [`event: line\ndata: ${JSON.stringify({ workload_uid: "deploy-checkout", pod_uid: focusedUID, pod: podsPayload.find((p) => p.uid === focusedUID)?.name ?? "checkout-pod-24", namespace: "shop", container: "api", incarnation: "1", source_id: "src-focus", text: "focused pod exclusive line", timestamp: iso(1), sequence: 2, ordinal: 2, cursor: "wl-cur-2" })}\n\n`]
+              : [
+                  `event: line\ndata: ${JSON.stringify({ workload_uid: "deploy-checkout", pod_uid: "pod-uid-1", pod: "checkout-pod-01", namespace: "shop", container: isAllContainers ? "istio-proxy" : "api", incarnation: "1", source_id: "src-1", text: "POST /checkout 201 311 ms", timestamp: iso(1), sequence: 2, ordinal: 2, cursor: "wl-cur-2" })}\n\n`,
+                  `event: source_status\ndata: ${JSON.stringify({ workload_uid: "deploy-checkout", pod_uid: "pod-uid-2", pod: "checkout-pod-02", namespace: "shop", container: "api", source_id: "src-2", code: "forbidden", message: "forbidden" })}\n\n`,
+                  `event: line\ndata: ${JSON.stringify({ workload_uid: "deploy-checkout", pod_uid: "pod-uid-0", pod: "checkout-pod-00", namespace: "shop", container: "api", incarnation: "1", source_id: "src-0", text: "GET /checkout/quote 200 42 ms", timestamp: iso(0), sequence: 3, ordinal: 3, cursor: "wl-cur-3", replay_uncertain: true })}\n\n`,
+                ]),
+            `event: heartbeat\ndata: {"cursor":"wl-cur-3"}\n\n`,
+            `event: end\ndata: {"reason":"complete","cursor":"wl-cur-3"}\n\n`,
+          ].join(""),
+        });
+      }
+      return route.fulfill({
+        json: {
+          uid: "deploy-checkout",
+          resource_id: "apps~v1~deployments",
+          kind: "Deployment",
+          namespace: "shop",
+          name: "checkout",
+          desired: 4,
+          ready: 3,
+          available: 3,
+          containers: [{ name: "api", image: "checkout:v42", requests: { cpu: "250m", memory: "256Mi" }, limits: { cpu: "500m", memory: "512Mi" } }],
+          pods: [
+            { name: "checkout-7d9f8c-x2k4q", uid: "pod-x2k4q", phase: "Running", node: "node-a", restart_count: 6, started_at: iso(134), created_at: "0001-01-01T00:00:00Z" },
+            { name: "checkout-8b6c9d-a6v2n", uid: "pod-a6v2n", phase: "Running", node: "node-b", restart_count: 0, started_at: iso(90), created_at: "0001-01-01T00:00:00Z" },
+          ],
+          nodes: ["node-a", "node-b"],
+          truncated: false,
+        },
+      });
+    });
+
+    // 1. Open Pod drawer via legacy tab=diagnosis -> normalizes to Overview
+    await page.goto("/agent/kubernetes?r=core~v1~pods/shop/checkout-7d9f8c-x2k4q&tab=diagnosis");
+    const detail = page.getByRole("dialog", { name: "Details panel" });
+    await expect(detail).toBeVisible();
+    await expect(page).not.toHaveURL(/tab=diagnosis/);
+    const tabs = detail.getByRole("tablist", { name: "Resource detail views" });
+    await expect(tabs.getByRole("tab")).toHaveText(["Overview", "Logs", "Events", "YAML", "Related", "Timeline"]);
+    await expect(tabs.getByRole("tab", { name: "Overview", exact: true })).toHaveAttribute("aria-selected", "true");
+
+    // Verify CPU (>75% amber) and Memory (>90% critical red) thresholds, Restarts (6, OOMKilled), Uptime (2h 14m)
+    const cpuTile = detail.getByLabel("CPU metric tile", { exact: true });
+    const memTile = detail.getByLabel("Memory metric tile", { exact: true });
+    await expect(cpuTile).toContainText("820m");
+    await expect(cpuTile).toContainText("82%");
+    await expect(cpuTile.locator("p.text-sev-warning")).toBeVisible();
+    await expect(memTile).toContainText("480 MiB");
+    await expect(memTile).toContainText("94%");
+    await expect(memTile.locator("p.text-sev-critical")).toBeVisible();
+    await expect(detail.getByLabel("24 hour crash ticks").getByRole("button")).toHaveCount(1);
+    await expect(detail).toContainText("2h 14m");
+
+    // Verify Details & Conditions zero-time protection (Initialized has 0001-01-01T00:00:00Z -> no 1/1/1)
+    await expect(detail).toContainText("10.42.1.17");
+    await expect(detail).toContainText("Burstable");
+    await expect(detail).not.toContainText("739910d");
+    await expect(detail).not.toContainText("1/1/1");
+    await expect(detail).toContainText("Last state api: OOMKilled exit 137");
+
+    // Verify compact Pod container chips (+1 button for 5th container) and quiet rotation + neutral reconnect divider
+    const containerGroup = detail.getByRole("group", { name: "Log containers", exact: true });
+    await expect(containerGroup.getByRole("button", { name: "+1", exact: true })).toBeVisible();
+    await containerGroup.getByRole("button", { name: "+1", exact: true }).click();
+    await expect(containerGroup.getByRole("button", { name: "debug", exact: true })).toBeVisible();
+    const podLogOutput = detail.getByLabel("Pod log output");
+    await expect(podLogOutput).toContainText("GET /cart 200 18 ms");
+    await expect(podLogOutput).toContainText("resumed after reconnect at");
+    await expect(podLogOutput).toContainText("payment client timeout after 5 s (ledger)");
+    await expect(detail.getByRole("alert")).toHaveCount(0);
+    await captureBreakState(page, "k14-fixture-pod-overview-desktop-dark.png", "dark");
+
+    // Mobile 390x844 Pod Overview: verify 3x2 non-overflowing tab grid and visible container chips outside More
+    await page.setViewportSize({ width: 390, height: 844 });
+    await tabs.scrollIntoViewIfNeeded();
+    const mobileTabOverflow = await tabs.evaluate((el) => el.scrollWidth > el.clientWidth);
+    expect(mobileTabOverflow).toBe(false);
+    await expect(tabs.getByRole("tab", { name: "Timeline", exact: true })).toBeInViewport({ ratio: 1 });
+    await containerGroup.scrollIntoViewIfNeeded();
+    await expect(containerGroup).toBeVisible();
+    await tabs.scrollIntoViewIfNeeded();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    await captureBreakState(page, "k14-fixture-pod-overview-mobile-dark.png", "dark");
+    await page.setViewportSize({ width: 1440, height: 1000 });
+
+    // Switch to Logs tab via "Open full logs →": verify shared session (no extra stream read)
+    const readsBeforeFullLogs = podStreamReadCount;
+    await detail.getByRole("button", { name: "Open full logs", exact: true }).click();
+    await expect(tabs.getByRole("tab", { name: "Logs", exact: true })).toHaveAttribute("aria-selected", "true");
+    expect(podStreamReadCount).toBe(readsBeforeFullLogs);
+    await expect(podLogOutput).toContainText("GET /cart 200 18 ms");
+    await captureBreakState(page, "k14-fixture-pod-logs-desktop-dark.png", "dark");
+
+    // Events tab: occurrence counts (All 13, Warnings 9, Normal 4), histogram, reason groups, source component/host
+    await tabs.getByRole("tab", { name: "Events", exact: true }).click();
+    const eventsRegion = detail.getByRole("region", { name: "Object-scoped events", exact: true });
+    await expect(eventsRegion.getByRole("button", { name: "All 13", exact: true })).toBeVisible();
+    await expect(eventsRegion.getByRole("button", { name: "Warnings 9", exact: true })).toBeVisible();
+    await expect(eventsRegion.getByRole("button", { name: "Normal 4", exact: true })).toBeVisible();
+    await expect(eventsRegion.getByRole("img", { name: "Event histogram: warnings red, normal gray", exact: true })).toBeVisible();
+    await expect(eventsRegion).toContainText("kubelet node-a");
+    await captureBreakState(page, "k14-fixture-pod-events-desktop-dark.png", "dark");
+
+    // YAML tab: Projected, read-only badge, Outline, Fold all / Unfold all, Find in YAML unfolding ancestor, redaction, zero-time stripped
+    await tabs.getByRole("tab", { name: "YAML", exact: true }).click();
+    const yamlRegion = detail.getByRole("region", { name: "Projected YAML", exact: true });
+    await expect(yamlRegion.getByText("Projected, read-only", { exact: true })).toBeVisible();
+    await yamlRegion.getByRole("button", { name: "Unfold all", exact: true }).click();
+    await expect(yamlRegion).toContainText("‹redacted›");
+    await expect(yamlRegion).not.toContainText("raw-secret-never-shown");
+    await expect(yamlRegion).not.toContainText("0001-01-01T00:00:00Z");
+    await expect(yamlRegion.getByRole("navigation", { name: "YAML outline", exact: true })).toContainText("metadata");
+    await expect(yamlRegion.getByRole("navigation", { name: "YAML outline", exact: true })).toContainText("spec");
+    await yamlRegion.getByRole("button", { name: "Fold all", exact: true }).click();
+    await expect(yamlRegion).toContainText(/▸ .+ \(\d+ lines\)/);
+    await yamlRegion.getByLabel("Find in YAML", { exact: true }).fill("10.42.1.17");
+    await yamlRegion.getByRole("button", { name: "Next match", exact: true }).click();
+    await expect(yamlRegion).toContainText("10.42.1.17");
+    await yamlRegion.getByRole("button", { name: "Unfold all", exact: true }).click();
+    await captureBreakState(page, "k14-fixture-pod-yaml-desktop-dark.png", "dark");
+
+    // Timeline tab: 1h/6h/24h, lane, field diff tokens (checkout:v41 → checkout:v42), crash item -> View logs before crash
+    await tabs.getByRole("tab", { name: "Timeline", exact: true }).click();
+    const timelineRegion = detail.getByRole("region", { name: "Resource change history", exact: true });
+    await expect(timelineRegion.getByLabel("Resource timeline lane", { exact: true })).toBeVisible();
+    await expect(timelineRegion).toContainText("checkout:v41");
+    await expect(timelineRegion).toContainText("checkout:v42");
+    await expect(timelineRegion).toContainText("Crash history starts");
+    await expect(timelineRegion).toContainText("Partial history; capture gaps or bounded results may omit events in this range.");
+    await captureBreakState(page, "k14-fixture-pod-timeline-desktop-dark.png", "dark");
+
+    await timelineRegion.getByRole("button", { name: "View logs before crash", exact: true }).click();
+    await expect(tabs.getByRole("tab", { name: "Logs", exact: true })).toHaveAttribute("aria-selected", "true");
+    await expect(detail.getByLabel("Previous container logs")).toHaveAttribute("aria-pressed", "true");
+    await expect(podLogOutput).toContainText("out of memory: cannot allocate 64 MiB");
+
+    // Related tab: owner chain, Secret "content not shown", and Open navigation to Deployment checkout
+    await tabs.getByRole("tab", { name: "Related", exact: true }).click();
+    const relatedRegion = detail.getByRole("region", { name: "Related resources", exact: true });
+    await expect(relatedRegion.getByLabel("Relationship map", { exact: true })).toContainText("DEPLOYMENT");
+    await expect(relatedRegion.getByLabel("Relationship map", { exact: true })).toContainText("REPLICASET");
+    await expect(relatedRegion).toContainText("content not shown");
+    await captureBreakState(page, "k14-fixture-pod-related-desktop-dark.png", "dark");
+
+    // Navigate to Deployment checkout via Related -> Map button
+    await relatedRegion.getByLabel("Relationship map", { exact: true }).getByRole("button", { name: "Open Deployment checkout", exact: true }).click();
+    await expect(detail.getByRole("heading", { name: "Deployment shop/checkout", exact: true })).toBeVisible();
+
+    // Verify Deployment Overview: partial usage history ("Available samples · 1/2 tracked Pods", no fabricated 100%/0%), muted Unavailable Memory when incomplete
+    await expect(detail.getByLabel("CPU metric tile", { exact: true })).toContainText("Available samples · 1/2 tracked Pods");
+    await expect(detail).not.toContainText("739910d");
+    await expect(detail).not.toContainText("1/1/1");
+
+    // Verify Deployment Related tab classifiesReplicaSet/Pod under "Owns" and HPA under "Selected by"
+    await tabs.getByRole("tab", { name: "Related", exact: true }).click();
+    await expect(relatedRegion.getByRole("heading", { name: "Owns", exact: true })).toBeVisible();
+    await expect(relatedRegion.getByRole("heading", { name: "Selected by", exact: true })).toBeVisible();
+
+    // Verify Deployment Logs tab: 25-Pod over-limit dropdown ("All pods (first 20)") preserved when focusing pod-uid-24
+    await tabs.getByRole("tab", { name: "Logs", exact: true }).click();
+    const wlOutput = detail.getByLabel("Workload log output");
+    await expect(wlOutput).toContainText("checkout-pod-00");
+    await expect(wlOutput).toContainText("logs not available: forbidden");
+    await expect(wlOutput).toContainText("reconnected at");
+    const podSelect = detail.getByLabel("Log pod", { exact: true });
+    await expect(podSelect.locator("option").first()).toHaveText("All pods (first 20)");
+    await expect(podSelect.locator('option[value="pod-uid-24"]')).toHaveText("checkout-pod-24 (not in all pods)");
+    await captureBreakState(page, "k14-fixture-deployment-logs-desktop-dark.png", "dark");
+
+    // Select extra Pod #24 and verify "All pods (first 20)" and "(not in all pods)" remain intact!
+    await podSelect.selectOption("pod-uid-24");
+    await expect(wlOutput).toContainText("focused pod exclusive line");
+    await expect(podSelect.locator("option").first()).toHaveText("All pods (first 20)");
+    await expect(podSelect.locator('option[value="pod-uid-24"]')).toHaveText("checkout-pod-24 (not in all pods)");
+    expect(errors).toEqual([]);
+  });
+
+
+  test("captures and verifies all 12 K14 SVG-comparable frames plus CrashJournal R1 and Agent learning bottom disabled", async ({ page, context }, testInfo) => {
+    test.setTimeout(180_000);
+    await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+    page.on("pageerror", (error) => pageErrors.push(error.message));
+    page.on("console", (msg) => {
+      if (msg.type() === "error" && !msg.text().includes("404 (Not Found)")) consoleErrors.push(msg.text());
+    });
+
+    const nowMs = Date.now();
+    const iso = (offsetMinutes: number) => new Date(nowMs - offsetMinutes * 60_000).toISOString();
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.emulateMedia({ colorScheme: "dark" });
+    await page.addInitScript(() => localStorage.setItem("versus.theme", "dark"));
+
+    // Authenticate properly via openApp so the browser context holds a valid gateway session cookie and never triggers 401 Session expired.
+    await openApp(page, "/now");
+    await expect(page.getByRole("dialog", { name: "Session expired" })).toHaveCount(0);
+    await page.route("**/api/agent/baselines**", (route) => route.fulfill({ json: { baselines: [] } }));
+    consoleErrors.length = 0;
+    page.on("response", (res) => {
+      if (res.status() >= 400 && !res.url().includes("/enterprise/api/sso/deployment")) {
+        consoleErrors.push(`HTTP ${res.status()} ${res.url()}`);
+      }
+    });
+
+    const podsPayload = [
+      { uid: "p1", name: "checkout-7d9f8c-x2k4q", containers: ["api", "istio-proxy"], init_containers: ["migrate"], main_container: "api", admitted: true },
+      { uid: "p2", name: "checkout-7d9f8c-p9m1z", containers: ["api", "istio-proxy"], init_containers: ["migrate"], main_container: "api", admitted: true },
+      { uid: "p3", name: "checkout-8b6c9d-a6v2n", containers: ["api", "istio-proxy"], init_containers: ["migrate"], main_container: "api", admitted: true },
+      { uid: "p4", name: "checkout-8b6c9d-b8r3s", containers: ["api", "istio-proxy"], init_containers: ["migrate"], main_container: "api", admitted: true },
+    ];
+    const stsPods = ["ledger-0", "ledger-1", "ledger-2"].map((name, i) => ({
+      uid: `sts-${i}`, name, containers: ["api"], init_containers: [], main_container: "api", admitted: true,
+    }));
+
+    await page.route("**/api/admin/kubernetes/**", (route) => {
+      const url = new URL(route.request().url());
+      const pathname = url.pathname;
+      if (pathname === "/api/admin/kubernetes/clusters") {
+        return route.fulfill({ json: { multiple: false, clusters: [{ id: "default", provider: "generic", health: "healthy", nodes: 2, ready_nodes: 2, pods: 6, running_pods: 6, warnings: 2 }] } });
+      }
+      if (pathname === "/api/admin/kubernetes/stream") {
+        return route.fulfill({ contentType: "text/event-stream", body: `event: sync\ndata: ${JSON.stringify({ state: "ready", age_s: 1, partial: false })}\n\nevent: heartbeat\ndata: {}\n\n` });
+      }
+      if (pathname === "/api/admin/kubernetes/overview") {
+        return route.fulfill({ json: { connector: "kubernetes", cluster_id: "default", observed_at: iso(0), nodes: 2, ready_nodes: 2, pods: 6, running_pods: 6, namespaces: 2, active_namespaces: 2, workloads: 3, warnings: 2, truncated: false } });
+      }
+      if (pathname === "/api/admin/kubernetes/usage-history") {
+        return route.fulfill({
+          json: {
+            observed_at: iso(0), source: "capture", availability: "available", live_since: iso(60), retention_seconds: 21600,
+            samples: [
+              { timestamp: iso(50), cpu_milli: 320, memory_bytes: 280 * 1024 * 1024 },
+              { timestamp: iso(35), cpu_milli: 360, memory_bytes: 320 * 1024 * 1024 },
+              { timestamp: iso(20), cpu_milli: 390, memory_bytes: 360 * 1024 * 1024 },
+              { timestamp: iso(10), cpu_milli: 450, memory_bytes: 490 * 1024 * 1024 },
+              { timestamp: iso(5), cpu_milli: 380, memory_bytes: 350 * 1024 * 1024 },
+              { timestamp: iso(1), cpu_milli: 412, memory_bytes: 389 * 1024 * 1024 },
+            ],
+          },
+        });
+      }
+      if (pathname === "/api/admin/kubernetes/usage") {
+        return route.fulfill({ json: { observed_at: iso(0), availability: "available", fresh: true, truncated: false, pods: [{ kind: "Pod", namespace: "shop", name: "checkout-7d9f8c-x2k4q", cpu: "412m", memory: "389Mi", window: "30s" }], nodes: [] } });
+      }
+      if (pathname === "/api/admin/kubernetes/crashes") {
+        return route.fulfill({
+          json: {
+            items: [
+              { id: "c1", sequence: 1, cluster: "default", namespace: "shop", pod: "checkout-7d9f8c-x2k4q", pod_uid: "pod-x2k4q", root_uid: "deploy-checkout", root_kind: "Deployment", root_name: "checkout", container: "api", type: "termination", termination_slot: "previous", exit_code: 137, reason: "OOMKilled", restart_count: 6, at: iso(5), time_source: "finished_at", observed_at: iso(5) },
+              { id: "c2", sequence: 2, cluster: "default", namespace: "shop", pod: "checkout-7d9f8c-x2k4q", pod_uid: "pod-x2k4q", root_uid: "deploy-checkout", root_kind: "Deployment", root_name: "checkout", container: "api", type: "termination", termination_slot: "previous", exit_code: 137, reason: "OOMKilled", restart_count: 5, at: iso(134), time_source: "finished_at", observed_at: iso(134) },
+            ],
+            since: url.searchParams.get("since") || iso(1440),
+            until: url.searchParams.get("until") || iso(0),
+            retention_from: iso(1440),
+            retention_basis: "observed_at",
+            started_at: iso(170),
+            gaps: [],
+            capture_gaps: [],
+            limitations: ["polling_observations_only", "summary_caps_do_not_limit_journal", "unknown_termination_identity_is_ambiguous"],
+            sync: { state: "ready", age_s: 1, partial: false },
+            capture: { mode: "continuous", behind: false, last_cycle_at: iso(0) },
+            coverage: { Pod: { from: url.searchParams.get("since") || iso(1440), to: url.searchParams.get("until") || iso(0) } },
+          },
+        });
+      }
+      if (pathname === "/api/admin/kubernetes/changes") {
+        return route.fulfill({
+          json: {
+            items: [
+              { id: "chg-1", cluster: "default", kind: "Pod", namespace: "shop", name: "checkout-7d9f8c-x2k4q", uid: "pod-x2k4q", type: "image_changed", at: iso(12), fields: [{ path: "image", from: "checkout:v41", to: "checkout:v42" }] },
+              { id: "chg-2", cluster: "default", kind: "Pod", namespace: "shop", name: "checkout-7d9f8c-x2k4q", uid: "pod-x2k4q", type: "referenced_config_changed", at: iso(30), fields: [{ path: "checkout-cfg revision", from: "11", to: "12" }] },
+            ],
+            gaps: [],
+            sync: { state: "ready", age_s: 1, partial: false },
+          },
+        });
+      }
+      if (pathname === "/api/admin/kubernetes/issues") {
+        return route.fulfill({
+          json: {
+            items: [{ root: { kind: "Pod", namespace: "shop", name: "checkout-7d9f8c-x2k4q", uid: "pod-x2k4q" }, rule: "pod.crash_loop", severity: "critical", count: 1, of: 1, broken: true, broke_at: iso(6), history: "complete" }],
+            totals: { critical: 1, warning: 0 },
+            broken: { total: 1, by_severity: { critical: 1 } },
+            truncated: false,
+            sync: { state: "ready", age_s: 1, partial: false },
+          },
+        });
+      }
+      if (pathname === "/api/admin/kubernetes/break-logs") {
+        return route.fulfill({
+          json: {
+            window: { from: url.searchParams.get("since") || iso(15), to: url.searchParams.get("until") || iso(0) },
+            pods: [{ name: "checkout-7d9f8c-x2k4q", uid: "pod-x2k4q", short: "x2k4q", state: "running" }],
+            lines: [{ at: iso(5), pod: "checkout-7d9f8c-x2k4q", pod_uid: "pod-x2k4q", container: "api", init: false, slot: "previous", level: "error", text: "payment client timeout after 5 s (ledger)", source: "captured" }],
+            markers: [{ type: "break", at: iso(6), label: "Pod checkout-7d9f8c-x2k4q crash looping" }],
+            counts: { all: 1, errors: 1, warnings: 0 },
+            rate: [{ minute: iso(5), total: 1, errors: 1 }],
+            patterns: [{ template: "payment client timeout", level: "error", count: 1 }],
+            sources: [{ kind: "captured", name: "default", at: iso(5) }],
+            coverage: { state: "complete", reason: "", tip: false, gaps: [] },
+          },
+        });
+      }
+      if (pathname === "/api/admin/kubernetes/resources/core~v1~pods/checkout-7d9f8c-x2k4q/describe") {
+        return route.fulfill({
+          json: {
+            resource: {
+              resource_id: "core~v1~pods", api_version: "v1", kind: "Pod", namespace: "shop", name: "checkout-7d9f8c-x2k4q", uid: "pod-x2k4q", created_at: iso(4320),
+              owners: [{ api_version: "apps/v1", kind: "ReplicaSet", namespace: "shop", name: "checkout-7d9f8c", uid: "rs-7d9f8c" }],
+              conditions: [
+                { type: "Ready", status: "True", reason: "ContainersReady", last_transition_at: iso(5) },
+                { type: "ContainersReady", status: "True", reason: "ContainersReady", last_transition_at: iso(5) },
+                { type: "Initialized", status: "True", reason: "PodCompleted", last_transition_at: iso(4320) },
+                { type: "PodScheduled", status: "True", reason: "Scheduled", last_transition_at: iso(4320) },
+              ],
+              summary: {
+                phase: "Running", node: "node-a", pod_ip: "10.42.1.17", qos_class: "Burstable", restart_count: 6, main_container: "api",
+                containers: [{ name: "api", image: "checkout:v42", requests: { cpu: "500m", memory: "256Mi" }, limits: { cpu: "1000m", memory: "512Mi" } }],
+                log_containers: [{ name: "api", type: "regular" }, { name: "istio-proxy", type: "regular" }, { name: "migrate", type: "init" }],
+                log_container_states: [
+                  { name: "api", ready: true, running: true, started_at: iso(134), restart_count: 6, last_terminated_reason: "OOMKilled", last_terminated_exit_code: 137, last_terminated_at: iso(5) },
+                  { name: "istio-proxy", ready: true, running: true, started_at: iso(180), restart_count: 0 },
+                  { name: "migrate", init: true, ready: true, running: false, restart_count: 0 },
+                ],
+                config_maps: ["checkout-cfg"], secrets: ["checkout-db"],
+                env: [{ name: "LOG_LEVEL", value: "info" }, { name: "DB_PASSWORD", value: "secret" }, { name: "TRAILING_COLON", value: "prefix:" }],
+              },
+            },
+            related_resources: [
+              { kind: "ReplicaSet", namespace: "shop", name: "checkout-7d9f8c", uid: "rs-7d9f8c" },
+              { kind: "Service", namespace: "shop", name: "checkout" },
+              { kind: "ConfigMap", namespace: "shop", name: "checkout-cfg" },
+              { kind: "Secret", namespace: "shop", name: "checkout-db" },
+            ],
+            events: [
+              { resource_id: "core~v1~events", kind: "Event", namespace: "shop", name: "e1", uid: "e1", summary: { type: "Warning", reason: "BackOff", count: 12, message: "Back-off restarting failed container api", first_timestamp: iso(40), last_timestamp: iso(1), source_component: "kubelet", source_host: "node-a" } },
+              { resource_id: "core~v1~events", kind: "Event", namespace: "shop", name: "e2", uid: "e2", summary: { type: "Warning", reason: "OOMKilling", count: 6, message: "Container api was stopped for going over its 512 MiB memory limit", first_timestamp: iso(134), last_timestamp: iso(5), source_component: "kubelet", source_host: "node-a" } },
+              { resource_id: "core~v1~events", kind: "Event", namespace: "shop", name: "e3", uid: "e3", summary: { type: "Warning", reason: "Unhealthy", count: 4, message: "Readiness probe failed: HTTP 503 on /healthz", first_timestamp: iso(8), last_timestamp: iso(5), source_component: "kubelet", source_host: "node-a" } },
+              { resource_id: "core~v1~events", kind: "Event", namespace: "shop", name: "e4", uid: "e4", summary: { type: "Normal", reason: "Pulled", count: 6, message: "Container image checkout:v42 already present on node", first_timestamp: iso(170), last_timestamp: iso(5), source_component: "kubelet", source_host: "node-a" } },
+              { resource_id: "core~v1~events", kind: "Event", namespace: "shop", name: "e5", uid: "e5", summary: { type: "Normal", reason: "Started", count: 7, message: "Started container api", first_timestamp: iso(170), last_timestamp: iso(5), source_component: "kubelet", source_host: "node-a" } },
+              { resource_id: "core~v1~events", kind: "Event", namespace: "shop", name: "e6", uid: "e6", summary: { type: "Normal", reason: "Scheduled", count: 1, message: "Assigned shop/checkout-7d9f8c-x2k4q to node-a", first_timestamp: iso(170), last_timestamp: iso(170), source_component: "default-scheduler", source_host: "" } },
+            ],
+          },
+        });
+      }
+      if (pathname === "/api/admin/kubernetes/workloads/Pod/checkout-7d9f8c-x2k4q") {
+        return route.fulfill({
+          json: {
+            uid: "pod-x2k4q", resource_id: "core~v1~pods", kind: "Pod", namespace: "shop", name: "checkout-7d9f8c-x2k4q",
+            containers: [{ name: "api", image: "checkout:v42", requests: { cpu: "500m", memory: "256Mi" }, limits: { cpu: "1000m", memory: "512Mi" } }],
+            pods: [{ name: "checkout-7d9f8c-x2k4q", uid: "pod-x2k4q", phase: "Running", node: "node-a", restart_count: 6, started_at: iso(134), created_at: iso(4320) }],
+            nodes: ["node-a"], usage: [{ kind: "Pod", namespace: "shop", name: "checkout-7d9f8c-x2k4q", cpu: "412m", memory: "389Mi" }], truncated: false,
+          },
+        });
+      }
+      if (pathname === "/api/admin/kubernetes/graph/neighborhood") {
+        return route.fulfill({
+          json: {
+            nodes: [
+              { id: "hpa-checkout", kind: "HorizontalPodAutoscaler", namespace: "shop", name: "checkout-hpa", health: "healthy" },
+              { id: "deploy-checkout", kind: "Deployment", namespace: "shop", name: "checkout", health: "degraded" },
+              { id: "rs-7d9f8c", kind: "ReplicaSet", namespace: "shop", name: "checkout-7d9f8c", health: "healthy" },
+              { id: "pod-x2k4q", kind: "Pod", namespace: "shop", name: "checkout-7d9f8c-x2k4q", health: "degraded" },
+              { id: "svc-checkout", kind: "Service", namespace: "shop", name: "checkout", health: "healthy" },
+              { id: "cm-checkout", kind: "ConfigMap", namespace: "shop", name: "checkout-cfg", health: "unknown" },
+              { id: "sec-checkout", kind: "Secret", namespace: "shop", name: "checkout-db", health: "unknown" },
+              { id: "node-a", kind: "Node", name: "node-a", health: "healthy" },
+            ],
+            edges: [
+              { from: "hpa-checkout", to: "deploy-checkout", type: "scales" },
+              { from: "deploy-checkout", to: "rs-7d9f8c", type: "manages" },
+              { from: "rs-7d9f8c", to: "pod-x2k4q", type: "manages" },
+              { from: "svc-checkout", to: "pod-x2k4q", type: "exposes" },
+              { from: "pod-x2k4q", to: "cm-checkout", type: "uses" },
+              { from: "pod-x2k4q", to: "sec-checkout", type: "uses" },
+              { from: "pod-x2k4q", to: "node-a", type: "runs_on" },
+            ],
+            omitted: {}, sync: { state: "ready", age_s: 1, partial: false },
+          },
+        });
+      }
+      if (pathname === "/api/admin/kubernetes/pods/shop/checkout-7d9f8c-x2k4q/logs/stream") {
+        return route.fulfill({
+          contentType: "text/event-stream",
+          body: [
+            `event: line\ndata: ${JSON.stringify({ text: "INFO GET /cart 200 18 ms", container: "api", timestamp: iso(0.2), sequence: 1, ordinal: 1, cursor: "c1" })}\n\n`,
+            `event: line\ndata: ${JSON.stringify({ text: "INFO GET /checkout/quote 200 42 ms", container: "api", timestamp: iso(0.18), sequence: 2, ordinal: 2, cursor: "c2" })}\n\n`,
+            `event: line\ndata: ${JSON.stringify({ text: "WARN slow query orders.find 812 ms", container: "api", timestamp: iso(0.15), sequence: 3, ordinal: 3, cursor: "c3" })}\n\n`,
+            `event: line\ndata: ${JSON.stringify({ text: "INFO GET /cart 200 16 ms", container: "api", timestamp: iso(0.12), sequence: 4, ordinal: 4, cursor: "c4", replay_uncertain: true })}\n\n`,
+            `event: line\ndata: ${JSON.stringify({ text: "ERROR payment client timeout after 5 s (ledger)", container: "api", timestamp: iso(0.08), sequence: 5, ordinal: 5, cursor: "c5" })}\n\n`,
+            `event: line\ndata: ${JSON.stringify({ text: "INFO retry 1 payment ok 230 ms", container: "api", timestamp: iso(0.05), sequence: 6, ordinal: 6, cursor: "c6" })}\n\n`,
+            `event: line\ndata: ${JSON.stringify({ text: "INFO POST /checkout 201 311 ms", container: "api", timestamp: iso(0.02), sequence: 7, ordinal: 7, cursor: "c7" })}\n\n`,
+            `event: line\ndata: ${JSON.stringify({ text: "INFO GET /cart 200 17 ms", container: "api", timestamp: iso(0), sequence: 8, ordinal: 8, cursor: "c8" })}\n\n`,
+            `event: heartbeat\ndata: {"cursor":"c8"}\n\n`,
+            `event: end\ndata: {"reason":"complete","cursor":"c8"}\n\n`,
+          ].join(""),
+        });
+      }
+      if (pathname === "/api/admin/kubernetes/resources/apps~v1~deployments/checkout/describe") {
+        return route.fulfill({
+          json: {
+            resource: {
+              resource_id: "apps~v1~deployments", api_version: "apps/v1", kind: "Deployment", namespace: "shop", name: "checkout", uid: "deploy-checkout", created_at: iso(4320),
+              conditions: [{ type: "Available", status: "True", reason: "MinimumReplicasAvailable", last_transition_at: iso(134) }],
+              summary: { ready_replicas: 3, desired_replicas: 4, main_container: "api", containers: [{ name: "api", image: "checkout:v42" }] },
+            },
+            related_resources: [], events: [],
+          },
+        });
+      }
+      if (pathname === "/api/admin/kubernetes/workloads/Deployment/checkout/logs/stream") {
+        return route.fulfill({
+          contentType: "text/event-stream",
+          body: [
+            `event: sources\ndata: ${JSON.stringify({ workload_uid: "deploy-checkout", pods: podsPayload, truncated: false })}\n\n`,
+            `event: line\ndata: ${JSON.stringify({ workload_uid: "deploy-checkout", pod_uid: "p1", pod: "checkout-7d9f8c-x2k4q", namespace: "shop", container: "api", incarnation: "1", source_id: "s1", text: "GET /cart 200 18 ms", timestamp: iso(0.2), sequence: 1, ordinal: 1, cursor: "wc1" })}\n\n`,
+            `event: line\ndata: ${JSON.stringify({ workload_uid: "deploy-checkout", pod_uid: "p3", pod: "checkout-8b6c9d-a6v2n", namespace: "shop", container: "api", incarnation: "1", source_id: "s3", text: "GET /checkout/quote 200 42 ms", timestamp: iso(0.18), sequence: 2, ordinal: 2, cursor: "wc2" })}\n\n`,
+            `event: line\ndata: ${JSON.stringify({ workload_uid: "deploy-checkout", pod_uid: "p4", pod: "checkout-8b6c9d-b8r3s", namespace: "shop", container: "api", incarnation: "1", source_id: "s4", text: "cache hit ratio 0.94", timestamp: iso(0.15), sequence: 3, ordinal: 3, cursor: "wc3" })}\n\n`,
+            `event: source_status\ndata: ${JSON.stringify({ workload_uid: "deploy-checkout", pod_uid: "p2", pod: "checkout-7d9f8c-p9m1z", namespace: "shop", container: "api", source_id: "s2", code: "forbidden", message: "forbidden" })}\n\n`,
+            `event: line\ndata: ${JSON.stringify({ workload_uid: "deploy-checkout", pod_uid: "p1", pod: "checkout-7d9f8c-x2k4q", namespace: "shop", container: "api", incarnation: "1", source_id: "s1", text: "GET /cart 200 17 ms", timestamp: iso(0.1), sequence: 4, ordinal: 4, cursor: "wc4", replay_uncertain: true })}\n\n`,
+            `event: heartbeat\ndata: {"cursor":"wc4"}\n\n`,
+            `event: end\ndata: {"reason":"complete","cursor":"wc4"}\n\n`,
+          ].join(""),
+        });
+      }
+      if (pathname === "/api/admin/kubernetes/workloads/Deployment/checkout") {
+        return route.fulfill({
+          json: {
+            uid: "deploy-checkout", resource_id: "apps~v1~deployments", kind: "Deployment", namespace: "shop", name: "checkout", desired: 4, ready: 3, available: 3,
+            containers: [{ name: "api", image: "checkout:v42", requests: { cpu: "250m", memory: "256Mi" }, limits: { cpu: "500m", memory: "512Mi" } }],
+            pods: podsPayload.map((p) => ({ name: p.name, uid: p.uid, phase: "Running", node: "node-a", restart_count: 1, started_at: iso(134), created_at: iso(4320) })),
+            nodes: ["node-a"], truncated: false,
+          },
+        });
+      }
+      if (pathname === "/api/admin/kubernetes/resources/apps~v1~statefulsets/ledger/describe") {
+        return route.fulfill({
+          json: {
+            resource: {
+              resource_id: "apps~v1~statefulsets", api_version: "apps/v1", kind: "StatefulSet", namespace: "shop", name: "ledger", uid: "sts-ledger", created_at: iso(4320),
+              conditions: [], summary: { ready_replicas: 3, desired_replicas: 3, main_container: "api", containers: [{ name: "api", image: "ledger:v1" }] },
+            },
+            related_resources: [], events: [],
+          },
+        });
+      }
+      if (pathname === "/api/admin/kubernetes/workloads/StatefulSet/ledger/logs/stream") {
+        return route.fulfill({
+          contentType: "text/event-stream",
+          body: [
+            `event: sources\ndata: ${JSON.stringify({ workload_uid: "sts-ledger", pods: stsPods, truncated: false })}\n\n`,
+            `event: line\ndata: ${JSON.stringify({ workload_uid: "sts-ledger", pod_uid: "sts-0", pod: "ledger-0", namespace: "shop", container: "api", incarnation: "1", source_id: "l0", text: "replaying wal segment 41", timestamp: iso(5), sequence: 1, ordinal: 1 })}\n\n`,
+            `event: line\ndata: ${JSON.stringify({ workload_uid: "sts-ledger", pod_uid: "sts-1", pod: "ledger-1", namespace: "shop", container: "api", incarnation: "1", source_id: "l1", text: "commit accepted 18 ms", timestamp: iso(4), sequence: 2, ordinal: 2 })}\n\n`,
+            `event: line\ndata: ${JSON.stringify({ workload_uid: "sts-ledger", pod_uid: "sts-2", pod: "ledger-2", namespace: "shop", container: "api", incarnation: "1", source_id: "l2", text: "replica caught up", timestamp: iso(3), sequence: 3, ordinal: 3 })}\n\n`,
+            `event: line\ndata: ${JSON.stringify({ workload_uid: "sts-ledger", pod_uid: "sts-1", pod: "ledger-1", namespace: "shop", container: "api", incarnation: "1", source_id: "l1", text: "out of memory: cannot allocate 64 MiB", timestamp: iso(2), sequence: 4, ordinal: 4 })}\n\n`,
+            `event: end\ndata: {"reason":"complete"}\n\n`,
+          ].join(""),
+        });
+      }
+      if (pathname === "/api/admin/kubernetes/workloads/StatefulSet/ledger") {
+        return route.fulfill({
+          json: {
+            uid: "sts-ledger", resource_id: "apps~v1~statefulsets", kind: "StatefulSet", namespace: "shop", name: "ledger", desired: 3, ready: 3, available: 3,
+            containers: [{ name: "api", image: "ledger:v1" }],
+            pods: stsPods.map((p) => ({ name: p.name, uid: p.uid, phase: "Running", node: "node-a", restart_count: 1, started_at: iso(134), created_at: iso(4320) })),
+            nodes: ["node-a"], truncated: false,
+          },
+        });
+      }
+      if (pathname === "/api/admin/kubernetes/agent-settings") {
+        return route.fulfill({
+          json: {
+            learning: { logs: true, metrics: true, traces: false, scope: { include: ["shop"], exclude: ["sandbox"] } },
+            break_logs: { linked_source: "loki-prod", fields: { loki: { namespace: "namespace", pod: "pod", container: "container" }, elasticsearch: { namespace: "kubernetes.namespace_name", pod: "kubernetes.pod_name", container: "kubernetes.container_name" }, cloudwatchlogs: { namespace: "kubernetes.namespace_name", pod: "kubernetes.pod_name", container: "kubernetes.container_name" }, graylog: { namespace: "kubernetes_namespace_name", pod: "kubernetes_pod_name", container: "kubernetes_container_name" }, splunk: { namespace: "namespace", pod: "pod", container: "container_name" }, signoz: { namespace: "k8s.namespace.name", pod: "k8s.pod.name", container: "k8s.container.name" } } },
+            sources: [{ type: "loki", name: "loki-prod", scope: "{cluster=\"fixture\"}", health: "healthy" }],
+            detected: { workloads: 8, namespaces: 2, metrics_server: true, traces: { kind: "tempo", namespace: "telemetry" } },
+            can_write: true, linked_source_missing: false,
+          },
+        });
+      }
+      return route.fulfill({ json: { items: [], totals: {}, counts: {}, pods: [], nodes: [], edges: [], available: false, truncated: false, sync: { state: "ready", age_s: 1, partial: false } } });
+    });
+
+    const captures: Array<{ name: string; path: string; sha256: string; width: number; height: number }> = [];
+    const assertCleanAndSave = async (name: string, clip?: { x: number; y: number; width: number; height: number }) => {
+      await expect(page.getByRole("dialog", { name: "Session expired" })).toHaveCount(0);
+      await expect(page.getByText(/Couldn.t render this page/i)).toHaveCount(0);
+      await expect(page.getByText(/Loading/i)).toHaveCount(0);
+      expect(pageErrors, `pageErrors before ${name}`).toEqual([]);
+      expect(consoleErrors, `consoleErrors before ${name}`).toEqual([]);
+      fs.mkdirSync(screenshotDir, { recursive: true });
+      const file = path.join(screenshotDir, name);
+      const buf = clip
+        ? await page.screenshot({ path: file, clip, animations: "disabled" })
+        : await page.screenshot({ path: file, animations: "disabled" });
+      captures.push({
+        name,
+        path: file,
+        sha256: createHash("sha256").update(buf).digest("hex"),
+        width: buf.readUInt32BE(16),
+        height: buf.readUInt32BE(20),
+      });
+    };
+
+    // 1. Pod Overview & 5 Tabs at 1440x900 (and 840x900 drawer crop)
+    await page.goto("/agent/kubernetes?r=core~v1~pods/shop/checkout-7d9f8c-x2k4q");
+    const detail = page.getByRole("dialog", { name: "Details panel" });
+    await expect(detail).toBeVisible();
+    const tabs = detail.getByRole("tablist", { name: "Resource detail views" });
+    await expect(detail.getByLabel("CPU metric tile", { exact: true })).toContainText("412m");
+    await expect(detail.getByLabel("Memory metric tile", { exact: true })).toContainText("389 MiB");
+    await expect(detail.getByLabel("Pod log output")).toContainText("GET /cart 200 18 ms");
+    await assertCleanAndSave("k14-pod-overview-1440-dark-full.png");
+    await assertCleanAndSave("k14-pod-overview-840-dark-drawer.png", { x: 600, y: 0, width: 840, height: 900 });
+
+    await tabs.getByRole("tab", { name: "Logs", exact: true }).click();
+    await expect(detail.getByRole("group", { name: "Container instance" })).toBeVisible();
+    await expect(detail.getByRole("button", { name: "Errors 1", exact: true })).toBeVisible();
+    await assertCleanAndSave("k14-pod-logs-840-dark-drawer.png", { x: 600, y: 0, width: 840, height: 900 });
+
+    await tabs.getByRole("tab", { name: "Events", exact: true }).click();
+    await expect(detail.getByRole("region", { name: "Object-scoped events", exact: true })).toContainText("BackOff");
+    await assertCleanAndSave("k14-pod-events-840-dark-drawer.png", { x: 600, y: 0, width: 840, height: 900 });
+
+    await tabs.getByRole("tab", { name: "YAML", exact: true }).click();
+    await expect(detail.getByRole("region", { name: "Projected YAML", exact: true })).toContainText("apiVersion: v1");
+    await assertCleanAndSave("k14-pod-yaml-840-dark-drawer.png", { x: 600, y: 0, width: 840, height: 900 });
+
+    await tabs.getByRole("tab", { name: "Related", exact: true }).click();
+    await expect(detail.getByRole("region", { name: "Related resources", exact: true })).toContainText("Scales Deployment checkout");
+    await assertCleanAndSave("k14-pod-related-840-dark-drawer.png", { x: 600, y: 0, width: 840, height: 900 });
+
+    await tabs.getByRole("tab", { name: "Timeline", exact: true }).click();
+    await expect(detail.getByRole("region", { name: "Resource change history", exact: true })).toContainText("checkout:v41");
+    await assertCleanAndSave("k14-pod-timeline-840-dark-drawer.png", { x: 600, y: 0, width: 840, height: 900 });
+
+    // Light sanity on Pod Overview
+    await tabs.getByRole("tab", { name: "Overview", exact: true }).click();
+    await page.emulateMedia({ colorScheme: "light" });
+    await page.evaluate(() => {
+      localStorage.setItem("versus.theme", "light");
+      document.documentElement.setAttribute("data-theme", "light");
+    });
+    await assertCleanAndSave("k14-pod-overview-840-light-drawer.png", { x: 600, y: 0, width: 840, height: 900 });
+    await page.emulateMedia({ colorScheme: "dark" });
+    await page.evaluate(() => {
+      localStorage.setItem("versus.theme", "dark");
+      document.documentElement.setAttribute("data-theme", "dark");
+    });
+
+    // Mobile 390x844 Pod Overview
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(detail.getByRole("button", { name: "Pause logs", exact: true })).toBeVisible();
+    await expect(detail.getByRole("button", { name: "Search log lines", exact: true })).toBeVisible();
+    await expect(detail.getByRole("button", { name: "Expand logs", exact: true })).toBeVisible();
+    await assertCleanAndSave("k14-pod-overview-390-dark-mobile.png");
+
+    // 2. Deployment Overview & Logs at 1440x900 (840x900 drawer) and 390x844
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto("/agent/kubernetes?r=apps~v1~deployments/shop/checkout");
+    await expect(detail.getByRole("heading", { name: "Deployment shop/checkout", exact: true })).toBeVisible();
+    await expect(detail.getByLabel("Workload log output")).toContainText("checkout-7d9f8c-x2k4q");
+    await assertCleanAndSave("k14-deployment-overview-840-dark-drawer.png", { x: 600, y: 0, width: 840, height: 900 });
+
+    await tabs.getByRole("tab", { name: "Logs", exact: true }).click();
+    await expect(detail.getByLabel("Workload log output")).toContainText("logs not available: forbidden");
+    await assertCleanAndSave("k14-deployment-logs-840-dark-drawer.png", { x: 600, y: 0, width: 840, height: 900 });
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await tabs.getByRole("tab", { name: "Overview", exact: true }).click();
+    await expect(detail.getByLabel("Workload log output")).toContainText("checkout-7d9f8c-x2k4q");
+    await assertCleanAndSave("k14-deployment-overview-390-dark-mobile.png");
+
+    await tabs.getByRole("tab", { name: "Logs", exact: true }).click();
+    await expect(detail.getByLabel("Workload log output")).toContainText("checkout-7d9f8c-x2k4q");
+    await assertCleanAndSave("k14-deployment-logs-390-dark-mobile.png");
+
+    await detail.getByRole("button", { name: "More", exact: true }).click();
+    await expect(detail.getByRole("group", { name: "Additional log controls", exact: true })).toBeVisible();
+    await assertCleanAndSave("k14-deployment-logs-390-dark-more-open.png");
+
+    // 3. StatefulSet Previous logs at 1440x900 (840x900 drawer)
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto("/agent/kubernetes?r=apps~v1~statefulsets/shop/ledger&tab=logs");
+    await expect(detail.getByRole("heading", { name: "StatefulSet shop/ledger", exact: true })).toBeVisible();
+    await detail.getByLabel("Previous logs", { exact: true }).check();
+    await expect(detail.getByText("Previous logs (not followed)", { exact: true })).toBeVisible();
+    await expect(detail.getByLabel("Workload log output")).toContainText("replaying wal segment 41");
+    await assertCleanAndSave("k14-statefulset-logs-840-dark-previous.png", { x: 600, y: 0, width: 840, height: 900 });
+
+    // 4. CrashJournal on Timeline tab (verifying R1 neutral summary when baseline limitations present)
+    await page.goto("/agent/kubernetes?view=timeline");
+    const crashJournal = page.getByRole("region", { name: "Captured crash evidence", exact: true });
+    await expect(crashJournal).toBeVisible();
+    await expect(crashJournal).toContainText("2 observations · Polling may miss crashes between checks.");
+    await expect(crashJournal).not.toContainText("Partial history; crashes may be missing.");
+    await crashJournal.scrollIntoViewIfNeeded();
+    await assertCleanAndSave("k14-crash-journal-1440-dark-timeline.png");
+
+    // 5. Agent tab (verifying log capture without byte/line limits + Agent learning at bottom with disabled switches and disabled Edit scope)
+    await page.goto("/agent/kubernetes?view=agent");
+    const agentRegion = page.getByRole("region", { name: "Kubernetes Agent", exact: true });
+    await expect(agentRegion).toBeVisible();
+    const learningRegion = agentRegion.getByRole("region", { name: "Agent learning", exact: true });
+    await expect(learningRegion).toBeVisible();
+    await expect(learningRegion.getByText("Not available yet.", { exact: true })).toBeVisible();
+    await expect(learningRegion.getByRole("switch", { name: "Logs learning", exact: true })).toBeDisabled();
+    await expect(learningRegion.getByRole("switch", { name: "Metrics learning", exact: true })).toBeDisabled();
+    await expect(learningRegion.getByRole("switch", { name: "Traces learning", exact: true })).toBeDisabled();
+    await expect(learningRegion.getByRole("button", { name: "Edit scope", exact: true })).toBeDisabled();
+    await learningRegion.scrollIntoViewIfNeeded();
+    await assertCleanAndSave("k14-agent-tab-1440-dark-settings.png");
+
+    if (process.env.HARNESS_RESULTS_DIR) {
+      fs.writeFileSync(
+        path.join(process.env.HARNESS_RESULTS_DIR, "visual-delta-captures.json"),
+        JSON.stringify(captures, null, 2),
+      );
+    }
+    await testInfo.attach("k14-svg-captures", { body: JSON.stringify(captures, null, 2), contentType: "application/json" });
+  });
+
+  test("live stack Deployment and StatefulSet All pods streaming, tabs, and V1-V8 regressions desktop and mobile", async ({ page, context }, testInfo) => {
+    test.skip(process.env.E2E_KUBERNETES_BACKEND !== "fake", "requires the live fakekube backend");
+    test.setTimeout(300_000);
+    await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+    const errors: string[] = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+
+    const state = harnessRuntimeStateDir();
+    const fakePort = Number(process.env.HARNESS_FAKEKUBE_PORT || 19443);
+    const ca = fs.readFileSync(path.join(state, "fakekube/ca.crt"));
+
+    const upstream = (endpoint: string, body?: unknown) =>
+      new Promise<unknown>((resolve, reject) => {
+        const encoded = body === undefined ? undefined : JSON.stringify(body);
+        const call = https.request(
+          `https://localhost:${fakePort}${endpoint}`,
+          {
+            ca,
+            method: encoded ? "POST" : "GET",
+            headers: encoded ? { "Content-Type": "application/json" } : {},
+          },
+          (response) => {
+            let text = "";
+            response.on("data", (chunk) => {
+              text += chunk;
+            });
+            response.on("end", () =>
+              response.statusCode === 200
+                ? resolve(text ? JSON.parse(text) : {})
+                : reject(new Error(`fakekube ${endpoint} HTTP ${response.statusCode} ${text}`)),
+            );
+          },
+        );
+        call.on("error", reject);
+        call.end(encoded);
+      });
+
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await page.emulateMedia({ colorScheme: "dark" });
+    await page.addInitScript(() => localStorage.setItem("versus.theme", "dark"));
+
+    // 1. Verify default triage Deployment payments/checkout-api streams live logs via repaired ReplicaSet -> Pod chain
+    await openApp(page, "/agent/kubernetes?r=apps~v1~deployments/payments/checkout-api");
+    const detail = page.getByRole("dialog", { name: "Details panel" });
+    await expect(detail).toBeVisible();
+    await expect(detail.getByRole("heading", { name: "Deployment payments/checkout-api", exact: true })).toBeVisible();
+    await expect(detail).not.toContainText("739910d");
+    await expect(detail).not.toContainText("1/1/1");
+    await expect(detail.getByLabel("CPU metric tile", { exact: true }).locator("p.text-ink-400").first()).toHaveText("Unavailable");
+    await expect(detail.getByLabel("Memory metric tile", { exact: true }).locator("p.text-ink-400").first()).toHaveText("Unavailable");
+
+    const triageWlLogs = detail.getByLabel("Workload log output");
+    await expect(triageWlLogs).toContainText("checkout-api-0", { timeout: 30_000 });
+    await expect(triageWlLogs).toContainText("fakekube follow line");
+    await expect(triageWlLogs).toContainText("REDACTED");
+    await expect(triageWlLogs).not.toContainText("super-secret-value");
+
+    // 2. Seed shop namespace with multi-ReplicaSet Deployment checkout (4 owned Pods + 1 unowned same-label Pod) and StatefulSet ledger (3 ordinals)
+    const nowMs = Math.floor(Date.now() / 1000) * 1000;
+    const iso = (ms: number) => new Date(ms).toISOString().replace(".000Z", "Z");
+    const startedISO = iso(nowMs - 8040_000);
+    const createdISO = iso(nowMs - 86400_000 * 3);
+
+    await upstream("/_fake/mutate", {
+      operation: "upsert",
+      resource: "namespaces",
+      namespace: "",
+      name: "shop",
+      object: { kind: "Namespace", metadata: { name: "shop" } },
+    });
+    await upstream("/_fake/mutate", {
+      operation: "upsert",
+      resource: "deployments",
+      namespace: "shop",
+      name: "checkout",
+      object: {
+        apiVersion: "apps/v1",
+        kind: "Deployment",
+        metadata: { name: "checkout", namespace: "shop", uid: "live-deploy-checkout", creationTimestamp: createdISO, generation: 2, labels: { app: "checkout" } },
+        spec: {
+          replicas: 4,
+          selector: { matchLabels: { app: "checkout" } },
+          template: {
+            metadata: { labels: { app: "checkout" } },
+            spec: {
+              containers: [
+                { name: "api", image: "checkout:v42", resources: { requests: { cpu: "250m", memory: "256Mi" }, limits: { cpu: "500m", memory: "512Mi" } } },
+                { name: "sidecar", image: "istio-proxy:v1" },
+              ],
+              initContainers: [{ name: "setup", image: "setup:v1" }],
+            },
+          },
+        },
+        status: {
+          observedGeneration: 2,
+          replicas: 4,
+          readyReplicas: 3,
+          availableReplicas: 3,
+          updatedReplicas: 2,
+          conditions: [{ type: "Available", status: "True", reason: "MinimumReplicasAvailable", lastTransitionTime: startedISO }],
+        },
+      },
+    });
+    for (const rs of [
+      { name: "checkout-7d9f8c", uid: "live-rs-old", replicas: 2 },
+      { name: "checkout-8b6c9d", uid: "live-rs-new", replicas: 2 },
+    ]) {
+      await upstream("/_fake/mutate", {
+        operation: "upsert",
+        resource: "replicasets",
+        namespace: "shop",
+        name: rs.name,
+        object: {
+          apiVersion: "apps/v1",
+          kind: "ReplicaSet",
+          metadata: {
+            name: rs.name,
+            namespace: "shop",
+            uid: rs.uid,
+            creationTimestamp: createdISO,
+            labels: { app: "checkout" },
+            ownerReferences: [{ apiVersion: "apps/v1", kind: "Deployment", name: "checkout", uid: "live-deploy-checkout", controller: true }],
+          },
+          spec: { replicas: rs.replicas, selector: { matchLabels: { app: "checkout" } } },
+          status: { replicas: rs.replicas, readyReplicas: rs.replicas },
+        },
+      });
+    }
+
+    const makeShopPod = (name: string, uid: string, ownerKind: "ReplicaSet" | "StatefulSet", ownerName: string, ownerUID: string, appLabel: string, withOwner = true) => ({
+      apiVersion: "v1",
+      kind: "Pod",
+      metadata: {
+        name,
+        namespace: "shop",
+        uid,
+        creationTimestamp: createdISO,
+        labels: { app: appLabel },
+        ...(withOwner
+          ? { ownerReferences: [{ apiVersion: "apps/v1", kind: ownerKind, name: ownerName, uid: ownerUID, controller: true }] }
+          : {}),
+      },
+      spec: {
+        nodeName: "node-a",
+        containers: [
+          { name: "api", image: "checkout:v42", resources: { requests: { cpu: "250m", memory: "256Mi" }, limits: { cpu: "500m", memory: "512Mi" } } },
+          { name: "sidecar", image: "istio-proxy:v1" },
+        ],
+        initContainers: [{ name: "setup", image: "setup:v1" }],
+      },
+      status: {
+        phase: "Running",
+        podIP: "10.42.1.17",
+        qosClass: "Burstable",
+        conditions: [{ type: "Ready", status: "True", reason: "ContainersReady", lastTransitionTime: startedISO }],
+        containerStatuses: [
+          { name: "api", ready: true, restartCount: 2, state: { running: { startedAt: startedISO } }, lastState: { terminated: { reason: "OOMKilled", exitCode: 137, finishedAt: iso(nowMs - 600_000) } } },
+          { name: "sidecar", ready: true, restartCount: 1, state: { running: { startedAt: startedISO } } },
+        ],
+        initContainerStatuses: [{ name: "setup", ready: true, restartCount: 0, state: { terminated: { exitCode: 0, reason: "Completed" } } }],
+      },
+    });
+
+    const checkoutPods = [
+      { name: "checkout-7d9f8c-x2k4q", uid: "live-pod-x2k4q", rsName: "checkout-7d9f8c", rsUID: "live-rs-old" },
+      { name: "checkout-7d9f8c-p9m1z", uid: "live-pod-p9m1z", rsName: "checkout-7d9f8c", rsUID: "live-rs-old" },
+      { name: "checkout-8b6c9d-a6v2n", uid: "live-pod-a6v2n", rsName: "checkout-8b6c9d", rsUID: "live-rs-new" },
+      { name: "checkout-8b6c9d-b8r3s", uid: "live-pod-b8r3s", rsName: "checkout-8b6c9d", rsUID: "live-rs-new" },
+    ];
+    for (const p of checkoutPods) {
+      await upstream("/_fake/mutate", {
+        operation: "upsert",
+        resource: "pods",
+        namespace: "shop",
+        name: p.name,
+        object: makeShopPod(p.name, p.uid, "ReplicaSet", p.rsName, p.rsUID, "checkout", true),
+      });
+    }
+    await upstream("/_fake/mutate", {
+      operation: "delete",
+      resource: "pods",
+      namespace: "shop",
+      name: "checkout-8b6c9d-c9z4k",
+    }).catch(() => {});
+    // Unowned same-label Pod in shop namespace that must NEVER be admitted to Deployment checkout stream
+    await upstream("/_fake/mutate", {
+      operation: "upsert",
+      resource: "pods",
+      namespace: "shop",
+      name: "checkout-unowned-same-label",
+      object: makeShopPod("checkout-unowned-same-label", "live-pod-unowned", "ReplicaSet", "other-rs", "other-rs-uid", "checkout", false),
+    });
+    // Configure checkout-7d9f8c-p9m1z api container to return HTTP 403 Forbidden on finite Previous logs read
+    await upstream("/_fake/log-fixtures", {
+      path: "/api/v1/namespaces/shop/pods/checkout-7d9f8c-p9m1z/log",
+      container: "api",
+      previous: true,
+      status: 403,
+    });
+
+    // Seed StatefulSet shop/ledger with 3 ordinals ledger-0, ledger-1, ledger-2
+    await upstream("/_fake/mutate", {
+      operation: "upsert",
+      resource: "statefulsets",
+      namespace: "shop",
+      name: "ledger",
+      object: {
+        apiVersion: "apps/v1",
+        kind: "StatefulSet",
+        metadata: { name: "ledger", namespace: "shop", uid: "live-sts-ledger", creationTimestamp: createdISO, generation: 1, labels: { app: "ledger" } },
+        spec: {
+          serviceName: "ledger",
+          replicas: 3,
+          selector: { matchLabels: { app: "ledger" } },
+          template: { metadata: { labels: { app: "ledger" } }, spec: { containers: [{ name: "api", image: "ledger:v1" }] } },
+        },
+        status: { observedGeneration: 1, replicas: 3, readyReplicas: 3, currentReplicas: 3, updatedReplicas: 3 },
+      },
+    });
+    for (let ord = 0; ord < 3; ord++) {
+      await upstream("/_fake/mutate", {
+        operation: "upsert",
+        resource: "pods",
+        namespace: "shop",
+        name: `ledger-${ord}`,
+        object: makeShopPod(`ledger-${ord}`, `live-pod-ledger-${ord}`, "StatefulSet", "ledger", "live-sts-ledger", "ledger", true),
+      });
+    }
+
+    // Refresh index and wait until Deployment shop/checkout and StatefulSet shop/ledger are indexed
+    await detail.getByRole("button", { name: "Close panel" }).click();
+    await expect.poll(async () => {
+      await page.getByRole("button", { name: "Refresh Kubernetes data", exact: true }).click();
+      const res = await page.request.get("/api/admin/kubernetes/workloads?namespace=shop&limit=50");
+      if (res.status() !== 200) return false;
+      const body = await res.json();
+      const names = (body.items ?? []).map((item: { kind: string; name: string }) => `${item.kind}/${item.name}`);
+      return names.includes("Deployment/checkout") && names.includes("StatefulSet/ledger") && names.includes("Pod/checkout-8b6c9d-b8r3s");
+    }, { timeout: 45_000, intervals: [1000, 2000] }).toBe(true);
+
+    // 3. Open Deployment shop/checkout on Overview and verify shared Overview/Logs workload stream
+    const checkoutStreamRequests: URL[] = [];
+    page.on("request", (req) => {
+      const url = new URL(req.url());
+      if (url.pathname === "/api/admin/kubernetes/workloads/Deployment/checkout/logs/stream") {
+        checkoutStreamRequests.push(url);
+      }
+    });
+
+    await page.goto("/agent/kubernetes?r=apps~v1~deployments/shop/checkout");
+    await expect(detail.getByRole("heading", { name: "Deployment shop/checkout", exact: true })).toBeVisible();
+    await expect(detail).toContainText("Ready 3/4");
+    await expect(detail).not.toContainText("Partial coverage");
+    await expect(detail).not.toContainText(/Streaming \d+ of \d+/);
+    await expect(detail.getByRole("alert")).toHaveCount(0);
+
+    const wlOutput = detail.getByLabel("Workload log output");
+    for (const podName of ["checkout-7d9f8c-x2k4q", "checkout-7d9f8c-p9m1z", "checkout-8b6c9d-a6v2n", "checkout-8b6c9d-b8r3s"]) {
+      await expect(wlOutput).toContainText(podName, { timeout: 30_000 });
+    }
+    await expect(wlOutput).not.toContainText("checkout-unowned-same-label");
+    expect(checkoutStreamRequests).toHaveLength(1);
+    await captureBreakState(page, "k14-live-deployment-overview-desktop-dark.png", "dark", "L: live OSS + fakekube Deployment Overview compact All pods stream");
+
+    // Mobile 390x844 Deployment Overview compact card
+    await page.setViewportSize({ width: 390, height: 844 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    await captureBreakState(page, "k14-live-deployment-overview-mobile-dark.png", "dark", "L: live OSS + fakekube Deployment Overview mobile 390x844");
+    await page.setViewportSize({ width: 1440, height: 1000 });
+
+    // Switch to Logs tab via "Open full logs →" and verify NO second stream request is opened!
+    await detail.getByRole("button", { name: "Open full logs", exact: true }).click();
+    const tabs = detail.getByRole("tablist", { name: "Resource detail views" });
+    await expect(tabs.getByRole("tab", { name: "Logs", exact: true })).toHaveAttribute("aria-selected", "true");
+    expect(checkoutStreamRequests).toHaveLength(1);
+
+    // Switch to Events and back to Logs -> still the same single stream session!
+    await tabs.getByRole("tab", { name: "Events", exact: true }).click();
+    await tabs.getByRole("tab", { name: "Logs", exact: true }).click();
+    expect(checkoutStreamRequests).toHaveLength(1);
+
+    const podSelect = detail.getByLabel("Log pod", { exact: true });
+    await expect(podSelect.locator("option")).toHaveText([
+      "All pods",
+      "checkout-7d9f8c-p9m1z",
+      "checkout-7d9f8c-x2k4q",
+      "checkout-8b6c9d-a6v2n",
+      "checkout-8b6c9d-b8r3s",
+    ]);
+    await captureBreakState(page, "k14-live-deployment-logs-all-pods-desktop-dark.png", "dark", "L: live OSS + fakekube Deployment Logs All pods across old and new ReplicaSets");
+
+    // Mobile 390x844 Deployment Logs with More menu collapsed and expanded
+    await page.setViewportSize({ width: 390, height: 844 });
+    const moreBtn = detail.getByRole("button", { name: "More", exact: true });
+    await expect(moreBtn).toBeVisible();
+    await expect(moreBtn).toHaveAttribute("aria-expanded", "false");
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    await captureBreakState(page, "k14-live-deployment-logs-mobile-dark.png", "dark", "L: live OSS + fakekube Deployment Logs mobile 390x844");
+    await moreBtn.click();
+    await expect(moreBtn).toHaveAttribute("aria-expanded", "true");
+    await expect(detail.getByRole("group", { name: "Additional log controls", exact: true })).toBeVisible();
+    await captureBreakState(page, "k14-live-deployment-logs-more-mobile-dark.png", "dark", "L: live OSS + fakekube Deployment Logs mobile More menu expanded");
+    await moreBtn.click();
+    await page.setViewportSize({ width: 1440, height: 1000 });
+
+    // 4. Click a Pod-name prefix in a log line to narrow the stream to that Pod, verify upstream cancellation of other Pods, and verify "All pods" is not mislabeled
+    await wlOutput.getByRole("button", { name: "checkout-8b6c9d-a6v2n" }).first().click();
+    await expect(podSelect).toHaveValue("live-pod-a6v2n");
+    await expect(podSelect.locator("option").first()).toHaveText("All pods");
+    await expect(podSelect.locator("option")).toHaveText([
+      "All pods",
+      "checkout-7d9f8c-p9m1z",
+      "checkout-7d9f8c-x2k4q",
+      "checkout-8b6c9d-a6v2n",
+      "checkout-8b6c9d-b8r3s",
+    ]);
+    await expect.poll(async () => {
+      const counters = await streamCounters();
+      const a6Active = counters.find((c) => c.path === "/api/v1/namespaces/shop/pods/checkout-8b6c9d-a6v2n/log" && c.container === "api" && c.follow)?.active ?? 0;
+      const x2Active = counters.find((c) => c.path === "/api/v1/namespaces/shop/pods/checkout-7d9f8c-x2k4q/log" && c.container === "api" && c.follow)?.active ?? 0;
+      return a6Active === 1 && x2Active === 0;
+    }, { timeout: 15_000 }).toBe(true);
+
+    // Switch back to All pods
+    await podSelect.selectOption("");
+    await expect.poll(async () => {
+      const counters = await streamCounters();
+      const a6Active = counters.find((c) => c.path === "/api/v1/namespaces/shop/pods/checkout-8b6c9d-a6v2n/log" && c.container === "api" && c.follow)?.active ?? 0;
+      const x2Active = counters.find((c) => c.path === "/api/v1/namespaces/shop/pods/checkout-7d9f8c-x2k4q/log" && c.container === "api" && c.follow)?.active ?? 0;
+      return a6Active === 1 && x2Active === 1;
+    }, { timeout: 15_000 }).toBe(true);
+
+    // 5. Container picker: All containers ("*") is first and renders <pod>/<container> prefixes
+    const containerSelect = detail.getByLabel("Log container", { exact: true });
+    await expect(containerSelect.locator("option")).toHaveText(["All containers", "Main container", "api", "sidecar", "init:setup"]);
+    await containerSelect.selectOption("*");
+    await expect(wlOutput).toContainText("checkout-7d9f8c-x2k4q/api", { timeout: 20_000 });
+    await expect(wlOutput).toContainText("checkout-7d9f8c-x2k4q/sidecar", { timeout: 20_000 });
+    await containerSelect.selectOption("");
+    await expect(wlOutput).toContainText("checkout-7d9f8c-x2k4q");
+
+    // 6. Scroll position vs network pause: scrolling away from the newest line
+    // stops the follow while lines keep arriving over the network, then Pause
+    // logs cancels upstream
+    await wlOutput.evaluate((el) => {
+      el.scrollTop = 0;
+      el.dispatchEvent(new Event("scroll"));
+    });
+    const countBeforeFollowWait = await wlOutput.locator("[data-log-key]").count();
+    await expect.poll(() => wlOutput.locator("[data-log-key]").count(), { timeout: 15_000 }).toBeGreaterThan(countBeforeFollowWait + 2);
+    expect(await wlOutput.evaluate((el) => el.scrollTop)).toBeLessThanOrEqual(1);
+    await detail.getByRole("button", { name: "Jump to latest", exact: true }).click();
+    // At the newest line the control is gone: following is the state, not a toggle.
+    await expect(detail.getByRole("button", { name: "Jump to latest", exact: true })).toHaveCount(0);
+    await expect.poll(() => wlOutput.locator("[data-log-key]").count(), { timeout: 25_000 }).toBeGreaterThanOrEqual(4);
+    expect(await wlOutput.locator("[data-log-key]").count()).toBeLessThan(32);
+
+    await detail.getByLabel("Pause logs").click();
+    await expect.poll(async () => {
+      const counters = await streamCounters();
+      return counters.filter((c) => c.path.startsWith("/api/v1/namespaces/shop/pods/checkout-")).reduce((sum, c) => sum + c.active, 0);
+    }, { timeout: 15_000 }).toBe(0);
+    await detail.getByLabel("Resume logs").click();
+    await expect.poll(() => checkoutStreamRequests.at(-1)?.searchParams.has("cursor")).toBe(true);
+
+    // Check Previous logs on Deployment checkout: checkout-7d9f8c-p9m1z returns 403 Forbidden (one dim inline line, no spurious reconnect divider spam) while the other 3 Pods stream previous lines!
+    await detail.getByLabel("Previous logs").check();
+    await expect(wlOutput).toContainText(/logs not available: (?:forbidden|Kubernetes denied access)/i, { timeout: 15_000 });
+    await expect(wlOutput).toContainText("checkout-7d9f8c-x2k4q");
+    await expect(wlOutput).toContainText("fakekube previous");
+    await page.waitForTimeout(6200);
+    await expect(wlOutput.locator("[data-log-key]").filter({ hasText: "logs not available:" })).toHaveCount(1);
+    await expect(wlOutput).not.toContainText("reconnected at");
+    await captureBreakState(page, "k14-live-deployment-previous-forbidden-inline-desktop-dark.png", "dark", "L: live OSS + fakekube Deployment Previous logs with one forbidden Pod inline row");
+    await detail.getByLabel("Previous logs").uncheck();
+    await expect(wlOutput).toContainText("fakekube follow line", { timeout: 20_000 });
+
+    // 7. Dynamic rollout join & deletion on live stream
+    await upstream("/_fake/mutate", {
+      operation: "upsert",
+      resource: "pods",
+      namespace: "shop",
+      name: "checkout-8b6c9d-c9z4k",
+      object: makeShopPod("checkout-8b6c9d-c9z4k", "live-pod-c9z4k", "ReplicaSet", "checkout-8b6c9d", "live-rs-new", "checkout", true),
+    });
+    expect((await page.request.get("/api/admin/kubernetes/workloads?namespace=shop&limit=50")).status()).toBe(200);
+    await expect(wlOutput).toContainText("checkout-8b6c9d-c9z4k", { timeout: 30_000 });
+    await upstream("/_fake/mutate", {
+      operation: "delete",
+      resource: "pods",
+      namespace: "shop",
+      name: "checkout-8b6c9d-c9z4k",
+    });
+    expect((await page.request.get("/api/admin/kubernetes/workloads?namespace=shop&limit=50")).status()).toBe(200);
+    await expect.poll(async () => {
+      const counters = await streamCounters();
+      return counters.find((c) => c.path === "/api/v1/namespaces/shop/pods/checkout-8b6c9d-c9z4k/log" && c.follow)?.active ?? 0;
+    }, { timeout: 20_000 }).toBe(0);
+    // Retained lines from deleted Pod remain visible in buffer
+    await expect(wlOutput).toContainText("checkout-8b6c9d-c9z4k");
+
+    // 8. StatefulSet shop/ledger live logs and Previous logs finite read
+    await page.goto("/agent/kubernetes?r=apps~v1~statefulsets/shop/ledger&tab=logs");
+    await expect(detail.getByRole("heading", { name: "StatefulSet shop/ledger", exact: true })).toBeVisible();
+    for (const ord of ["ledger-0", "ledger-1", "ledger-2"]) {
+      await expect(wlOutput).toContainText(ord, { timeout: 30_000 });
+    }
+    await detail.getByLabel("Previous logs").check();
+    // Previous logs is one bounded read: it never follows, and the status pill
+    // says which read is on screen.
+    await expect(detail.getByLabel("Log connection status")).toHaveText("Previous");
+    await expect(wlOutput).toContainText("fakekube previous");
+    await expect(wlOutput).toContainText("REDACTED");
+    await expect(wlOutput).not.toContainText("previous-secret-value");
+    await expect.poll(async () => {
+      const counters = await streamCounters();
+      return counters.filter((c) => c.path.startsWith("/api/v1/namespaces/shop/pods/ledger-")).reduce((sum, c) => sum + c.active, 0);
+    }, { timeout: 15_000 }).toBe(0);
+    await captureBreakState(page, "k14-live-statefulset-previous-logs-desktop-dark.png", "dark", "L: live OSS + fakekube StatefulSet Previous logs finite read");
+
+    // Light theme visual parity check on StatefulSet drawer
+    await page.emulateMedia({ colorScheme: "light" });
+    await page.evaluate(() => {
+      localStorage.setItem("versus.theme", "light");
+      document.documentElement.setAttribute("data-theme", "light");
+    });
+    await captureBreakState(page, "k14-live-statefulset-previous-logs-desktop-light.png", "light", "L: live OSS + fakekube StatefulSet Previous logs light theme");
+    await page.emulateMedia({ colorScheme: "dark" });
+    await page.evaluate(() => {
+      localStorage.setItem("versus.theme", "dark");
+      document.documentElement.setAttribute("data-theme", "dark");
+    });
+
+    // Uncheck Previous logs -> resumes live follow, then test StatefulSet ordinal UID replacement (stale index before refresh vs fresh identity after refresh)
+    await detail.getByLabel("Previous logs").uncheck();
+    await expect(wlOutput).toContainText("fakekube follow line", { timeout: 20_000 });
+
+    // Close drawer so active streams stop, then replace ledger-2 in fakekube with a new UID BEFORE refreshing the shared index
+    await detail.getByRole("button", { name: "Close panel" }).click();
+    await expect(detail).toHaveCount(0);
+    await expect.poll(async () => {
+      const counters = await streamCounters();
+      return counters.reduce((sum, c) => sum + c.active, 0);
+    }, { timeout: 15_000 }).toBe(0);
+
+    const ledger2BeforeReplace = (await streamCounters()).find((c) => c.path === "/api/v1/namespaces/shop/pods/ledger-2/log" && c.container === "api" && c.follow)?.requests ?? 0;
+    await upstream("/_fake/mutate", {
+      operation: "upsert",
+      resource: "pods",
+      namespace: "shop",
+      name: "ledger-2",
+      object: makeShopPod("ledger-2", "live-pod-ledger-2-replaced", "StatefulSet", "ledger", "live-sts-ledger", "ledger", true),
+    });
+
+    // Open fresh StatefulSet stream while shared index still has old UID "live-pod-ledger-2": D3 live Pod GET rejects stale UID without opening a log read on ledger-2!
+    await page.goto("/agent/kubernetes?r=apps~v1~statefulsets/shop/ledger&tab=logs");
+    await expect(detail.getByRole("heading", { name: "StatefulSet shop/ledger", exact: true })).toBeVisible();
+    await expect(wlOutput).toContainText("ledger-0", { timeout: 20_000 });
+    await expect(wlOutput).toContainText("ledger-1", { timeout: 20_000 });
+    const ledger2DuringStaleIndex = (await streamCounters()).find((c) => c.path === "/api/v1/namespaces/shop/pods/ledger-2/log" && c.container === "api" && c.follow)?.requests ?? 0;
+    expect(ledger2DuringStaleIndex).toBe(ledger2BeforeReplace);
+
+    // Refresh shared index so new UID "live-pod-ledger-2-replaced" is discovered -> 5s reconcile admits ledger-2 with its new identity!
+    expect((await page.request.get("/api/admin/kubernetes/workloads?namespace=shop&limit=50")).status()).toBe(200);
+    await expect(wlOutput).toContainText("ledger-2", { timeout: 25_000 });
+    await expect(detail.getByLabel("Log pod", { exact: true }).locator('option[value="live-pod-ledger-2-replaced"]')).toHaveText("ledger-2");
+
+    await detail.getByRole("button", { name: "Close panel" }).click();
+    await expect(detail).toHaveCount(0);
+    await expect.poll(async () => {
+      const counters = await streamCounters();
+      return counters.reduce((sum, c) => sum + c.active, 0);
+    }, { timeout: 15_000 }).toBe(0);
+    expect(errors).toEqual([]);
+    await testInfo.attach("k14-live-upstream-counters", { body: JSON.stringify(await streamCounters(), null, 2), contentType: "application/json" });
+  });
+});
+
+for (const width of [1440, 390]) for (const theme of ["dark", "light"] as const) {
+  test(`published snapshots stay authorized through warming, recollection and later credential failure at ${width} ${theme}`, async ({ page }, testInfo) => {
+    test.skip(process.env.E2E_UI_FIXTURES !== "1", "credential-free intercepted UI fixture only");
+    await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
+    await page.emulateMedia({ colorScheme: theme });
+    await page.addInitScript((value) => localStorage.setItem("versus.theme", value), theme);
+    const observed = "2026-10-28T00:00:00Z";
+    const recollected = "2026-10-28T00:14:00Z";
+    await page.clock.install({ time: new Date(observed) });
+    let phase: "published" | "warming" | "recollected" | "fault" | "empty" | "denied" = "published";
+    const replies: Array<{ phase: string; path: string; query: string; payload: unknown }> = [];
+    let logAttempts = 0;
+    const resource = { resource_id: "apps~v1~deployments", kind: "Deployment", namespace: "shop", name: "checkout", uid: "checkout", summary: { ready: 2, desired: 3 } };
+    const sync = () => ({ state: phase === "warming" ? "syncing" : "ready", age_s: phase === "warming" ? 780 : 0, partial: false });
+    const issue = { root: { kind: "Deployment", namespace: "shop", name: "checkout", uid: "checkout" }, rule: "pod.crash_loop", count: 3, severity: "critical", broken: true, broke_at: observed };
+    await page.route("**/api/**", async (route) => {
+      const url = new URL(route.request().url());
+      const path = url.pathname;
+      const answer = (payload: unknown, status = 200) => {
+        replies.push({ phase, path, query: url.search, payload });
+        return route.fulfill({ json: payload, status });
+      };
+      if (phase === "denied" && path.startsWith("/api/admin/kubernetes/")) return answer({ code: "forbidden", error: "infrastructure:view permission is required" }, 403);
+      if (path === "/api/admin/config/agent") return answer({ enable: false, mode: "detect", ai: { enable: false }, sources: [] });
+      if (path.includes("/deployment") || path.includes("/sso/")) return answer({ error: "Community" }, 403);
+      if (path === "/api/admin/kubernetes/clusters") return answer({ multiple: false, clusters: [] });
+      if (path === "/api/admin/kubernetes/sync") return phase === "fault"
+        ? answer({ code: "credential_unavailable", error: "Cluster credentials unavailable", first_ready_at: observed }, 502)
+        : answer({ ...sync(), first_ready_at: observed, kinds: {}, total_kinds: 1, ready_kinds: phase === "warming" ? 0 : 1, failing_kinds: 0, pending_kinds: phase === "warming" ? 1 : 0, truncated: false });
+      if (path === "/api/admin/kubernetes/overview") return answer({ connector: "kubernetes", cluster_id: "fixture", observed_at: phase === "warming" || phase === "fault" ? new Date().toISOString() : phase === "recollected" ? recollected : observed, nodes: phase === "warming" || phase === "empty" ? 0 : 2, ready_nodes: 2, pods: 3, running_pods: 0, namespaces: 1, active_namespaces: 1, workloads: 1, warnings: 1, ...(phase === "warming" ? {} : { allocatable_cpu: "8", allocatable_memory: "16Gi", requested_cpu: "2", requested_memory: "4Gi" }), truncated: false, sync: sync() });
+      if (path === "/api/admin/kubernetes/issues") return answer({ items: phase === "warming" || phase === "empty" ? [] : [issue], broken: { total: phase === "warming" || phase === "empty" ? 0 : 3, by_severity: { critical: phase === "empty" ? 0 : 3 } }, totals: { critical: phase === "empty" ? 0 : 3 }, truncated: false, sync: sync() });
+      if (path === "/api/admin/kubernetes/stream") return route.fulfill({ contentType: "text/event-stream", body: `event: heartbeat\ndata: {}\n\n` });
+      if (path === "/api/admin/kubernetes/namespaces") return answer({ items: ["shop"], sync: sync() });
+      if (path === "/api/admin/kubernetes/graph/overview") return answer({ nodes: [], edges: [], omitted: {}, sync: sync() });
+      if (path === "/api/admin/kubernetes/usage") {
+        const available = phase !== "warming";
+        const metrics = { availability: available ? "available" : "unavailable", fresh: available, complete: available, total: available ? 2 : 0, ...(available ? { cpu: "1", memory: "2Gi", observed_at: observed } : {}) };
+        return answer({ observed_at: available ? observed : new Date().toISOString(), availability: metrics.availability, fresh: available, pod_metrics: metrics, node_metrics: metrics, pods: [], nodes: [], truncated: false });
+      }
+      if (path === "/api/admin/kubernetes/issue-alerts") return answer({ enabled: false, level: "critical", available: false, can_write: false, reason: "read_only" });
+      if (path.endsWith("/checkout/describe")) return answer({ resource, events: [], related_resources: [], sync: sync() });
+      if (path === "/api/admin/kubernetes/workloads/Deployment/checkout") return answer({ ...resource, ready: 2, desired: 3, pods: [], containers: [{ name: "app", image: "checkout:demo" }], conditions: [], truncated: false, sync: sync() });
+      if (path === "/api/admin/kubernetes/graph/related") return answer({ nodes: [{ id: "checkout", ...resource, group: "workload", health: "degraded" }], edges: [], omitted: {}, sync: sync() });
+      if (path === "/api/admin/kubernetes/timeline") {
+        if (!url.searchParams.has("resource_uid")) {
+          const cursor = url.searchParams.get("cursor");
+          const last = cursor === "long+/last";
+          const change = { id: last ? "later-change" : "first-change", cluster: "fixture", kind: "Deployment", namespace: "shop", name: "checkout", uid: "checkout", type: last ? "replicas_changed" : "image_changed", fields: [], at: observed };
+          return answer({ items: cursor === "long+/empty" ? [] : [{ type: "change", id: change.id, at: observed, change }], ...(last ? {} : { next: cursor ? "long+/last" : "long+/empty" }), total: 90000, crash_count: 0, counts: { change: 90000, crash: 0, break: 0 }, gaps: [], sync: sync() });
+        }
+        if (!url.searchParams.has("cursor")) return answer({ items: [], next: "retained+/position", total: 90000, crash_count: 0, counts: { change: 90000, crash: 0, break: 0 }, gaps: [{ from: "2026-10-27T23:00:00Z", to: observed }], sync: sync() });
+        return answer({ items: [{ type: "change", id: "captured-change", at: observed, change: { id: "captured-change", cluster: "fixture", kind: "Deployment", namespace: "shop", name: "checkout", uid: "checkout", type: "image_changed", fields: [{ path: "image", from: "old", to: "demo" }], at: observed } }], total: 90000, crash_count: 0, counts: { change: 90000, crash: 0, break: 0 }, gaps: [], sync: sync() });
+      }
+      if (path.endsWith("/logs/stream")) {
+        logAttempts++;
+        if (phase === "fault") return answer({ code: "credential_unavailable", error: "Cluster credentials unavailable", retryable: false }, 502);
+        if (logAttempts === 1) return answer({ code: "credential_unavailable", error: "Renewal pending", retryable: true }, 502);
+        const line = { text: "authorized fixture output", container: "app", pod: "checkout-0", pod_uid: "pod-checkout", source_id: "checkout-app", timestamp: observed, ordinal: 1 };
+        return route.fulfill({ contentType: "text/event-stream", body: `event: line\ndata: ${JSON.stringify(line)}\n\nevent: end\ndata: {}\n\n` });
+      }
+      if (path.startsWith("/api/admin/kubernetes/")) return answer({ items: [], nodes: [], edges: [], omitted: {}, truncated: false, available: false, gaps: [], sync: sync() });
+      return answer({ items: [], incidents: [], total: 0, by_origin: {}, enable: false });
+    });
+    const capture = async (surface: string, state: string) => {
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+      expect(await page.locator("html").getAttribute("data-theme")).toBe(theme === "light" ? "light" : null);
+      if (captureUnchanged) await page.screenshot({ path: capturePath(surface, width, theme, state), fullPage: true, animations: "disabled" });
+    };
+    await page.goto("/agent/kubernetes");
+    const health = page.getByRole("region", { name: "Cluster health", exact: true });
+    await expect(health.getByRole("button", { name: "3 broken", exact: true })).toBeVisible();
+    const snapshot = await health.getByText(/^Snapshot \d\d:/).innerText();
+    const tabLabels = await page.getByRole("tablist", { name: "Kubernetes views" }).getByRole("tab").allTextContents();
+    const cpu = page.getByRole("heading", { name: "CPU capacity", exact: true }).locator("..").locator("..");
+    const memory = page.getByRole("heading", { name: "Memory capacity", exact: true }).locator("..").locator("..");
+    await expect(cpu).toContainText("8");
+    await expect(cpu).toContainText("1 core");
+    await expect(memory).toContainText("2 GiB");
+    await capture("published-continuity", "published");
+    await page.getByRole("button", { name: "Open resource checkout", exact: true }).click();
+    const drawer = page.getByRole("dialog", { name: "Details panel" });
+    const drawerTab = async (label: string) => {
+      const tab = drawer.getByRole("tab", { name: label, exact: true });
+      if (width >= 640 || ["Overview", "Logs", "Events"].includes(label)) await tab.click();
+      else {
+        await drawer.getByLabel("More resource tabs", { exact: true }).click();
+        await drawer.getByRole("menuitem", { name: label, exact: true }).click();
+      }
+      if (width >= 640 || ["Overview", "Logs", "Events"].includes(label)) await expect(tab).toHaveAttribute("aria-selected", "true");
+      await expect(drawer.locator(".resource-tabpanel")).toHaveAttribute("data-view", label.toLowerCase());
+    };
+    await expect(drawer).toBeVisible();
+    await expect(drawer.getByText("Ready 2/3", { exact: true })).toBeVisible();
+    await capture("resource-detail-retained", "identity");
+    await page.clock.runFor(1100);
+    await drawerTab("Logs");
+    await expect(drawer.getByLabel("Workload log output")).toContainText("authorized fixture output");
+    expect(logAttempts).toBe(2);
+    await capture("resource-detail-retained", "logs");
+    await drawerTab("YAML");
+    await expect(drawer.getByRole("region", { name: "Projected YAML" })).toContainText("Projected, read-only");
+    await capture("resource-detail-retained", "yaml");
+    await drawerTab("Events");
+    await expect(drawer.getByRole("region", { name: "Object-scoped events" })).toBeVisible();
+    await capture("resource-detail-retained", "events");
+    await drawerTab("Related");
+    await expect(drawer.locator('[data-relationship-node="checkout"]')).toBeVisible();
+    await capture("resource-detail-retained", "related");
+    await drawerTab("Timeline");
+    await drawer.getByRole("button", { name: "All retained", exact: true }).click();
+    await expect(drawer.getByText("Image changed", { exact: true })).toBeVisible();
+    const retained = replies.filter((reply) => reply.path.endsWith("/timeline") && new URLSearchParams(reply.query).get("since") === "1970-01-01T00:00:00.000Z");
+    expect(retained).toHaveLength(2);
+    const firstQuery = new URLSearchParams(retained[0].query), nextQuery = new URLSearchParams(retained[1].query);
+    expect(nextQuery.get("cursor")).toBe("retained+/position");
+    nextQuery.delete("cursor");
+    expect(nextQuery.toString()).toBe(firstQuery.toString());
+    expect(firstQuery.get("resource_uid")).toBe("checkout");
+    expect(firstQuery.get("limit")).toBe("100");
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    if (captureUnchanged) await page.screenshot({ path: capturePath("resource-detail-retained", width, theme, "timeline"), fullPage: true, animations: "disabled" });
+    await page.getByRole("button", { name: "Close panel", exact: true }).click();
+    await expect(health.getByRole("button", { name: "3 broken", exact: true })).toBeVisible();
+    phase = "warming";
+    await page.clock.setSystemTime(new Date("2026-10-28T00:13:00Z"));
+    await page.getByRole("button", { name: "Refresh Kubernetes data" }).click();
+    await expect(page.locator('[data-sync-state="preparing"]')).toHaveText("Syncing");
+    await page.clock.runFor(60_000);
+    await expect(health.getByRole("button", { name: "3 broken", exact: true })).toBeVisible();
+    await expect(health.getByText(snapshot, { exact: true })).toBeVisible();
+    await expect(cpu).toContainText("8");
+    await expect(cpu).toContainText("1 core");
+    await expect(memory).toContainText("2 GiB");
+    await expect(page.getByText("No broken workloads", { exact: true })).toHaveCount(0);
+    await expect(page.locator("[data-preparing-panel], [data-sync-strip]")).toHaveCount(0);
+    expect(await page.getByRole("tablist", { name: "Kubernetes views" }).getByRole("tab").allTextContents()).toEqual(tabLabels);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    if (captureUnchanged) await page.screenshot({ path: capturePath("published-continuity", width, theme, "warming"), fullPage: true, animations: "disabled" });
+    expect(replies.some((reply) => reply.phase === "warming" && reply.path.endsWith("/issues") && (reply.payload as { broken?: { total: number } }).broken?.total === 0)).toBe(true);
+    phase = "recollected";
+    await page.getByRole("button", { name: "Refresh Kubernetes data" }).click();
+    await expect(health.getByText(`Snapshot ${new Date(recollected).toLocaleTimeString("en-US", { hour12: false })}`, { exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Open resource checkout", exact: true }).click();
+    await drawerTab("Logs");
+    await expect(drawer.getByLabel("Workload log output")).toContainText("authorized fixture output");
+    phase = "fault";
+    await drawer.getByLabel("More log actions", { exact: true }).click();
+    await drawer.getByRole("button", { name: "Reload logs", exact: true }).click();
+    await expect(drawer.getByLabel("Workload log output")).toContainText("credential_unavailable");
+    await expect(drawer.getByLabel("Workload log output")).not.toContainText("authorized fixture output");
+    const permanentAttempts = logAttempts;
+    await page.clock.runFor(7000);
+    expect(logAttempts).toBe(permanentAttempts);
+    await page.getByRole("button", { name: "Close panel", exact: true }).click();
+    await page.getByRole("button", { name: "Refresh Kubernetes data" }).click();
+    await expect(page.locator('[data-sync-state="failed"]')).toHaveText("Failed");
+    await expect(health).toHaveCount(0);
+    await expect(page.locator("[data-preparing-panel]")).toHaveCount(0);
+    await expect(page.getByText("No broken workloads", { exact: true })).toHaveCount(0);
+    await expect(page.locator("[data-sync-strip]")).toContainText("credentials are unavailable or rejected");
+    if (captureUnchanged) await page.screenshot({ path: capturePath("published-continuity", width, theme, "credential-failure"), fullPage: true, animations: "disabled" });
+    await page.reload();
+    await expect(page.locator('[data-sync-state="failed"]')).toHaveText("Failed");
+    await expect(page.locator("[data-preparing-panel]")).toHaveCount(0);
+    // Prove an authoritative empty publication replaces authorized current data,
+    // not merely the already-cleared credential-failure surface.
+    phase = "recollected";
+    await page.getByRole("button", { name: "Refresh Kubernetes data" }).click();
+    await expect(health.getByRole("button", { name: "3 broken", exact: true })).toBeVisible();
+    phase = "empty";
+    await page.getByRole("button", { name: "Refresh Kubernetes data" }).click();
+    await expect(health.getByRole("button", { name: "0 broken", exact: true })).toBeVisible();
+    await expect(health.getByText("3 critical", { exact: true })).toHaveCount(0);
+    await expect(page.getByText("No broken workloads", { exact: true })).toBeVisible();
+    await capture("published-continuity", "complete-empty");
+    await page.getByRole("tablist", { name: "Kubernetes views" }).getByRole("tab", { name: "Timeline", exact: true }).click();
+    await expect(page.getByText("image changed", { exact: true })).toBeVisible();
+    await expect(page.getByRole("tablist", { name: "Kubernetes views" }).getByRole("tab", { name: /Issues/ })).not.toContainText("90000");
+    await page.getByRole("group", { name: "Timeline window" }).getByRole("button", { name: "All retained", exact: true }).click();
+    await page.getByRole("combobox", { name: "Timeline kind", exact: true }).selectOption("Deployment");
+    await page.getByRole("combobox", { name: "Timeline namespace", exact: true }).click();
+    await page.getByRole("option", { name: "shop", exact: true }).click();
+    const timeline = page.getByRole("region", { name: "Kubernetes change timeline" });
+    await expect(timeline).toContainText("90000 events");
+    await timeline.getByRole("navigation", { name: "Timeline pages" }).getByRole("button", { name: /Next/ }).click();
+    await expect(timeline.getByText("replicas changed", { exact: true })).toBeVisible();
+    await expect(page.getByRole("combobox", { name: "Timeline kind" })).toHaveValue("Deployment");
+    const continued = replies.filter((reply) => reply.path.endsWith("/timeline") && new URLSearchParams(reply.query).get("cursor")?.startsWith("long+/"));
+    expect(continued.length).toBeGreaterThanOrEqual(2);
+    for (const reply of continued) {
+      const query = new URLSearchParams(reply.query);
+      expect(query.get("kind")).toBe("Deployment");
+      expect(query.get("namespace")).toBe("shop");
+      expect(query.get("since")).toBe("1970-01-01T00:00:00.000Z");
+    }
+    await capture("published-continuity", "empty-current-retained-history");
+    phase = "denied";
+    await page.getByRole("button", { name: "Refresh Kubernetes data" }).click();
+    await expect(page.getByRole("region", { name: "Kubernetes change timeline" })).toHaveCount(0);
+    await expect(page.locator("#kubernetes-view-panel")).not.toContainText("checkout");
+    await expect(page.locator("body")).not.toContainText("authorized fixture output");
+    await expect(page.locator('[data-sync-state="failed"]')).toHaveText("Failed");
+    await expect(page.getByText("Cluster permission denied", { exact: true })).toBeVisible();
+    await capture("published-continuity", "permission-denied");
+    await testInfo.attach("sanitized-response-bodies", { body: JSON.stringify(replies), contentType: "application/json" });
+  });
+}

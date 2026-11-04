@@ -90,6 +90,29 @@ afterEach(() => {
 });
 
 describe("ChatPage", () => {
+  it("prefills an issue investigation without creating a session or sending until requested", async () => {
+    renderPage("/agent/chat?provider=kubernetes&cluster=east&resource_id=apps~v1~deployments&namespace=shop&name=checkout&uid=root-uid&include_changes=true&issue=pod.crash_loop");
+    const composer = screen.getByRole("textbox", { name: "Message" }) as HTMLTextAreaElement;
+    expect(composer.value).toBe("Why is Deployment checkout crash looping?");
+    await waitFor(() => expect(api.listChatSessions).toHaveBeenCalled());
+    expect(api.createChatSession).not.toHaveBeenCalled();
+    expect(api.streamChatMessage).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(api.streamChatMessage).toHaveBeenCalledWith("session-1", "Why is Deployment checkout crash looping?", {
+      resource: { provider: "kubernetes", cluster: "east", resource_id: "apps~v1~deployments", namespace: "shop", name: "checkout", uid: "root-uid", include_changes: true },
+    }, expect.any(Function), expect.any(AbortSignal)));
+  });
+  it.each([true, false])("attaches only a valid bounded break-log time window, valid=%s", async (valid) => {
+    const from = "2026-10-17T12:00:00Z", to = valid ? "2026-10-17T12:07:00Z" : "2026-10-17T15:00:00Z";
+    renderPage(`/agent/chat?provider=kubernetes&cluster=east&resource_id=apps~v1~deployments&namespace=shop&name=checkout&logs_from=${from}&logs_to=${to}`);
+    fireEvent.change(screen.getByRole("textbox", { name: "Message" }), { target: { value: "Explain the break" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(api.streamChatMessage).toHaveBeenCalled());
+    const attachment = vi.mocked(api.streamChatMessage).mock.calls.at(-1)?.[2];
+    expect(attachment?.resource).toMatchObject({ cluster: "east", namespace: "shop", name: "checkout" });
+    expect(attachment?.time_range).toEqual(valid ? { start: from, end: to } : undefined);
+  });
+
   it("sends investigation identity and asks the server for bounded changes", async () => {
     renderPage("/agent/chat?provider=kubernetes&cluster=east&resource_id=apps~v1~deployments&namespace=shop&name=checkout&uid=checkout-uid&include_changes=true");
     fireEvent.change(screen.getByRole("textbox", { name: "Message" }), { target: { value: "What changed?" } });
@@ -197,7 +220,7 @@ describe("ChatPage", () => {
   });
 
   it("waits for a cluster selection before resource reads and keeps the attachment cluster", async () => {
-    const entry = { health: "healthy" as const, provider: "generic", nodes: 1, ready_nodes: 1, pods: 1, running_pods: 1, warnings: 0, sync: { state: "live" }, observed_at: "2026-10-09T12:00:00Z" };
+    const entry = { health: "healthy" as const, provider: "generic", nodes: 1, ready_nodes: 1, pods: 1, running_pods: 1, warnings: 0, sync: { state: "live", age_s: 0, partial: false }, observed_at: "2026-10-09T12:00:00Z" };
     vi.mocked(api.kubernetesClusters).mockResolvedValue({ multiple: true, clusters: [{ ...entry, id: "one" }, { ...entry, id: "two" }] });
     const client = { ...api, kubernetesOverview: vi.fn().mockResolvedValue({ cluster_id: "two" }), kubernetesSearch: vi.fn().mockResolvedValue({ items: [{ resource_id: "core~v1~pods", kind: "Pod", namespace: "shop", name: "api" }], truncated: false }) };
     const factory = vi.spyOn(apiModule, "createKubernetesApi").mockReturnValue(client);

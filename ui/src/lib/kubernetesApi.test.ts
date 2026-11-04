@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { api, clearSecret, createKubernetesApi, kubernetesClusterPath, setSecret } from "./api";
+import { focusedChanges } from "./kubernetesFocusedHistory";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -8,8 +9,160 @@ afterEach(() => {
 });
 
 describe("Kubernetes resource API", () => {
+  it("forwards raw break-log selectors and pinned nanosecond windows with cancellation", async () => {
+    const center = "2026-10-31T12:00:00.123456789Z";
+    const options = { occurrence_id: "selected", center, since: "2026-10-31T11:55:00.123456781Z", until: "2026-10-31T12:02:00.123456799Z", root_uid: "root", namespace: "shop" };
+    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ occurrence_id: "selected", coverage: { state: "pending", tip: false, gaps: [{ reason: "linked_pending", ready_at: center }] } })));
+    const signal = new AbortController().signal;
+    const result = await createKubernetesApi("east").kubernetesBreakLogs(options, signal);
+    expect(Object.fromEntries(new URL(String(fetch.mock.calls[0][0]), "http://localhost").searchParams)).toEqual({ ...options, cluster: "east" });
+    expect(fetch.mock.calls[0][1]?.signal).toBe(signal);
+    expect(result).toMatchObject({ occurrence_id: "selected", coverage: { state: "pending", tip: false } });
+  });
+  it("carries selected occurrence and center separately from date-free retained root identity", async () => {
+    const selected = { occurrence_id: "selected", root: { uid: "root" }, broke_at: "2026-10-14T12:00:00Z" };
+    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ items: [], selected_occurrence: selected, selection_status: "resolved" })));
+    const result = await createKubernetesApi("east").kubernetesIssues({ context: "persisted", root_uid: "root", namespace: "shop", occurrence_id: "selected", center: selected.broke_at });
+    expect(Object.fromEntries(new URL(String(fetch.mock.calls[0][0]), "http://localhost").searchParams)).toEqual({
+      context: "persisted", root_uid: "root", namespace: "shop", occurrence_id: "selected", center: selected.broke_at, cluster: "east",
+    });
+    expect(result.selected_occurrence).toEqual(selected);
+    expect(result.selection_status).toBe("resolved");
+  });
+
+  it.each(["changes", "crashes"] as const)("returns one raw focused %s page including empty continuations, without hidden paging or cursor restart", async route => {
+    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ items: [], next: "opaque-next", sync: { state: "ready", age_s: 0, partial: false } })));
+    const client = createKubernetesApi("east"), signal = new AbortController().signal;
+    const result = await client[route === "changes" ? "kubernetesChanges" : "kubernetesCrashes"]({ root_uid: "root", cursor: "position", limit: 100 }, signal, "single");
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(result.next).toBe("opaque-next");
+    expect(fetch.mock.calls[0][1]?.signal).toBe(signal);
+    fetch.mockReset().mockResolvedValue(new Response(JSON.stringify({ error: "Invalid query" }), { status: 400 }));
+    await expect(client[route === "changes" ? "kubernetesChanges" : "kubernetesCrashes"]({ root_uid: "root", cursor: "expired" }, signal, "single")).rejects.toMatchObject({ status: 400 });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("enforces the focused scan's actual HTTP request budget even on an empty history", async () => {
+    let page = 0;
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(JSON.stringify({ items: [], next: `cursor-${++page}`, sync: { state: "ready", age_s: 0, partial: false } })));
+    const signal = new AbortController().signal;
+    const client = createKubernetesApi("east");
+    const result = await focusedChanges(cursor => client.kubernetesChanges({ root_uid: "root", cursor, limit: 100 }, signal, "single"), signal);
+    expect(fetch).toHaveBeenCalledTimes(5);
+    expect(result.incomplete_range).toBe(true);
+    expect(result.next).toBe("cursor-5");
+  });
+  it("fetches persisted UID context independently of history dates and keeps its envelope separate", async () => {
+    const root = { kind: "Deployment", namespace: "shop", name: "retained-root", uid: "root-uid" };
+    const page = { items: [], totals: {}, truncated: false, sync: { state: "ready", age_s: 0, partial: false }, root_context: { root, occurrence: { root, rule: "resource.context", severity: "info", count: 0 }, retained: true } };
+    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify(page)));
+    const controller = new AbortController();
+    const result = await createKubernetesApi("east").kubernetesIssues({ root_uid: "root-uid", namespace: "shop", context: "persisted" }, controller.signal);
+    const url = new URL(String(fetch.mock.calls[0][0]), "http://localhost");
+    expect(url.pathname).toBe("/api/admin/kubernetes/issues");
+    expect(Object.fromEntries(url.searchParams)).toEqual({ cluster: "east", root_uid: "root-uid", namespace: "shop", context: "persisted" });
+    expect(fetch.mock.calls[0][1]?.signal).toBe(controller.signal);
+    expect(result).toEqual(page);
+    expect(result.items).toEqual([]);
+    expect(result.totals).toEqual({});
+  });
+  it.each(["issues", "timeline", "changes", "crashes"] as const)("follows empty %s evidence pages without changing opaque scope, filters or windows", async (route) => {
+    const fetch = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify({ items: [], next: "opaque+/=position", gaps: [{ from: "start", to: "end" }] })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ items: [{ id: "retained" }], total: 90000, next: "another+position" })));
+    const client = createKubernetesApi("east");
+    const options = { since: "2020-01-01T00:00:00Z", until: "2026-10-28T00:00:00Z", namespace: "shop", root_uid: "root", limit: 10000 };
+    const result = route === "issues" ? await client.kubernetesIssues({ ...options, severity: "critical", broken: true })
+      : route === "timeline" ? await client.kubernetesTimeline({ ...options, breaks: 1 })
+      : route === "changes" ? await client.kubernetesChanges({ ...options, kind: "Deployment", type: "deleted" })
+      : await client.kubernetesCrashes({ ...options, pod_uid: "pod" });
+    expect(result.items).toEqual([{ id: "retained" }]);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    const first = new URL(String(fetch.mock.calls[0][0]), "http://localhost");
+    const next = new URL(String(fetch.mock.calls[1][0]), "http://localhost");
+    expect(next.searchParams.get("cursor")).toBe("opaque+/=position");
+    next.searchParams.delete("cursor");
+    expect(next.toString()).toBe(first.toString());
+    expect(first.searchParams.get("cluster")).toBe("east");
+    expect(first.searchParams.get("since")).toBe(options.since);
+    expect(first.searchParams.get("until")).toBe(options.until);
+    expect(first.searchParams.get("limit")).toBe("500");
+    if (route === "timeline") expect(result).toMatchObject({ gaps: [{ from: "start", to: "end" }], total: 90000 });
+  });
+
+  it("restarts an expired file cursor once without mutating history and retains the exact query", async () => {
+    const fetch = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: "Invalid query" }), { status: 400 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ items: [{ id: "retained" }] })));
+    await createKubernetesApi("west").kubernetesChanges({ since: "2020-01-01T00:00:00Z", namespace: "shop", cursor: "expired", type: "deleted" });
+    const restarted = new URL(String(fetch.mock.calls[1][0]), "http://localhost");
+    expect(restarted.searchParams.has("cursor")).toBe(false);
+    expect(restarted.searchParams.get("since")).toBe("2020-01-01T00:00:00Z");
+    expect(restarted.searchParams.get("namespace")).toBe("shop");
+    expect(restarted.searchParams.get("cluster")).toBe("west");
+    expect(fetch.mock.calls.every((call) => !call[1]?.method || call[1]?.method === "GET")).toBe(true);
+  });
+
+  it("bounds empty-page work and rejects a nonadvancing continuation", async () => {
+    let page = 0;
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(JSON.stringify({ items: [], next: `cursor-${++page}` })));
+    const result = await api.kubernetesChanges();
+    expect(fetch).toHaveBeenCalledTimes(16);
+    expect(result.next).toBe("cursor-16");
+    fetch.mockReset().mockImplementation(async () => new Response(JSON.stringify({ items: [], next: "repeated" })));
+    await expect(api.kubernetesChanges()).rejects.toThrow("History continuation did not advance");
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("never follows history continuations after permission or credential denial", async () => {
+    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ error: "denied", code: "credential_unavailable" }), { status: 502 }));
+    await expect(api.kubernetesTimeline({ since: "2020-01-01T00:00:00Z", until: "2026-10-28T00:00:00Z", cursor: "position" })).rejects.toThrow();
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+  it("scopes issue alert reads and writes and sends only editable fields", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(() => Promise.resolve(new Response("{}")));
+    const client = createKubernetesApi("prod/eu+one");
+    const signal = new AbortController().signal;
+    await client.kubernetesIssueAlerts(signal);
+    await client.kubernetesSaveIssueAlerts({ enabled: true, level: "warning", can_write: true, enabled_at: "server-owned" } as Parameters<typeof client.kubernetesSaveIssueAlerts>[0]);
+    for (const [input] of fetchMock.mock.calls) {
+      const url = new URL(String(input), "http://localhost");
+      expect(url.pathname).toBe("/api/admin/kubernetes/issue-alerts");
+      expect(url.searchParams.get("cluster")).toBe("prod/eu+one");
+    }
+    expect(fetchMock.mock.calls[0][1]?.signal).toBe(signal);
+    expect(fetchMock.mock.calls[1][1]?.method).toBe("PUT");
+    expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toEqual({ enabled: true, level: "warning" });
+  });
+  it("scopes Agent settings writes and tests without sending server-owned metadata", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(() => Promise.resolve(new Response("{}")));
+    const client = createKubernetesApi("east");
+    const fields = { namespace: "namespace", pod: "pod", container: "container" };
+    const input = { learning: { logs: true, metrics: false, traces: false, scope: { include: ["shop"], exclude: [] } }, break_logs: { linked_source: "loki-prod", fields: { loki: fields, elasticsearch: fields, cloudwatchlogs: fields, graylog: fields, splunk: fields, signoz: fields } }, can_write: true, sources: [], detected: {} };
+    await client.kubernetesAgentSettings();
+    await client.kubernetesSaveAgentSettings(input);
+    await client.kubernetesTestLink("loki-prod", fields);
+    for (const [url] of fetchMock.mock.calls) expect(new URL(String(url), "http://localhost").searchParams.get("cluster")).toBe("east");
+    expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toEqual({ learning: input.learning, break_logs: input.break_logs });
+    expect(JSON.parse(String(fetchMock.mock.calls[2][1]?.body))).toEqual({ source: "loki-prod", fields });
+  });
+
+  it("preserves break-log filters, deleted Pod names and opaque paging within the cluster", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ lines: [{ pod: "deleted-api", pod_uid: "" }], next: "opaque+next" })));
+    const signal = new AbortController().signal;
+    const result = await createKubernetesApi("prod").kubernetesBreakLogs({ namespace: "shop", root_uid: "root", since: "2026-10-17T10:00:00Z", until: "2026-10-17T10:07:00Z", pods: ["deleted-api", "uid-two"], mode: "previous", level: "error", q: "timeout + retry", cursor: "opaque+next", limit: 500 }, signal);
+    const url = new URL(String(fetchMock.mock.calls[0][0]), "http://localhost");
+    expect(url.pathname).toBe("/api/admin/kubernetes/break-logs");
+    expect(url.searchParams.getAll("pods[]")).toEqual(["deleted-api", "uid-two"]);
+    expect(url.searchParams.get("cluster")).toBe("prod");
+    expect(url.searchParams.get("cursor")).toBe("opaque+next");
+    expect(url.searchParams.get("q")).toBe("timeout + retry");
+    expect(fetchMock.mock.calls[0][1]?.signal).toBe(signal);
+    expect(result.lines[0]).toEqual({ pod: "deleted-api", pod_uid: "" });
+  });
+
   it("scopes crash journal filters and requests only one retained page", async () => {
-    const page = { items: [], next: "next-page", retention_basis: "observed_at" };
+    const page = { items: [{ id: "retained" }], next: "next-page", retention_basis: "observed_at" };
     const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify(page)));
     const result = await createKubernetesApi("prod-eu").kubernetesCrashes({ namespace: "shop", root_uid: "root/one", since: "2026-10-16T10:00:00Z", until: "2026-10-16T11:00:00Z", limit: 100, cursor: "opaque+cursor" });
     const url = new URL(String(fetchMock.mock.calls[0][0]), "http://localhost");
@@ -36,7 +189,7 @@ describe("Kubernetes resource API", () => {
     expect(url.searchParams.getAll("cluster")).toEqual(["prod/eu+one"]);
   });
 
-  it("scopes every Kubernetes JSON route including all namespace continuation pages", async () => {
+  it("scopes every Kubernetes JSON route including cached namespaces and directed relations", async () => {
     const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
       const url = new URL(String(input), "http://localhost");
       return Promise.resolve(new Response(JSON.stringify({ items: [], pods: [], lines: [], truncated: false, ...(url.searchParams.get("resource_id") === "core~v1~namespaces" && !url.searchParams.has("continue") ? { continue: "page-two" } : {}) })));
@@ -44,7 +197,7 @@ describe("Kubernetes resource API", () => {
     const scoped = createKubernetesApi("prod-eu");
     await Promise.all([
       scoped.kubernetesOverview(), scoped.kubernetesOverviewGraph(), scoped.kubernetesIssues(), scoped.kubernetesChanges(), scoped.kubernetesCrashes(), scoped.kubernetesGraph(),
-      scoped.kubernetesNeighborhood({ kind: "Pod", name: "api" }), scoped.kubernetesTraffic(), scoped.kubernetesTop({ kind: "pod" }),
+      scoped.kubernetesNeighborhood({ kind: "Pod", name: "api" }), scoped.kubernetesRelated({ resource_id: "core~v1~pods", name: "api" }), scoped.kubernetesTraffic(), scoped.kubernetesTop({ kind: "pod" }),
       scoped.kubernetesNodes(), scoped.kubernetesNamespaces(), scoped.kubernetesNodePods("node-a"), scoped.kubernetesUsage(), scoped.kubernetesWorkloads(),
       scoped.kubernetesWorkload("Pod", "shop", "api"), scoped.kubernetesWorkloadLogs("Pod", "shop", "api"), scoped.kubernetesPodLogs("shop", "api"),
       scoped.kubernetesDiagnose("core~v1~pods", "shop", "api"), scoped.kubernetesReleases(), scoped.kubernetesRelease("shop", "api"), scoped.kubernetesGitOpsApps(),
@@ -156,24 +309,53 @@ describe("Kubernetes resource API", () => {
     expect(fetchMock).toHaveBeenCalledWith("/api/admin/kubernetes/resources?resource_id=core%7Ev1%7Enodes&limit=20&continue=next-token", expect.any(Object));
   });
 
-  it("collects every namespace continuation page and retains partial failures", async () => {
-    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
-      const url = String(input);
-      const page = url.includes("continue=")
-        ? { items: [{ resource_id: "core~v1~namespaces", kind: "Namespace", name: "payments" }], truncated: false, partial_failures: [{ class: "forbidden" }] }
-        : { items: [{ resource_id: "core~v1~namespaces", kind: "Namespace", name: "platform" }], continue: "namespace-next", truncated: true };
-      return Promise.resolve(new Response(JSON.stringify(page), { status: 200 }));
-    });
+  it("reads namespace names and honest sync status from the scoped cache endpoint", async () => {
+    const payload = { items: ["platform", "payments"], sync: { state: "ready", age_s: 1, partial: true }, partial_failures: [{ class: "forbidden" }] };
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify(payload), { status: 200 }));
+    expect(await createKubernetesApi("east").kubernetesNamespaces()).toEqual(payload);
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(["/api/admin/kubernetes/namespaces?cluster=east"]);
+  });
 
-    const result = await api.kubernetesNamespaces();
+  it("requests directed resource relationships without a neighborhood depth or node cap", async () => {
+    const graph = { nodes: [], edges: [], omitted: {}, sync: { state: "ready", age_s: 0, partial: false } };
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify(graph), { status: 200 }));
+    expect(await createKubernetesApi("east").kubernetesRelated({ resource_id: "apps~v1~deployments", namespace: "shop", name: "checkout" })).toEqual(graph);
+    expect(String(fetchMock.mock.calls[0][0])).toBe("/api/admin/kubernetes/graph/related?resource_id=apps%7Ev1%7Edeployments&name=checkout&namespace=shop&cluster=east");
+  });
 
-    expect(result.items?.map((item) => item.name)).toEqual(["platform", "payments"]);
-    expect(result.truncated).toBe(false);
-    expect(result.partial_failures).toEqual([{ class: "forbidden" }]);
-    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
-      "/api/admin/kubernetes/resources?resource_id=core%7Ev1%7Enamespaces&limit=20",
-      "/api/admin/kubernetes/resources?resource_id=core%7Ev1%7Enamespaces&limit=20&continue=namespace-next",
-    ]);
+  it("preserves root filtering on every changes cursor", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ items: [], sync: { state: "ready", age_s: 0, partial: false } }), { status: 200 }));
+    await api.kubernetesChanges({ root_uid: "workload", namespace: "shop", cursor: "page-two" });
+    const query = new URL(String(fetchMock.mock.calls[0][0]), "http://localhost").searchParams;
+    expect(query.get("root_uid")).toBe("workload");
+    expect(query.get("cursor")).toBe("page-two");
+  });
+
+  it("requests one scoped Timeline snapshot with exact resource identity and an unchanged opaque cursor", async () => {
+    const payload = { items: [{ id: "retained" }], next: "snapshot.cursor", total: 2400, crash_count: 600, counts: { change: 1600, crash: 600, break: 200 }, since: "2026-10-23T07:00:00Z", until: "2026-10-23T08:00:00Z", gaps: [], sync: { state: "ready", age_s: 0, partial: false } };
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(JSON.stringify(payload), { status: 200 }));
+    const client = createKubernetesApi("east");
+    const signal = new AbortController().signal;
+    const options = { since: payload.since, until: payload.until, namespace: "shop", resource_uid: "pod-uid", limit: 100 };
+    expect(await client.kubernetesTimeline(options, signal)).toEqual(payload);
+    await client.kubernetesTimeline({ ...options, cursor: payload.next }, signal);
+    const urls = fetchMock.mock.calls.map(([input]) => new URL(String(input), "http://localhost"));
+    expect(urls.every((url) => url.pathname === "/api/admin/kubernetes/timeline")).toBe(true);
+    expect(Object.fromEntries(urls[0].searchParams)).toEqual({ ...options, limit: "100", cluster: "east" });
+    expect(Object.fromEntries(urls[1].searchParams)).toEqual({ ...Object.fromEntries(urls[0].searchParams), cursor: "snapshot.cursor" });
+    expect(fetchMock.mock.calls[1][1]?.signal).toBe(signal);
+  });
+
+  it("scopes Pod crash totals and paging by Pod UID rather than namespace-wide client filtering", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ items: [], crash_count: 400 }), { status: 200 }));
+    await createKubernetesApi("east").kubernetesCrashes({ namespace: "shop", pod_uid: "pod-uid", cursor: "opaque" });
+    const query = new URL(String(fetchMock.mock.calls[0][0]), "http://localhost").searchParams;
+    expect(Object.fromEntries(query)).toEqual({ namespace: "shop", pod_uid: "pod-uid", cursor: "opaque", cluster: "east" });
+  });
+  it("encodes the saved namespace interest without changing cluster authorization scope", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ items: [], sync: { state: "syncing", age_s: 0, partial: false } }), { status: 200 }));
+    await createKubernetesApi("east").kubernetesNamespaces("payments");
+    expect(String(fetchMock.mock.calls[0][0])).toBe("/api/admin/kubernetes/namespaces?namespace=payments&cluster=east");
   });
 
   it("serializes workload filters and cursor without fetching a client-side 500-row inventory", async () => {

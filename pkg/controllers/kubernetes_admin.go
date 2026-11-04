@@ -48,16 +48,31 @@ func NewKubernetesAdminControllerWithRegistry(registry *kubernetes.ServiceRegist
 }
 
 func (controller *KubernetesAdminController) Register(router fiber.Router) {
-	group := router.Group("/admin/kubernetes", adminGatewayGuard, controller.requirePermission)
+	// The health report is the one Kubernetes answer that has to survive a dead
+	// credential: it carries the cluster's durable first ready moment, which is
+	// local state recorded before the fault. It is registered ahead of the strict
+	// chain below, which keeps its exact behaviour for every other route.
+	router.Get("/admin/kubernetes/sync", auditKubernetesSettings, adminGatewayGuard, controller.requireReportPermission, controller.requireSyncHealthView, controller.syncHealth)
+	group := router.Group("/admin/kubernetes", auditKubernetesSettings, adminGatewayGuard, controller.requirePermission)
 	group.Get("/clusters", controller.clusters)
 	group.Use(controller.requireInfrastructureView)
 	group.Get("/overview", controller.overview)
+	group.Get("/namespaces", controller.namespaces)
 	group.Get("/stream", controller.stream)
+	group.Get("/commits/stream", controller.commitStream)
 	group.Get("/changes", controller.changes)
+	group.Get("/timeline", controller.timeline)
 	group.Get("/crashes", controller.crashes)
+	group.Get("/break-logs", controller.breakLogs)
+	group.Get("/agent-settings", controller.agentSettings)
+	group.Get("/issue-alerts", controller.issueAlerts)
+	group.Put("/issue-alerts", controller.requireSettingsWrite, controller.saveIssueAlerts)
+	group.Put("/agent-settings", controller.requireSettingsWrite, controller.saveAgentSettings)
+	group.Post("/agent-settings/test-link", controller.requireSettingsWrite, controller.testLogLink)
 	group.Get("/graph", controller.graph)
 	group.Get("/graph/overview", controller.overviewGraph)
 	group.Get("/graph/neighborhood", controller.neighborhood)
+	group.Get("/graph/related", controller.related)
 	group.Get("/issues", controller.issues)
 	group.Get("/top", controller.top)
 	group.Get("/gitops/apps", controller.gitOpsApps)
@@ -79,23 +94,51 @@ func (controller *KubernetesAdminController) Register(router fiber.Router) {
 	group.Get("/pods/:namespace/:name/logs", controller.logs)
 	group.Get("/pods/:namespace/:name/logs/stream", controller.podLogStream)
 	group.Get("/usage", controller.usage)
+	group.Get("/usage-history", controller.usageHistory)
+	group.Get("/workloads/:kind/:name/logs/stream", controller.workloadLogStream)
 }
 
 func (controller *KubernetesAdminController) requireInfrastructureView(ctx *fiber.Ctx) error {
-	var service *kubernetes.Service
-	var err error
+	return controller.requireClusterView(ctx, false)
+}
+
+// requireSyncHealthView installs the cluster a health report is about. It answers
+// the one question that survives a dead credential, so a credential fault falls
+// back to the cluster's configured service instead of failing the request.
+func (controller *KubernetesAdminController) requireSyncHealthView(ctx *fiber.Ctx) error {
+	return controller.requireClusterView(ctx, true)
+}
+
+// requireClusterView installs the resolved cluster for a route. A report route
+// (reportable) is answered even when the credential is dead: resolution is strict
+// first, and only a credential fault falls back to the cluster's configured
+// service, which the report uses for local state alone — the published generation
+// and the inventory record — and never for a cluster read. Every other fault, and
+// every non-report route, keeps its existing answer.
+func (controller *KubernetesAdminController) requireClusterView(ctx *fiber.Ctx, reportable bool) error {
 	clusterID := strings.Clone(ctx.Query("cluster"))
 	if clusterID != "" && !core.CallerClusterAllowed(ctx.UserContext(), clusterID) {
 		return writeKubernetes(ctx, nil, kubernetes.ErrClusterNotFound)
 	}
-	if controller != nil && controller.resolve != nil {
+	var service *kubernetes.Service
+	var err error
+	if persistedHistoryRequest(ctx) && controller != nil && controller.registry != nil {
+		service, err = controller.registry.LocalReportService(middleware.OrgFromContext(ctx), clusterID)
+	} else if controller != nil && controller.resolve != nil {
 		service, err = controller.resolve(middleware.OrgFromContext(ctx), clusterID)
 	}
 	if err != nil {
-		return writeKubernetes(ctx, nil, err)
+		credentialFault := errors.Is(err, kubernetes.ErrCredentialUnavailable) || errors.Is(err, kubernetes.ErrUnauthorized)
+		if !reportable || !credentialFault {
+			return writeKubernetes(ctx, nil, connectorResolutionError(err))
+		}
+		service, err = controller.registry.LocalReportService(middleware.OrgFromContext(ctx), clusterID)
+		if err != nil {
+			return writeKubernetes(ctx, nil, connectorResolutionError(err))
+		}
 	}
 	if service == nil {
-		return ctx.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "Kubernetes connector is not configured"})
+		return writeKubernetes(ctx, nil, kubernetes.ErrConnectorNotConfigured)
 	}
 	if !core.CallerClusterAllowed(ctx.UserContext(), service.Scope().ClusterID) {
 		return writeKubernetes(ctx, nil, kubernetes.ErrClusterNotFound)
@@ -106,21 +149,164 @@ func (controller *KubernetesAdminController) requireInfrastructureView(ctx *fibe
 }
 
 func (controller *KubernetesAdminController) requirePermission(ctx *fiber.Ctx) error {
+	// The permission is answered before anything about the connector is looked
+	// up. Whether a connector exists and whether its credential still works are
+	// facts about the deployment, so reading them first would tell a caller
+	// without the permission which of them it is looking at.
+	if !callerCanViewInfrastructure(ctx) {
+		return refuseCallerInfrastructureView(ctx)
+	}
 	if controller == nil || controller.registry == nil || len(controller.registry.Clusters()) == 0 {
-		return ctx.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "Kubernetes connector is not configured"})
+		return writeKubernetes(ctx, nil, kubernetes.ErrConnectorNotConfigured)
 	}
-	if !controller.registry.Multiple() && controller.registry.ResolveOrg(middleware.OrgFromContext(ctx)) == nil {
-		return ctx.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "Kubernetes connector is not configured"})
+	if !controller.registry.Multiple() && !persistedHistoryRequest(ctx) {
+		// Resolving the org is where the credential is validated, so it is also
+		// where a configured cluster with a dead credential fails. That answer has
+		// to name the fault: "not configured" would send a surface to the setup
+		// card over a cluster that has data.
+		if _, err := controller.registry.ResolveCluster(middleware.OrgFromContext(ctx), ""); err != nil {
+			return writeKubernetes(ctx, nil, connectorResolutionError(err))
+		}
 	}
+	return ctx.Next()
+}
+
+func persistedHistoryRequest(ctx *fiber.Ctx) bool {
+	path := ctx.Path()
+	return strings.HasSuffix(path, "/timeline") || strings.HasSuffix(path, "/changes") ||
+		strings.HasSuffix(path, "/crashes") || strings.HasSuffix(path, "/commits/stream") ||
+		strings.HasSuffix(path, "/break-logs") || strings.HasSuffix(path, "/issues") &&
+		(ctx.Query("context") == "persisted" || ctx.Query("since") != "" || ctx.Query("until") != "" || ctx.Query("cursor") != "")
+}
+
+func (controller *KubernetesAdminController) commitStream(ctx *fiber.Ctx) error {
+	service := requestKubernetesService(ctx)
+	streamContext := ctx.UserContext()
+	wakeup, unsubscribe, err := service.SubscribeCommitNotifications()
+	if err != nil {
+		return writeKubernetes(ctx, nil, err)
+	}
+	initial, err := service.CommitStatus(streamContext)
+	if err != nil {
+		unsubscribe()
+		return writeKubernetes(ctx, nil, err)
+	}
+	// Streams are short leases: reconnect runs the gateway, license, session,
+	// org and current role gates again. No request-buffer-backed strings escape.
+	ctx.Set(fiber.HeaderContentType, "text/event-stream")
+	ctx.Set(fiber.HeaderCacheControl, "no-cache, no-store")
+	ctx.Set("X-Accel-Buffering", "no")
+	ctx.Context().SetBodyStreamWriter(func(writer *bufio.Writer) {
+		defer unsubscribe()
+		write := func(event string, value any, id uint64) bool {
+			raw, err := json.Marshal(value)
+			if err != nil {
+				return false
+			}
+			if _, err = fmt.Fprintf(writer, "id: %d\nevent: %s\ndata: %s\n\n", id, event, raw); err != nil {
+				return false
+			}
+			return writer.Flush() == nil
+		}
+		last := initial
+		if !write("committed", initial, initial.Revision) {
+			return
+		}
+		poll := time.NewTicker(time.Second)
+		defer poll.Stop()
+		lease := time.NewTimer(30 * time.Second)
+		defer lease.Stop()
+		refresh := func() bool {
+			readCtx, cancel := context.WithTimeout(streamContext, 2*time.Second)
+			current, err := service.CommitStatus(readCtx)
+			cancel()
+			if err != nil {
+				return false
+			}
+			if current.Revision != last.Revision {
+				if !write("committed", current, current.Revision) {
+					return false
+				}
+				last = current
+			}
+			age := max(0, time.Since(current.At).Seconds())
+			state, reason := "ready", ""
+			if age > 120 {
+				state, reason = "refreshing", "collection_stale"
+			}
+			return write("sync", fiber.Map{"state": state, "age": age, "reason": reason, "cluster_id": current.ClusterID}, current.Revision)
+		}
+		for {
+			select {
+			case <-streamContext.Done():
+				return
+			case <-lease.C:
+				return
+			case <-poll.C:
+				if !refresh() {
+					return
+				}
+			case <-wakeup:
+				if !refresh() {
+					return
+				}
+			}
+		}
+	})
+	return nil
+}
+
+// requireReportPermission is the permission gate for a route whose answer is a
+// report about the cluster rather than a read of it, so it asks only that a
+// connector is configured. Resolving an org validates the credential, and the
+// report has to be answerable exactly when that validation fails.
+func (controller *KubernetesAdminController) requireReportPermission(ctx *fiber.Ctx) error {
+	// Same order as every other route in the group: the permission comes first,
+	// so a caller without it learns nothing about whether a connector exists, and
+	// a caller with it still gets the report across a dead credential.
+	if !callerCanViewInfrastructure(ctx) {
+		return refuseCallerInfrastructureView(ctx)
+	}
+	if controller == nil || controller.registry == nil || len(controller.registry.Clusters()) == 0 {
+		return writeKubernetes(ctx, nil, kubernetes.ErrConnectorNotConfigured)
+	}
+	return ctx.Next()
+}
+
+// connectorResolutionError names a failed resolution of a connector this
+// deployment has configured. Only a credential fault is renamed: it becomes the
+// pair of "not configured" — the cluster is known and its stored data is still
+// there, only the identity that reads it is gone — while every other resolution
+// failure keeps the code its own fault already has.
+func connectorResolutionError(err error) error {
+	if !errors.Is(err, kubernetes.ErrCredentialUnavailable) && !errors.Is(err, kubernetes.ErrUnauthorized) {
+		return err
+	}
+	// The cause stays attached for classification and logging; the answer a client
+	// gets is rendered from the closed vocabulary, never from this text.
+	return fmt.Errorf("%w: %w", kubernetes.ErrConnectorCredentialUnresolved, err)
+}
+
+// callerCanViewInfrastructure answers the permission itself and records the
+// caller's authorization, but does not write a response or advance the chain. A
+// gate that still has to look at the deployment asks this first, so the answer it
+// gives an unauthorized caller cannot depend on what it would have found.
+func callerCanViewInfrastructure(ctx *fiber.Ctx) bool {
 	allowed, explicit := middleware.RequestPermission(ctx, string(core.PermissionInfrastructureView))
 	if !explicit || !allowed {
-		return ctx.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "infrastructure:view permission is required"})
+		return false
 	}
 	authorization := core.CallerAuthorization{Authenticated: true, Permissions: map[core.Permission]bool{core.PermissionInfrastructureView: true}}
 	if !core.CallerAuthorizationPresent(ctx.UserContext()) {
 		ctx.SetUserContext(core.WithCallerAuthorization(ctx.UserContext(), authorization))
 	}
-	return ctx.Next()
+	return true
+}
+
+// refuseCallerInfrastructureView is the one refusal every gated route gives a
+// caller without the permission: it names the permission, not the deployment.
+func refuseCallerInfrastructureView(ctx *fiber.Ctx) error {
+	return ctx.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "infrastructure:view permission is required"})
 }
 
 func (controller *KubernetesAdminController) clusters(ctx *fiber.Ctx) error {
@@ -137,6 +323,39 @@ func (controller *KubernetesAdminController) overview(ctx *fiber.Ctx) error {
 	return writeKubernetes(ctx, value, err)
 }
 
+func (controller *KubernetesAdminController) timeline(ctx *fiber.Ctx) error {
+	since, err := parseKubernetesTime(ctx.Query("since"))
+	if err != nil {
+		return writeKubernetes(ctx, nil, kubernetes.ErrInvalidArguments)
+	}
+	until, err := parseKubernetesTime(ctx.Query("until"))
+	if err != nil {
+		return writeKubernetes(ctx, nil, kubernetes.ErrInvalidArguments)
+	}
+	limit := 0
+	if raw := ctx.Query("limit"); raw != "" {
+		limit, err = strconv.Atoi(raw)
+		if err != nil || limit < 1 || limit > 200 {
+			return writeKubernetes(ctx, nil, kubernetes.ErrInvalidArguments)
+		}
+	}
+	breaksOnly := false
+	switch ctx.Query("breaks") {
+	case "", "0", "false":
+	case "1", "true":
+		breaksOnly = true
+	default:
+		return writeKubernetes(ctx, nil, kubernetes.ErrInvalidArguments)
+	}
+	if len(ctx.Context().QueryArgs().PeekMulti("breaks")) > 1 {
+		return writeKubernetes(ctx, nil, kubernetes.ErrInvalidArguments)
+	}
+	value, err := requestKubernetesService(ctx).Timeline(ctx.UserContext(), kubernetes.TimelineQuery{
+		Since: since, Until: until, Namespace: ctx.Query("namespace"), Kind: ctx.Query("kind"), RootUID: ctx.Query("root_uid"), PodUID: ctx.Query("pod_uid"), ResourceUID: ctx.Query("resource_uid"), Limit: limit, Cursor: ctx.Query("cursor"), BreaksOnly: breaksOnly,
+	})
+	return writeKubernetes(ctx, value, err)
+}
+
 func (controller *KubernetesAdminController) changes(ctx *fiber.Ctx) error {
 	since, err := parseKubernetesTime(ctx.Query("since"))
 	if err != nil {
@@ -148,7 +367,8 @@ func (controller *KubernetesAdminController) changes(ctx *fiber.Ctx) error {
 	}
 	value, err := requestKubernetesService(ctx).Changes(ctx.UserContext(), kubernetes.ChangeQuery{
 		Since: since, Until: until, Namespace: ctx.Query("namespace"), Kind: ctx.Query("kind"), Name: ctx.Query("name"),
-		Type: kubernetes.ChangeType(ctx.Query("type")), Limit: queryInt(ctx, "limit"), Cursor: ctx.Query("cursor"),
+		RootUID: ctx.Query("root_uid"),
+		Type:    kubernetes.ChangeType(ctx.Query("type")), Limit: queryInt(ctx, "limit"), Cursor: ctx.Query("cursor"),
 	})
 	return writeKubernetes(ctx, value, err)
 }
@@ -169,7 +389,7 @@ func (controller *KubernetesAdminController) crashes(ctx *fiber.Ctx) error {
 			return writeKubernetes(ctx, nil, kubernetes.ErrInvalidArguments)
 		}
 	}
-	value, err := requestKubernetesService(ctx).Crashes(ctx.UserContext(), kuberneteschanges.CrashQuery{Since: since, Until: until, Namespace: strings.Clone(ctx.Query("namespace")), RootUID: strings.Clone(ctx.Query("root_uid")), Limit: limit, Cursor: strings.Clone(ctx.Query("cursor"))})
+	value, err := requestKubernetesService(ctx).Crashes(ctx.UserContext(), kuberneteschanges.CrashQuery{Since: since, Until: until, Namespace: strings.Clone(ctx.Query("namespace")), RootUID: strings.Clone(ctx.Query("root_uid")), PodUID: strings.Clone(ctx.Query("pod_uid")), Limit: limit, Cursor: strings.Clone(ctx.Query("cursor"))})
 	if errors.Is(err, kuberneteschanges.ErrInvalidQuery) {
 		err = kubernetes.ErrInvalidArguments
 	}
@@ -223,6 +443,18 @@ func (controller *KubernetesAdminController) neighborhood(ctx *fiber.Ctx) error 
 	value, err := requestKubernetesService(ctx).Neighborhood(ctx.UserContext(), kubernetes.NeighborhoodQuery{
 		ResourceID: ctx.Query("resource_id"), Kind: ctx.Query("kind"), Namespace: ctx.Query("namespace"), Name: ctx.Query("name"),
 		Hops: queryInt(ctx, "hops"), MaxNodes: queryInt(ctx, "max_nodes"),
+	})
+	return writeKubernetes(ctx, value, err)
+}
+
+func (controller *KubernetesAdminController) namespaces(ctx *fiber.Ctx) error {
+	value, err := requestKubernetesService(ctx).Namespaces(ctx.UserContext(), ctx.Query("namespace"))
+	return writeKubernetes(ctx, value, err)
+}
+
+func (controller *KubernetesAdminController) related(ctx *fiber.Ctx) error {
+	value, err := requestKubernetesService(ctx).Related(ctx.UserContext(), kubernetes.NeighborhoodQuery{
+		ResourceID: ctx.Query("resource_id"), Namespace: ctx.Query("namespace"), Name: ctx.Query("name"),
 	})
 	return writeKubernetes(ctx, value, err)
 }
@@ -302,7 +534,7 @@ func (controller *KubernetesAdminController) stream(ctx *fiber.Ctx) error {
 					return
 				}
 			case <-poll.C:
-				_, refreshed, refreshErr := service.IndexSnapshot(streamContext, kinds...)
+				_, refreshed, refreshErr := service.CachedIndexSnapshot(streamContext, kinds...)
 				if refreshErr == nil && !write("sync", refreshed) {
 					return
 				}
@@ -333,7 +565,7 @@ func deltaMatchesNamespace(delta kubernetesindex.Delta, namespace string) bool {
 }
 func (controller *KubernetesAdminController) issues(ctx *fiber.Ctx) error {
 	args := ctx.Context().QueryArgs()
-	for _, key := range []string{"broken", "include", "root_uid"} {
+	for _, key := range []string{"broken", "include", "root_uid", "context", "occurrence_id", "center"} {
 		if len(args.PeekMulti(key)) > 1 {
 			return writeKubernetes(ctx, nil, kubernetes.ErrInvalidArguments)
 		}
@@ -351,12 +583,29 @@ func (controller *KubernetesAdminController) issues(ctx *fiber.Ctx) error {
 		broken = parsed
 	}
 	root := strings.Clone(ctx.Query("root_uid"))
-	if args.Has("root_uid") && (root == "" || include != "changes") {
+	contextMode := strings.Clone(ctx.Query("context"))
+	if args.Has("context") && contextMode != "persisted" {
+		return writeKubernetes(ctx, nil, kubernetes.ErrInvalidArguments)
+	}
+	occurrenceID := strings.Clone(ctx.Query("occurrence_id"))
+	center, centerErr := parseKubernetesTime(ctx.Query("center"))
+	if centerErr != nil || (args.Has("occurrence_id") || args.Has("center")) && contextMode != "persisted" || args.Has("occurrence_id") && occurrenceID == "" || args.Has("center") && center.IsZero() {
+		return writeKubernetes(ctx, nil, kubernetes.ErrInvalidArguments)
+	}
+	if args.Has("root_uid") && (root == "" || include != "changes" && contextMode != "persisted") {
+		return writeKubernetes(ctx, nil, kubernetes.ErrInvalidArguments)
+	}
+	since, timeErr := parseKubernetesTime(ctx.Query("since"))
+	if timeErr != nil {
+		return writeKubernetes(ctx, nil, kubernetes.ErrInvalidArguments)
+	}
+	until, timeErr := parseKubernetesTime(ctx.Query("until"))
+	if timeErr != nil {
 		return writeKubernetes(ctx, nil, kubernetes.ErrInvalidArguments)
 	}
 	value, err := requestKubernetesService(ctx).Issues(ctx.UserContext(), kubernetes.IssueOptions{
-		Namespace: ctx.Query("namespace"), Severity: ctx.Query("severity"), Kind: ctx.Query("kind"), Limit: queryInt(ctx, "limit"), Cursor: ctx.Query("cursor"),
-		Broken: broken, IncludeChanges: include == "changes", RootUID: root,
+		Since: since, Until: until, Namespace: ctx.Query("namespace"), Severity: ctx.Query("severity"), Kind: ctx.Query("kind"), Limit: queryInt(ctx, "limit"), Cursor: ctx.Query("cursor"),
+		Broken: broken, IncludeChanges: include == "changes", RootUID: root, Context: contextMode, OccurrenceID: occurrenceID, Center: center,
 	})
 	return writeKubernetes(ctx, value, err)
 }
@@ -409,7 +658,7 @@ func (controller *KubernetesAdminController) discovery(ctx *fiber.Ctx) error {
 	return writeKubernetes(ctx, value, err)
 }
 func (controller *KubernetesAdminController) list(ctx *fiber.Ctx) error {
-	value, err := requestKubernetesService(ctx).List(ctx.UserContext(), listOptions(ctx))
+	value, err := requestKubernetesService(ctx).CachedResources(ctx.UserContext(), listOptions(ctx))
 	return writeKubernetes(ctx, value, err)
 }
 func (controller *KubernetesAdminController) search(ctx *fiber.Ctx) error {
@@ -446,6 +695,13 @@ func (controller *KubernetesAdminController) workloadLogs(ctx *fiber.Ctx) error 
 	})
 	return writeKubernetes(ctx, value, err)
 }
+
+// syncHealth reports the complete inventory health of the cluster: every known
+// kind, not only the kinds one view asked for, so a gate can rely on it.
+func (controller *KubernetesAdminController) syncHealth(ctx *fiber.Ctx) error {
+	value, err := requestKubernetesService(ctx).SyncHealth(ctx.UserContext())
+	return writeKubernetes(ctx, value, err)
+}
 func (controller *KubernetesAdminController) events(ctx *fiber.Ctx) error {
 	typeFilter := ctx.Query("type")
 	if typeFilter == "" {
@@ -459,7 +715,7 @@ func (controller *KubernetesAdminController) logs(ctx *fiber.Ctx) error {
 	return writeKubernetes(ctx, value, err)
 }
 func (controller *KubernetesAdminController) usage(ctx *fiber.Ctx) error {
-	value, err := requestKubernetesService(ctx).Usage(ctx.UserContext(), ctx.Query("namespace"), queryInt(ctx, "limit"))
+	value, err := requestKubernetesService(ctx).UsagePage(ctx.UserContext(), ctx.Query("namespace"), queryInt(ctx, "limit"), ctx.Query("cursor"))
 	return writeKubernetes(ctx, value, err)
 }
 
@@ -481,6 +737,16 @@ func writeKubernetes(ctx *fiber.Ctx, value any, err error) error {
 	}
 	detail := kubernetes.DiagnoseClusterError(err, multiple, clusterID)
 	log.Printf("kubernetes admin failure: code=%s retryable=%t", detail.Code, detail.Retryable)
+	// A connector fault can still have a report to give. The cluster's durable
+	// first ready moment is local state, so it survives the credential that wrote
+	// it, and a surface needs it exactly when every cluster read is failing. The
+	// route asked what this cluster's inventory state is and the report answers
+	// error, so it is served as that answer: a failure status makes the one field
+	// that says whether the cluster ever worked unreachable to a client that
+	// discards error bodies.
+	if report, ok := kubernetes.SyncHealthReport(err); ok {
+		return ctx.JSON(report)
+	}
 	status := fiber.StatusBadGateway
 	var throttled *kubernetes.ErrThrottled
 	switch {
@@ -489,12 +755,35 @@ func writeKubernetes(ctx *fiber.Ctx, value any, err error) error {
 		ctx.Set(fiber.HeaderRetryAfter, strconv.Itoa(max(1, int(throttled.RetryAfter.Seconds()))))
 	case errors.Is(err, kubernetes.ErrInvalidArguments), errors.Is(err, kubernetes.ErrInvalidEndpoint), errors.Is(err, kubernetes.ErrClusterRequired):
 		status = fiber.StatusBadRequest
+	case errors.Is(err, kubernetes.ErrRequestTooLarge):
+		// Explicit and bounded: the request is refused before anything is parsed,
+		// so an intermediary's header limit can never answer in silence instead.
+		status = fiber.StatusBadRequest
 	case errors.Is(err, kubernetes.ErrCompleteGraphLimit):
 		status = fiber.StatusRequestEntityTooLarge
 	case errors.Is(err, kubernetes.ErrIndexStreamBusy):
 		status = fiber.StatusTooManyRequests
+	case errors.Is(err, kubernetes.ErrLogStreamBusy):
+		status = fiber.StatusTooManyRequests
+		// A bounded backoff hint, not a guarantee that another viewer has closed.
+		ctx.Set(fiber.HeaderRetryAfter, "2")
 	case errors.Is(err, kubernetes.ErrClusterUnavailable):
 		status = fiber.StatusServiceUnavailable
+	case errors.Is(err, kubernetes.ErrConnectorNotConfigured):
+		status = fiber.StatusServiceUnavailable
+	case errors.Is(err, kubernetes.ErrConnectorCredentialUnresolved):
+		// A configured connector whose credential cannot be resolved is a state of
+		// this server, not of the upstream API: 503 says the request can be retried
+		// once the identity is restored, where 502 would blame a gateway.
+		status = fiber.StatusServiceUnavailable
+	case errors.Is(err, kubernetes.ErrTimelineContention):
+		status = fiber.StatusServiceUnavailable
+		ctx.Set(fiber.HeaderRetryAfter, "1")
+	case errors.Is(err, kubernetes.ErrInventoryNotReady):
+		// A stale or incomplete index is a retryable state of Versus, so it is
+		// never reported as a permission problem.
+		status = fiber.StatusServiceUnavailable
+		ctx.Set(fiber.HeaderRetryAfter, strconv.Itoa(max(1, int(kubernetes.InventoryRetryAfter(err).Seconds()))))
 	case errors.Is(err, kubernetes.ErrGraphIncomplete):
 		status = fiber.StatusServiceUnavailable
 	case errors.Is(err, kubernetes.ErrForbidden):
@@ -503,6 +792,12 @@ func writeKubernetes(ctx *fiber.Ctx, value any, err error) error {
 		status = fiber.StatusNotFound
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, kubernetes.ErrOperationBudget):
 		status = fiber.StatusGatewayTimeout
+	}
+	switch detail.Code {
+	case "history_store_timeout", "history_store_unavailable", "history_not_established", "history_upgrading":
+		status = fiber.StatusServiceUnavailable
+	case "history_authority_denied", "authority_mismatch":
+		status = fiber.StatusForbidden
 	}
 	response := fiber.Map{
 		"error":     detail.Message,

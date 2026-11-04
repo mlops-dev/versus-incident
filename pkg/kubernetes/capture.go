@@ -8,7 +8,6 @@ import (
 	"time"
 
 	kubebreaks "github.com/VersusControl/versus-incident/pkg/kubernetes/breaks"
-
 	kubechanges "github.com/VersusControl/versus-incident/pkg/kubernetes/changes"
 	kubeindex "github.com/VersusControl/versus-incident/pkg/kubernetes/index"
 	"github.com/VersusControl/versus-incident/pkg/storage"
@@ -16,11 +15,13 @@ import (
 )
 
 type CaptureStatus struct {
-	Mode         string                       `json:"mode"`
-	Reason       string                       `json:"reason,omitempty"`
-	LastCycleAt  *time.Time                   `json:"last_cycle_at,omitempty"`
-	Behind       bool                         `json:"behind"`
-	Verification *projectedVerificationStatus `json:"verification,omitempty"`
+	EvidenceMode  string                       `json:"evidence_mode,omitempty"`
+	EvidenceError string                       `json:"evidence_error,omitempty"`
+	Mode          string                       `json:"mode"`
+	Reason        string                       `json:"reason,omitempty"`
+	LastCycleAt   *time.Time                   `json:"last_cycle_at,omitempty"`
+	Behind        bool                         `json:"behind"`
+	Verification  *projectedVerificationStatus `json:"verification,omitempty"`
 }
 
 type captureLoop struct {
@@ -71,7 +72,7 @@ func (service *Service) CaptureStatus() CaptureStatus {
 	loop := service.changes.captures[service.indexScope()]
 	service.changes.mu.Unlock()
 	if loop == nil {
-		return service.effectiveCaptureStatus()
+		return service.withEvidenceStatus(service.effectiveCaptureStatus())
 	}
 	loop.mu.Lock()
 	defer loop.mu.Unlock()
@@ -80,17 +81,15 @@ func (service *Service) CaptureStatus() CaptureStatus {
 		at := *status.LastCycleAt
 		status.LastCycleAt = &at
 	}
-	return status
+	return service.withEvidenceStatus(status)
 }
 
 func (service *Service) StartCapture(parent context.Context) {
 	if service == nil || service.client == nil || service.changes == nil || parent == nil {
 		return
 	}
-	validation, stopValidation := context.WithTimeout(parent, 10*time.Second)
-	err := service.validateCredential(validation)
-	stopValidation()
-	if err != nil {
+	service.startInventory(parent)
+	if service.identity.ctx.Err() != nil {
 		return
 	}
 	effective := service.effectiveCaptureStatus()
@@ -115,9 +114,14 @@ func (service *Service) StartCapture(parent context.Context) {
 	}
 	loop := &captureLoop{ctx: ctx, cancel: cancel, done: make(chan struct{}), owner: uuid.NewString(), next: map[string]time.Time{}, success: map[string]time.Time{}, completed: map[string]time.Time{}, gapFrom: map[string]time.Time{}, status: effective}
 	service.changes.captures[scope] = loop
+	_, settleStorage := service.changes.provider.(storage.BlobCAS)
 	service.changes.mu.Unlock()
 	if effective.Mode == "demand" {
-		close(loop.done)
+		if settleStorage && effective.Reason == "" {
+			go service.runDemandBreakSettles(loop)
+		} else {
+			close(loop.done)
+		}
 		if effective.Reason != "" {
 			log.Printf("kubernetes: capture using demand mode: %s", effective.Reason)
 		}
@@ -164,7 +168,22 @@ func (service *Service) StopCapture() {
 	service.changes.mu.Lock()
 	scope := service.indexScope()
 	service.changes.stopped[scope] = true
+	inventory := service.changes.inventories[scope]
+	if inventory != nil && inventory.cancel != nil {
+		inventory.cancel()
+	}
 	loop := service.changes.captures[scope]
+	logDone := service.changes.logDone[scope]
+	var alertDone chan struct{}
+	if window := service.changes.issueAlerts[scope]; window != nil && window.active {
+		alertDone = window.done
+		if window.cancel != nil {
+			window.cancel()
+		}
+	}
+	if cancel := service.changes.logCancel[scope]; cancel != nil {
+		cancel()
+	}
 	refreshes := []*indexRefreshCall{}
 	for key, call := range service.changes.refreshes {
 		if key.scope == scope {
@@ -177,12 +196,24 @@ func (service *Service) StopCapture() {
 		refreshes = append(refreshes, call)
 	}
 	service.changes.mu.Unlock()
+	if inventory != nil && inventory.done != nil {
+		<-inventory.done
+	}
 	if loop != nil {
 		loop.cancel()
+	}
+	service.stopUsageInterestWorker()
+	if loop != nil {
 		<-loop.done
 	}
 	for _, refresh := range refreshes {
 		<-refresh.done
+	}
+	if logDone != nil {
+		<-logDone
+	}
+	if alertDone != nil {
+		<-alertDone
 	}
 }
 
@@ -197,9 +228,27 @@ func (registry *ServiceRegistry) StartCapture(ctx context.Context) {
 	}
 	registry.captureContext = ctx
 	context.AfterFunc(ctx, registry.Close)
-	services := make([]*Service, 0, len(registry.services))
-	for _, service := range registry.services {
-		services = append(services, service)
+	services := []*Service{}
+	for _, entry := range registry.entries {
+		if entry.Service == nil {
+			continue
+		}
+		entry.Service.changes.mu.Lock()
+		if !entry.Service.changes.evidenceEnabled {
+			entry.Service.changes.stores = make(map[kubeindex.Scope]*kubechanges.Store)
+		}
+		entry.Service.changes.evidenceEnabled = true
+		entry.Service.changes.mu.Unlock()
+		services = append(services, entry.Service)
+		r := entry.Service.recovery
+		if r == nil {
+			r = &clusterRecovery{}
+			entry.Service.recovery = r
+			registry.recoveries[entry.Info.ID] = r
+		}
+		child, cancel := context.WithCancel(ctx)
+		r.cancel, r.done = cancel, make(chan struct{})
+		go registry.superviseCluster(child, entry.Info.ID, r)
 	}
 	registry.mu.Unlock()
 	for _, service := range services {
@@ -219,11 +268,21 @@ func (registry *ServiceRegistry) CloseContext(ctx context.Context) error {
 	if registry.closeDone == nil {
 		registry.closed = true
 		registry.closeDone = make(chan struct{})
+		recoveryDone := []chan struct{}{}
+		for _, r := range registry.recoveries {
+			if r.cancel != nil {
+				r.cancel()
+				recoveryDone = append(recoveryDone, r.done)
+			}
+		}
 		services := make([]*Service, 0, len(registry.services))
 		for _, service := range registry.services {
 			services = append(services, service)
 		}
 		go func() {
+			for _, done := range recoveryDone {
+				<-done
+			}
 			var workers sync.WaitGroup
 			for _, service := range services {
 				workers.Add(1)
@@ -251,6 +310,12 @@ func (registry *ServiceRegistry) DeregisterCluster(clusterID string) {
 		return
 	}
 	registry.mu.Lock()
+	var recoveryDone chan struct{}
+	if r := registry.recoveries[clusterID]; r != nil && r.cancel != nil {
+		r.cancel()
+		recoveryDone = r.done
+	}
+	delete(registry.recoveries, clusterID)
 	services := []*Service{}
 	for key, service := range registry.services {
 		if service.scope.ClusterID == clusterID {
@@ -266,6 +331,9 @@ func (registry *ServiceRegistry) DeregisterCluster(clusterID string) {
 	}
 	registry.entries = entries
 	registry.mu.Unlock()
+	if recoveryDone != nil {
+		<-recoveryDone
+	}
 	for _, service := range services {
 		service.StopCapture()
 	}
@@ -324,12 +392,14 @@ func (service *Service) captureOwned(loop *captureLoop, store *kubechanges.Store
 	loop.ownedContext = ownedContext
 	loop.mu.Unlock()
 	now := time.Now().UTC()
-	if previous, err := store.ReadWindow(now.Add(-24*time.Hour), now, now); err == nil {
-		loop.mu.Lock()
-		for kind, interval := range previous.Coverage {
-			loop.gapFrom[kind] = interval.To
+	if service.evidenceStore() == nil {
+		if previous, err := store.ReadWindow(now.Add(-24*time.Hour), now, now); err == nil {
+			loop.mu.Lock()
+			for kind, interval := range previous.Coverage {
+				loop.gapFrom[kind] = interval.To
+			}
+			loop.mu.Unlock()
 		}
-		loop.mu.Unlock()
 	}
 	renewDone := make(chan struct{})
 	go func() {
@@ -361,9 +431,15 @@ func (service *Service) captureOwned(loop *captureLoop, store *kubechanges.Store
 			}
 		}
 	}()
+	usageDone := make(chan struct{})
+	go service.runUsageSampler(ownedContext, usageDone)
+	settleDone := make(chan struct{})
+	go service.runBreakSettles(ownedContext, loop.owner, settleDone)
 	defer func() {
 		cancelOwned()
 		<-renewDone
+		<-usageDone
+		<-settleDone
 		loop.mu.Lock()
 		loop.owned = false
 		loop.ownedContext = nil
@@ -382,7 +458,7 @@ func (service *Service) captureOwned(loop *captureLoop, store *kubechanges.Store
 		}
 		loop.mu.Unlock()
 		if len(due) > 0 {
-			_, _, err := service.IndexSnapshot(ownedContext, due...)
+			_, _, err := service.IndexSnapshot(context.WithValue(ownedContext, cachedCaptureContextKey{}, true), due...)
 			if err != nil && !errors.Is(err, context.Canceled) {
 				loop.mu.Lock()
 				loop.status.Behind = true
@@ -421,6 +497,19 @@ func (service *Service) captureCycleWithCrashes(store *kubechanges.Store, deltas
 	}
 	collected, gaps := drainIndexChanges(service.scope.ClusterID, deltas, started, now, continuous)
 	collected = append(collected, kubechanges.Reconstruct(service.scope.ClusterID, snapshot.Records, now)...)
+	byUID := make(map[string]kubeindex.Record, len(snapshot.Records))
+	for _, record := range snapshot.Records {
+		byUID[record.UID] = record
+	}
+	for i := range collected {
+		record, exists := byUID[collected[i].UID]
+		if !exists {
+			record, exists = byUID[collected[i].RootUID]
+		}
+		if exists {
+			collected[i].RootUID = kubebreaks.Root(record, byUID).UID
+		}
+	}
 	partial := false
 	for kind, state := range snapshot.Kinds {
 		if state.Partial && !(kind == "Secret" || kind == "ControllerRevision") {
@@ -428,11 +517,22 @@ func (service *Service) captureCycleWithCrashes(store *kubechanges.Store, deltas
 		}
 	}
 	events, crashGaps, podRead := crashes.resolve(snapshot, now)
+	broken, deferredRoots := classifyReadyBreaks(snapshot, now)
 	if loop == nil || loop.status.Mode == "demand" {
-		if err := store.CommitCapture(collected, gaps, nil, "", now, events, crashGaps, podRead); err != nil {
+		owner := ""
+		var ownedContext context.Context
+		if loop != nil {
+			loop.mu.Lock()
+			if loop.owned && loop.ownedContext != nil && loop.ownedContext.Err() == nil {
+				owner, ownedContext = loop.owner, loop.ownedContext
+			}
+			loop.mu.Unlock()
+		}
+		if err := service.commitLegacyCapture(store, collected, gaps, nil, owner, now, events, crashGaps, podRead); err != nil {
 			return err
 		}
-		service.rememberBreaks(kubebreaks.Classify(snapshot.Records, now), "", now, partial)
+		service.rememberBreaks(broken, "", now, partial, deferredRoots...)
+		service.enqueueBreakLogs(snapshot, owner, ownedContext)
 		return nil
 	}
 	loop.mu.Lock()
@@ -443,6 +543,18 @@ func (service *Service) captureCycleWithCrashes(store *kubechanges.Store, deltas
 	coverage := map[string]kubechanges.Gap{}
 	success := map[string]time.Time{}
 	behind := false
+	if loop.next == nil {
+		loop.next = map[string]time.Time{}
+	}
+	if loop.success == nil {
+		loop.success = map[string]time.Time{}
+	}
+	if loop.completed == nil {
+		loop.completed = map[string]time.Time{}
+	}
+	if loop.gapFrom == nil {
+		loop.gapFrom = map[string]time.Time{}
+	}
 	for _, kind := range kinds {
 		cadence, tracked := captureCadences[kind]
 		if !tracked {
@@ -458,6 +570,9 @@ func (service *Service) captureCycleWithCrashes(store *kubechanges.Store, deltas
 				behind = true
 			}
 			loop.next[kind] = now.Add(cadence)
+			if state.Error == "syncing" || state.State == "" || state.State == "warming" {
+				loop.next[kind] = now.Add(250 * time.Millisecond)
+			}
 			continue
 		}
 		observed := state.ObservedAt
@@ -465,7 +580,12 @@ func (service *Service) captureCycleWithCrashes(store *kubechanges.Store, deltas
 			observed = now
 		}
 		previous := loop.success[kind]
-		if !previous.IsZero() && !observed.After(previous) {
+		checkpoint := maxTime(previous, loop.gapFrom[kind])
+		if !checkpoint.IsZero() && !observed.After(checkpoint) {
+			if previous.IsZero() || checkpoint.After(previous) {
+				success[kind] = checkpoint
+				loop.next[kind] = now.Add(cadence)
+			}
 			continue
 		}
 		loop.next[kind] = now.Add(cadence)
@@ -483,11 +603,13 @@ func (service *Service) captureCycleWithCrashes(store *kubechanges.Store, deltas
 		}
 		success[kind] = observed
 	}
-	if err := store.CommitCapture(collected, gaps, coverage, loop.owner, now, events, crashGaps, podRead); err != nil {
+	if err := service.commitLegacyCapture(store, collected, gaps, coverage, loop.owner, now, events, crashGaps, podRead); err != nil {
 		loop.status.Behind = true
 		return err
 	}
-	service.rememberBreaks(kubebreaks.Classify(snapshot.Records, now), "", now, partial)
+	service.rememberBreaks(broken, "", now, partial, deferredRoots...)
+	service.evaluateIssueAlertsWithDeferred(broken, deferredRoots, loop.owner, now, partial)
+	service.enqueueBreakLogs(snapshot, loop.owner, loop.ownedContext)
 	for kind, at := range success {
 		loop.success[kind] = at
 	}
@@ -531,4 +653,32 @@ func drainIndexChanges(cluster string, deltas <-chan kubeindex.Delta, started, n
 		}
 	}
 	return result, gaps
+}
+
+func (service *Service) commitLegacyCapture(store *kubechanges.Store, collected []Change, gaps []kubechanges.Gap, coverage map[string]kubechanges.Gap, owner string, now time.Time, events []kubechanges.CrashEvent, crashGaps []kubechanges.Gap, podRead bool) error {
+	if service.evidenceStore() != nil {
+		return nil
+	}
+	return store.CommitCapture(collected, gaps, coverage, owner, now, events, crashGaps, podRead)
+}
+
+func (service *Service) withEvidenceStatus(status CaptureStatus) CaptureStatus {
+	service.changes.mu.Lock()
+	enabled := service.changes.evidenceEnabled
+	cache := service.changes.inventories[service.indexScope()]
+	provider := service.changes.provider
+	service.changes.mu.Unlock()
+	if !enabled {
+		return status
+	}
+	status.EvidenceMode = "unsupported"
+	if store, ok := provider.(storage.EvidenceStore); ok {
+		status.EvidenceMode = store.EvidencePolicy().Mode
+	}
+	if cache != nil {
+		cache.mu.RLock()
+		status.EvidenceError = cache.generation.EvidenceFailure
+		cache.mu.RUnlock()
+	}
+	return status
 }

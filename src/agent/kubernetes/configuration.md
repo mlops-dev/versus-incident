@@ -8,13 +8,7 @@ fleet navigation, see [Multi-Cluster](/agent/kubernetes/multi-cluster).
 
 Configure `connectors.kubernetes` at the root of `config.yaml`, or in an optional
 `connectors.yaml` file beside it. The examples below use the same root
-`connectors:` wrapper in either file. Tool execution settings remain in
-`tools.yaml`. Reader credentials belong in `connectors.kubernetes.auth`; action
-credentials are configured separately in `connectors.kubernetes.actions.auth`.
-
-Omit `multiple` or set `multiple: false` for the single-cluster form below.
-Do not include `clusters` in that form. With `multiple: true`, put all connection,
-auth, and action settings inside each `clusters` entry instead.
+`connectors:` wrapper in either file.
 
 ## Authentication
 
@@ -231,14 +225,68 @@ for continuous capture in east and demand capture in west. Helm values use
 inside each `connectors.kubernetes.clusters` entry for multiple clusters.
 Restart Versus after configuration changes.
 
-History is retained for up to 24 hours; gaps may remain. Related changes are
-investigation clues, not proof of the cause. Configuration-change records do
-not expose Secret contents.
+### Linked break-log source
+
+In the cluster's **Agent** tab, link an already configured Loki, Elasticsearch,
+SigNoz, Graylog, CloudWatch Logs or Splunk source. Verify its Kubernetes field
+mapping and workload scope with **Test link**, then save. This extends
+[Logs at break](auto-detect-issue.md#linked-source-and-ingestion-delays);
+it does not change current/live logs.
+
+| Saved cluster setting | Value |
+| --- | --- |
+| `break_logs.linked_source` | Name of the configured log source selected in the Agent tab. |
+| `break_logs.fields` | Existing per-source Kubernetes field mappings. |
+| `break_logs.ingest_delay` | Optional integer seconds, **0–3600** inclusive. Blank/absent uses the source default; `0` is an explicit zero-delay estimate. |
+
+These are saved Agent settings, not `connectors.kubernetes` YAML keys.
+Use **Ingestion delay override (seconds)** only when needed. Built-in estimates
+are **30s** for Loki, **60s** for Elasticsearch/SigNoz/Graylog, and **120s** for
+CloudWatch Logs/Splunk. Readiness is the selected window end plus this delay:
+there is no ingestion watermark or guaranteed completion time. Background
+settling is automatic when a source is linked; it has no separate enable setting.
+
+### Break-log evidence limits
+
+Raw break-log excerpts and identity metadata are bounded on both file and
+PostgreSQL storage, separately from general Timeline history:
+
+| Evidence | Limit |
+| --- | --- |
+| Raw snapshots and their metadata | **24 hours**, **2,000 snapshots**, **8 MiB serialized state including metadata**. |
+| Identity history | **1 MiB** total reservation per evidence scope; **40 Pods** and **64 KiB** per namespace/root UID. |
+| All identity metadata | **2 MiB** within the overall 8 MiB cap. |
+| Break identity manifest | Up to **20 Pods per root occurrence**, retained within the same 24-hour horizon and metadata budget. |
+
+Sampling or eviction of healthy and retired Pod identities leaves explicit
+coverage gaps scoped to the affected root/namespace; loss markers are retained
+for the 24-hour horizon. Under pressure, root markers may be coarsened to the
+affected namespace. These budgets do not guarantee all-fleet identity coverage
+or retention of every excerpt for a full day. Settled excerpts may outlast source
+retention only within the same limits; they are not a long-term archive.
+
+Each self-hosted deployment has one organization: OSS writes and reads `default`;
+a licensed deployment writes its licensed organization and reads
+`[licensed organization, default]`. The two concurrent background-settle slots
+are shared across the deployment, not multiplied by organization or cluster.
+Current Kubernetes namespace authority still applies to reads and settling.
+
+### History storage
+
+| Backend | Kubernetes evidence policy |
+| --- | --- |
+| File | Per evidence scope, up to **24 hours**, **5,000 history records**, and a **4 MiB serialized evidence-state budget**. Older history is pruned to fit; active issue state is protected. If protected state still cannot fit, the commit fails rather than deleting active state. Persist the data directory to survive restarts. |
+| [PostgreSQL](/configuration/postgres-storage) | No application-imposed history age, total-record or total-byte retention limit, and no automatic Kubernetes-history pruning. Operators manage capacity and any explicit deletion/lifecycle policy. |
+| Memory | Ephemeral: evidence is lost when the process stops. |
+
+Bounded pages, query windows and per-operation payload limits constrain work,
+not PostgreSQL history retention. Choosing a longer time range cannot recover
+uncaptured or file-pruned evidence.
 
 | Symptom | What to check |
 | --- | --- |
 | Configured continuous capture reports effective Demand | Check the reported reason. Projected ServiceAccount tokens must be verifiable against the cluster API server. Unverified rotating or cloud identities, and unsupported storage, fall back to demand; selecting continuous alone does not guarantee coverage. |
-| History has gaps or is unavailable | Check capture mode, runtime uptime, reader permissions, and the 24-hour retention window. Revoked credentials stop capture; missing permissions leave incomplete history. Expand the history warnings rather than assuming nothing changed. |
+| History has gaps or is unavailable | Check capture mode, runtime uptime, current reader permissions, and the backend's history policy above. Revoked credentials stop capture; missing permissions leave incomplete history. Expand the history warnings rather than assuming nothing changed. |
 | Multiple replicas need continuous history | Use shared PostgreSQL storage and the same connector configuration on current versions. Duplicate-free capture is verified for static readers and verified projected ServiceAccount readers, not every cloud identity. Confirm effective continuous capture on each replica. Stop all old capture instances before upgrading; do not run old and new capture together. |
 | A large cluster responds slowly | Large inventories, including around 50,000 resources, can still be slow. Retry the read. Temporarily switching to demand may help reduce background work, but is not a guaranteed fix and can leave idle history gaps. |
 
@@ -262,7 +310,7 @@ kind: ClusterRole
 metadata: {name: versus-kubernetes-reader}
 rules:
 - apiGroups: [""]
-  resources: [nodes, namespaces, pods, services, events, configmaps, persistentvolumeclaims, persistentvolumes]
+  resources: [nodes, namespaces, pods, services, events, configmaps, serviceaccounts, secrets, persistentvolumeclaims, persistentvolumes]
   verbs: [get, list]
 - apiGroups: [""]
   resources: [pods/log]
@@ -309,12 +357,13 @@ roleRef:
   name: versus-kubernetes-reader
 ```
 
-Secrets are deliberately omitted by default. Resource reports project only
-referenced Secret key names; grant `get,list` on core `secrets` separately only
-when that projection is required. Gateway API reads are also optional: add
-`get,list` for `gateway.networking.k8s.io` `gateways` and `httproutes`, or set
-`kubernetesReaderRBAC.gatewayAPI=true` in the chart, only on clusters where
-those CRDs are installed.
+The shipped role reads Secret metadata only. Resource reports project Secret
+names, labels, and referenced key names; Secret values are never projected. The
+grant is part of the role above, so remove `secrets` from your own role or
+binding if you want Secrets invisible to Versus. Gateway API reads are also
+optional: add `get,list` for `gateway.networking.k8s.io` `gateways` and
+`httproutes`, or set `kubernetesReaderRBAC.gatewayAPI=true` in the chart, only on
+clusters where those CRDs are installed.
 
 For least privilege, replace `ClusterRole`/`ClusterRoleBinding` with a `Role`
 and `RoleBinding` in each observed namespace, remove nodes/namespaces and node
@@ -407,10 +456,11 @@ kubernetesReaderRBAC:
 
 The chart defaults include `clusterID: default`, `timeout: 10s`,
 `discoveryTTL: 5m`, `actions.enable: false`, `actions.maxReplicas: 20`, and
-`actions.timeout: 15s`. Manage Secret-name projection grants separately;
-Gateway API grants use `kubernetesReaderRBAC.gatewayAPI: true` and must be
-enabled deliberately. Keep credential values
-in Secrets or mounted files, not committed values files. See
+`actions.timeout: 15s`. Secret reads are metadata-only and already part of the
+shipped reader role; remove the `secrets` grant to exclude them. Gateway API
+grants use `kubernetesReaderRBAC.gatewayAPI: true` and must be enabled
+deliberately. Keep credential values in Secrets or mounted files, not committed
+values files. See
 [Installing with Helm](/configuration/helm) and the complete
 [EKS with IRSA example](/examples/eks-irsa-kubernetes-reader).
 

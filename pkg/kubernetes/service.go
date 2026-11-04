@@ -2,9 +2,11 @@ package kubernetes
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"math/big"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"sort"
@@ -12,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/VersusControl/versus-incident/pkg/kubernetes/breaklogs"
 
 	kubeindex "github.com/VersusControl/versus-incident/pkg/kubernetes/index"
 	"github.com/VersusControl/versus-incident/pkg/tenancy"
@@ -28,6 +32,24 @@ const (
 	maxProjectionBytes = 64 << 10
 	maxResultBytes     = 1 << 20
 )
+
+var eventSourcePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,252}$`)
+
+func validEventSource(value string, qualified bool) bool {
+	if len(value) > 253 {
+		return false
+	}
+	parts := strings.Split(value, "/")
+	if len(parts) > 1 && (!qualified || len(parts) != 2) {
+		return false
+	}
+	for _, part := range parts {
+		if !eventSourcePattern.MatchString(part) {
+			return false
+		}
+	}
+	return true
+}
 
 // Scope isolates cached discovery and reads by organization, cluster, and credential.
 type Scope struct {
@@ -55,6 +77,12 @@ type Discovery struct {
 	ObservedAt time.Time            `json:"observed_at"`
 	Resources  []ResourceDefinition `json:"resources"`
 	Partial    []PartialFailure     `json:"partial_failures,omitempty"`
+	// unlisted keeps the failures of API versions that could not be read even
+	// though another version of the same group answered. They stay out of
+	// Partial because the group is served, but a resource pinned to such a
+	// version must be reported as a failure instead of as one the cluster does
+	// not serve. It never leaves the discovery call.
+	unlisted []PartialFailure
 }
 
 // PartialFailure is a bounded failure class with no raw Kubernetes Status text.
@@ -73,6 +101,7 @@ type ProjectedResource struct {
 	Namespace           string            `json:"namespace,omitempty"`
 	Name                string            `json:"name"`
 	UID                 string            `json:"uid,omitempty"`
+	CreatedAt           time.Time         `json:"created_at,omitempty,omitzero"`
 	Labels              map[string]string `json:"labels,omitempty"`
 	Owners              []ObjectRef       `json:"owners,omitempty"`
 	Summary             map[string]any    `json:"summary,omitempty"`
@@ -95,7 +124,7 @@ type Condition struct {
 	Type         string    `json:"type"`
 	Status       string    `json:"status"`
 	Reason       string    `json:"reason,omitempty"`
-	TransitionAt time.Time `json:"last_transition_at,omitempty"`
+	TransitionAt time.Time `json:"last_transition_at,omitempty,omitzero"`
 }
 
 type ListOptions struct {
@@ -108,6 +137,7 @@ type ListOptions struct {
 }
 
 type ResourcePage struct {
+	Sync             SyncStatus          `json:"sync"`
 	Items            []ProjectedResource `json:"items"`
 	Continue         string              `json:"continue,omitempty"`
 	Truncated        bool                `json:"truncated"`
@@ -170,6 +200,7 @@ type MetricsSourceStatus struct {
 
 // Usage reports Metrics API availability separately from an empty metric set.
 type Usage struct {
+	Next         string              `json:"next,omitempty"`
 	ObservedAt   time.Time           `json:"observed_at"`
 	Availability string              `json:"availability"`
 	Fresh        bool                `json:"fresh"`
@@ -214,6 +245,12 @@ type Scrubber interface{ Scrub(string) string }
 
 // Service owns all Kubernetes path construction, decoding, projection, and relationships.
 type Service struct {
+	evidenceHeartbeat      time.Duration
+	workloadAuthority      inventoryAuthorityProofState
+	observationClock       func() time.Time
+	inventoryRestore       *inventoryRestoreAuthority
+	recovery               *clusterRecovery
+	issueAlertSink         func(context.Context, IssueAlert) (Outcome, error)
 	client                 *Client
 	scope                  Scope
 	readOrgs               []string
@@ -223,12 +260,16 @@ type Service struct {
 	discoveryCalls         map[string]*discoveryCall
 	scrubber               Scrubber
 	indexes                *kubeindex.Registry
+	inventoryLog           *inventoryKindLog
 	changes                *changeStoreState
 	traffic                *trafficProviderState
 	logStreamContext       context.Context
 	captureMode            string
 	identity               *credentialEpoch
 	configuredCredentialID string
+	persistentCredentialID string
+	logSources             func(string) []breaklogs.Source
+	usageHistory           *usageHistoryState
 }
 
 func (service *Service) SetLogStreamContext(ctx context.Context) {
@@ -247,6 +288,22 @@ func NewService(client *Client, scope Scope, discoveryTTL time.Duration) *Servic
 	return newService(context.Background(), client, scope, discoveryTTL)
 }
 
+// NewServiceWithObservationClock injects evidence-read time for deterministic
+// replay. It does not replace real worker scheduling, transport deadlines,
+// lease clocks, or held-response synchronization.
+func NewServiceWithObservationClock(client *Client, scope Scope, discoveryTTL time.Duration, clock func() time.Time) *Service {
+	service := NewService(client, scope, discoveryTTL)
+	service.observationClock = clock
+	return service
+}
+
+func (service *Service) observationNow() time.Time {
+	if service.observationClock != nil {
+		return service.observationClock().UTC()
+	}
+	return time.Now().UTC()
+}
+
 func newService(parent context.Context, client *Client, scope Scope, discoveryTTL time.Duration) *Service {
 	if discoveryTTL <= 0 || discoveryTTL > time.Hour {
 		discoveryTTL = 5 * time.Minute
@@ -257,7 +314,8 @@ func newService(parent context.Context, client *Client, scope Scope, discoveryTT
 		ctx, cancel = client.credentialEpochContext()
 	}
 	configured := scope.CredentialID
-	service := &Service{client: client, scope: scope, configuredCredentialID: configured, identity: &credentialEpoch{ctx: ctx, cancel: cancel}, ttl: discoveryTTL, mu: &sync.Mutex{}, cache: make(map[string]discoveryCacheEntry), discoveryCalls: map[string]*discoveryCall{}, indexes: kubeindex.NewRegistry(16, 60000), changes: newChangeStoreState(), traffic: &trafficProviderState{}}
+	service := &Service{inventoryRestore: &inventoryRestoreAuthority{}, client: client, scope: scope, configuredCredentialID: configured, identity: &credentialEpoch{ctx: ctx, cancel: cancel}, ttl: discoveryTTL, mu: &sync.Mutex{}, cache: make(map[string]discoveryCacheEntry), discoveryCalls: map[string]*discoveryCall{}, indexes: kubeindex.NewUnboundedRegistry(16), inventoryLog: newInventoryKindLog(), changes: newChangeStoreState(), traffic: &trafficProviderState{}}
+	service.usageHistory = newUsageHistoryState()
 	if client != nil && client.credentials != nil {
 		initialization, stop := context.WithTimeout(parent, 10*time.Second)
 		if service.validateCredential(initialization) == nil {
@@ -271,6 +329,10 @@ func newService(parent context.Context, client *Client, scope Scope, discoveryTT
 		stop()
 	} else if client != nil {
 		service.scope.CredentialID = service.captureCredentialID()
+	}
+	service.persistentCredentialID = service.scope.CredentialID
+	if client != nil {
+		service.persistentCredentialID = service.captureCredentialIDAtGeneration(0)
 	}
 	return service
 }
@@ -290,9 +352,17 @@ func (service *Service) Scoped(scope Scope) *Service {
 		configured = service.configuredCredentialID
 		scope.CredentialID = service.scope.CredentialID
 	}
-	scoped := &Service{client: service.client, scope: scope, identity: service.identity, configuredCredentialID: configured, readOrgs: readOrgs, ttl: service.ttl, mu: service.mu, cache: service.cache, discoveryCalls: service.discoveryCalls, scrubber: service.scrubber, indexes: service.indexes, changes: service.changes, traffic: service.traffic, logStreamContext: service.logStreamContext, captureMode: service.captureMode}
+	scoped := &Service{client: service.client, scope: scope, identity: service.identity, configuredCredentialID: configured, readOrgs: readOrgs, ttl: service.ttl, mu: service.mu, cache: service.cache, discoveryCalls: service.discoveryCalls, scrubber: service.scrubber, indexes: service.indexes, inventoryLog: service.inventoryLog, changes: service.changes, traffic: service.traffic, logStreamContext: service.logStreamContext, captureMode: service.captureMode, logSources: service.breakLogSourceResolver()}
+	scoped.inventoryRestore = service.inventoryRestore
+	scoped.persistentCredentialID = service.persistentCredentialID
+	scoped.observationClock = service.observationClock
+	scoped.recovery = service.recovery
+	scoped.issueAlertSink = service.issueAlertSink
+	scoped.usageHistory = service.usageHistory
+	scoped.evidenceHeartbeat = service.evidenceHeartbeat
 	if configured != service.configuredCredentialID && service.client != nil {
 		scoped.scope.CredentialID = scoped.captureCredentialID()
+		scoped.persistentCredentialID = scoped.captureCredentialIDAtGeneration(0)
 	}
 	return scoped
 }
@@ -329,6 +399,8 @@ type ServiceRegistry struct {
 	closed         bool
 	closeDone      chan struct{}
 	resolveLocks   sync.Map
+	usageHistory   *usageHistoryState
+	recoveries     map[string]*clusterRecovery
 }
 
 func NewServiceRegistry(base *Service) *ServiceRegistry {
@@ -357,6 +429,14 @@ func NewClusterRegistry(multiple bool, entries []ClusterEntry) *ServiceRegistry 
 func NewClusterRegistryWithScope(multiple bool, entries []ClusterEntry, scope tenancy.OrgScope) *ServiceRegistry {
 	registry := &ServiceRegistry{multiple: multiple, entries: append([]ClusterEntry(nil), entries...), services: make(map[string]*Service), summaries: make(map[string]clusterSummaryCache), summarySlots: make(chan struct{}, 4), summaryTimeout: 5 * time.Second}
 	registry.bootScope = scope.Normalized()
+	registry.recoveries = make(map[string]*clusterRecovery)
+	registry.usageHistory = newUsageHistoryState()
+	for _, entry := range registry.entries {
+		if entry.Service != nil && entry.Service.usageHistory != nil {
+			registry.usageHistory = entry.Service.usageHistory
+			break
+		}
+	}
 	for index, entry := range registry.entries {
 		if entry.Info.ID == "" && entry.Service != nil {
 			registry.entries[index].Info.ID = entry.Service.Scope().ClusterID
@@ -365,6 +445,13 @@ func NewClusterRegistryWithScope(multiple bool, entries []ClusterEntry, scope te
 			registry.base = entry.Service
 		}
 		if entry.Service != nil {
+			r := registry.recoveries[entry.Info.ID]
+			if r == nil {
+				r = &clusterRecovery{}
+				registry.recoveries[entry.Info.ID] = r
+			}
+			entry.Service.recovery = r
+			entry.Service.usageHistory = registry.usageHistory
 			entry.Service.readOrgs = tenancy.TrustedOrgScope(registry.bootScope, entry.Service.scope.OrgID).OrgIDs()
 			registry.services[entry.Service.cacheKey()] = entry.Service
 		}
@@ -397,6 +484,43 @@ func (registry *ServiceRegistry) Each(visit func(*Service)) {
 			}
 		}
 	}
+}
+
+// LocalReportService resolves only local report scope, without validating a
+// credential or starting capture. Read orgs use the same trusted deployment
+// policy as normal resolution; this does not authorize inventory reads.
+func (registry *ServiceRegistry) LocalReportService(orgID, clusterID string) (*Service, error) {
+	if registry == nil {
+		return nil, ErrClusterNotFound
+	}
+	registry.mu.Lock()
+	defer registry.mu.Unlock()
+	if registry.closed {
+		return nil, ErrClusterUnavailable
+	}
+	if clusterID == "" {
+		if registry.multiple {
+			return nil, ErrClusterRequired
+		}
+		if len(registry.entries) == 0 {
+			return nil, ErrClusterNotFound
+		}
+		clusterID = registry.entries[0].Info.ID
+	}
+	for _, entry := range registry.entries {
+		if entry.Info.ID != clusterID {
+			continue
+		}
+		if entry.Err != nil || entry.Service == nil {
+			return nil, ErrClusterUnavailable
+		}
+		scope := entry.Service.scope
+		scope.OrgID = orgID
+		service := entry.Service.Scoped(scope)
+		service.readOrgs = tenancy.TrustedOrgScope(registry.bootScope, orgID).OrgIDs()
+		return service, nil
+	}
+	return nil, ErrClusterNotFound
 }
 
 func (registry *ServiceRegistry) ResolveCluster(orgID, clusterID string) (*Service, error) {
@@ -458,6 +582,17 @@ func (registry *ServiceRegistry) resolveCluster(ctx context.Context, orgID, clus
 	if closed || previous == nil {
 		return nil, ErrClusterUnavailable
 	}
+	// An active provider-failure cooldown gates request traffic for this cluster
+	// whether or not the accepted credential epoch was retired. Accepted credential
+	// material deliberately survives a transient provider failure, so a request must
+	// not become the probe that discovers recovery: only the supervised retry after
+	// the cooldown expires, or a committed publication, may clear it.
+	if previous.recovery.requestGate(orgID) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return nil, ErrCredentialUnavailable
+	}
 	fresh := previous
 	if err := previous.validateCredential(ctx); err != nil {
 		if ctx.Err() != nil {
@@ -465,21 +600,56 @@ func (registry *ServiceRegistry) resolveCluster(ctx context.Context, orgID, clus
 		}
 		previous.identity.mu.Lock()
 		retired := previous.identity.retired
+		renewal := previous.identity.renewal
 		previous.identity.mu.Unlock()
 		if !retired {
 			return nil, err
 		}
+		if time.Now().Before(previous.recovery.deadline()) {
+			return nil, ErrCredentialUnavailable
+		}
+		previous.recovery.reserveReplacement(renewal)
 		scope := previous.Scope()
+		// Replacements fence delayed responses even when a provider returns the same bearer.
+		previous.client.authGeneration.Add(1)
 		fresh = newService(ctx, previous.client, scope, previous.ttl)
+		fresh.observationClock = previous.observationClock
+		fresh.evidenceHeartbeat = previous.evidenceHeartbeat
+		fresh.recovery = previous.recovery
 		if err := fresh.validateCredential(ctx); err != nil {
 			fresh.identity.cancel()
+			previous.recovery.failed(err, previous.client, orgID)
 			return nil, err
 		}
+		if fresh.client.http != nil && !renewal {
+			// Local token availability is not proof that Kubernetes accepted it.
+			probeCtx, cancelProbe := fresh.credentialContext(ctx)
+			var probe struct {
+				Items []json.RawMessage `json:"items"`
+			}
+			namespace := fresh.client.namespace
+			if namespace == "" {
+				namespace = "default"
+			}
+			probeErr := fresh.client.GetMetadataJSON(probeCtx, "/api/v1/namespaces/"+url.PathEscape(namespace)+"/pods?limit=1", &probe)
+			cancelProbe()
+			if probeErr != nil {
+				fresh.identity.cancel()
+				previous.recovery.failed(probeErr, previous.client, orgID)
+				return nil, probeErr
+			}
+		}
 		fresh.scrubber, fresh.captureMode, fresh.logStreamContext = previous.scrubber, previous.captureMode, previous.logStreamContext
+		fresh.issueAlertSink = previous.issueAlertSink
+		fresh.SetBreakLogSources(previous.breakLogSourceResolver())
+		fresh.usageHistory = previous.usageHistory
 		previous.changes.mu.Lock()
 		provider := previous.changes.provider
 		previous.changes.mu.Unlock()
 		fresh.SetChangeStorage(provider)
+		previous.changes.mu.Lock()
+		fresh.changes.evidenceEnabled = previous.changes.evidenceEnabled
+		previous.changes.mu.Unlock()
 		registry.mu.Lock()
 		oldServices := []*Service{}
 		for _, old := range registry.services {
@@ -669,7 +839,7 @@ func (service *Service) Discover(ctx context.Context) (result Discovery, resultE
 				before := len(discovery.Resources)
 				service.discoverVersion(ctx, group.Name, version.Version, "/apis/"+url.PathEscape(group.Name)+"/"+url.PathEscape(version.Version), &discovery)
 				if len(discovery.Resources) > before {
-					discovery.Partial = discovery.Partial[:groupPartialBefore]
+					retainUnreadableVersions(&discovery, groupPartialBefore)
 					break
 				}
 			}
@@ -706,6 +876,75 @@ func (service *Service) discoverVersion(ctx context.Context, group, version, api
 		}
 		output.Resources = append(output.Resources, ResourceDefinition{ID: resourceID(group, version, item.Name), Group: group, Version: version, Resource: item.Name, Kind: item.Kind, Namespaced: item.Namespaced, Aliases: append([]string(nil), item.ShortNames...), Verbs: append([]string(nil), item.Verbs...), Available: true})
 	}
+}
+
+// CachedResources serves display pages over the complete projected inventory.
+func (service *Service) CachedResources(ctx context.Context, options ListOptions) (ResourcePage, error) {
+	if options.ResourceID == "" || len(options.Continue) > 4096 || options.Namespace != "" && !safeSegment(options.Namespace) || !safeSelector(options.Labels) || !safeSelector(options.Fields) {
+		return ResourcePage{}, ErrInvalidArguments
+	}
+	var page ResourcePage
+	var err error
+	if indexedKind(options.ResourceID) != "" {
+		page, err = service.cachedList(ctx, options)
+	} else {
+		generation, readErr := service.readInventory(ctx)
+		if readErr != nil {
+			return page, readErr
+		}
+		page = ResourcePage{Items: []ProjectedResource{}, Sync: service.withSyncProgress(SyncStatus{State: "syncing"})}
+		if _, exists := generation.ResourceStatus[options.ResourceID]; !exists && len(generation.View.Kinds) > 0 && generation.PendingDiscovery {
+			// The core generation is published but other API groups are not
+			// discovered and listed yet: this type is loading, not empty.
+			page.Sync = SyncStatus{State: "partial", Partial: true, Pending: []string{options.ResourceID}, PendingKinds: generation.pendingKinds()}
+		}
+		if state, exists := generation.ResourceStatus[options.ResourceID]; exists {
+			page.Sync = SyncStatus{State: state.State, Partial: state.Partial}
+			if !state.ObservedAt.IsZero() {
+				page.Sync.AgeSeconds = max(0, time.Since(state.ObservedAt).Seconds())
+			}
+			if page.Sync.State == "ready" && page.Sync.AgeSeconds > (10*time.Minute).Seconds() {
+				page.Sync.State, page.Sync.Partial = "stale", true
+			}
+			if state.Error != "" {
+				page.Partial = append(page.Partial, PartialFailure{ResourceID: options.ResourceID, Class: state.Error})
+			}
+			if state.Error != "forbidden" && state.Error != "unauthorized" {
+				page.Items = append(page.Items, generation.Resources[options.ResourceID]...)
+			}
+		} else if len(generation.View.Kinds) > 0 && !generation.PendingDiscovery {
+			return page, ErrNotFound
+		}
+	}
+	if err != nil {
+		return page, err
+	}
+	filtered := make([]ProjectedResource, 0, len(page.Items))
+	for _, item := range page.Items {
+		matches, matchErr := cachedSelectorMatches(item, options.Labels, options.Fields)
+		if matchErr != nil {
+			return ResourcePage{}, matchErr
+		}
+		if matches && (options.Namespace == "" || item.Namespace == options.Namespace) {
+			filtered = append(filtered, item)
+		}
+	}
+	sort.Slice(filtered, func(i, j int) bool {
+		if filtered[i].Namespace != filtered[j].Namespace {
+			return filtered[i].Namespace < filtered[j].Namespace
+		}
+		return filtered[i].Name < filtered[j].Name
+	})
+	limit := options.Limit
+	if limit <= 0 || limit > maxPageSize {
+		limit = defaultPageSize
+	}
+	start, end, next, err := pageWindow(options.Continue, limit, len(filtered))
+	if err != nil {
+		return ResourcePage{}, err
+	}
+	page.Items, page.Continue = filtered[start:end], next
+	return page, nil
 }
 
 // List reads one discovered resource page and safely projects every item.
@@ -808,17 +1047,26 @@ func (service *Service) listPage(ctx context.Context, options ListOptions) (Reso
 }
 
 func (service *Service) Overview(ctx context.Context) (Overview, error) {
+	generationPinned, pinErr := service.readInventory(ctx)
+	if pinErr != nil {
+		return Overview{}, pinErr
+	}
+	ctx = pinInventory(ctx, generationPinned)
 	ctx, cancel := ensureOperationBudgetRequests(ctx, overviewOperationRequests)
 	defer cancel()
 	result := Overview{Connector: "kubernetes", ClusterID: service.scope.ClusterID, ObservedAt: time.Now().UTC(), UsageSource: "unavailable", MetricsStatus: "unavailable", Sync: SyncStatus{State: "direct"}}
-	var err error
-	var discovery Discovery
-	ctx, discovery, err = service.withDiscovery(ctx)
+	view, status, err := service.CachedIndexSnapshot(ctx, "Node", "Pod", "Namespace", "Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob")
 	if err != nil {
 		return result, err
 	}
-	result.Partial = append(result.Partial, discovery.Partial...)
-	usage, usageErr := service.Usage(ctx, "", maxPageSize)
+	result.Sync = SyncStatus{State: status.State, AgeSeconds: status.AgeSeconds, Partial: status.Partial, Progress: status.Progress, Pending: status.Pending, PendingKinds: status.PendingKinds}
+	generation, generationErr := service.readInventory(ctx)
+	if generationErr != nil {
+		return result, generationErr
+	}
+	result.ObservedAt = snapshotObservedAt(generation)
+	result.Partial = append(result.Partial, generation.DiscoveryPartial...)
+	usage, usageErr := service.cachedUsage(ctx, "", false)
 	if usageErr != nil {
 		result.Partial = append(result.Partial, PartialFailure{ResourceID: "metrics.k8s.io", Class: errorClass(usageErr)})
 	} else {
@@ -854,98 +1102,48 @@ func (service *Service) Overview(ctx context.Context) (Overview, error) {
 	requestedCPU, limitedCPU := new(big.Rat), new(big.Rat)
 	requestedMemory, limitedMemory := new(big.Rat), new(big.Rat)
 	allocatableCPU, allocatableMemory := new(big.Rat), new(big.Rat)
-	availableResources := make(map[string]bool, len(discovery.Resources))
-	for _, resource := range discovery.Resources {
-		availableResources[resource.ID] = true
-	}
-	var indexKinds []string
-	for _, kind := range []string{"Node", "Pod"} {
-		if availableResources[indexedResourceIDs[kind]] {
-			indexKinds = append(indexKinds, kind)
-		}
-	}
-	indexedRecords := make(map[string][]kubeindex.Record)
-	readyIndexedKinds := make(map[string]bool)
-	if len(indexKinds) > 0 {
-		view, syncStatus, indexErr := service.IndexSnapshot(ctx, indexKinds...)
-		if indexErr == nil {
-			readyKinds := 0
-			for _, kind := range indexKinds {
-				if syncStatus.Kinds[kind].State == "ready" {
-					readyKinds++
-					readyIndexedKinds[kind] = true
-				}
-			}
-			for _, record := range view.Records {
-				if readyIndexedKinds[record.Kind] {
-					indexedRecords[record.Kind] = append(indexedRecords[record.Kind], record)
-				}
-			}
-			if readyKinds > 0 {
-				result.Sync = SyncStatus{State: "indexed", AgeSeconds: syncStatus.AgeSeconds, Partial: readyKinds != len(indexKinds) || syncStatus.Partial}
-				if readyKinds != len(indexKinds) {
-					result.Sync.State = "partial"
-				}
-			}
-		}
-	}
-	for _, request := range []struct {
-		id    string
-		kind  string
-		apply func(ProjectedResource)
-	}{
-		{"core~v1~nodes", "Node", func(item ProjectedResource) {
+	apply := map[string]func(ProjectedResource){
+		"Node": func(item ProjectedResource) {
 			result.Nodes++
 			if conditionTrue(item.Conditions, "Ready") {
 				result.ReadyNodes++
 			}
 			addSummaryQuantity(allocatableCPU, item.Summary, "allocatable_cpu")
 			addSummaryQuantity(allocatableMemory, item.Summary, "allocatable_memory")
-		}},
-		{"core~v1~pods", "Pod", func(item ProjectedResource) {
+		},
+		"Pod": func(item ProjectedResource) {
 			result.Pods++
 			if item.Summary["phase"] == "Running" {
 				result.RunningPods++
+			}
+			if item.Summary["phase"] == "Succeeded" || item.Summary["phase"] == "Failed" {
+				return
 			}
 			addSummaryQuantity(requestedCPU, item.Summary, "requested_cpu")
 			addSummaryQuantity(limitedCPU, item.Summary, "limited_cpu")
 			addSummaryQuantity(requestedMemory, item.Summary, "requested_memory")
 			addSummaryQuantity(limitedMemory, item.Summary, "limited_memory")
-		}},
-		{"core~v1~namespaces", "", func(item ProjectedResource) {
+		},
+		"Namespace": func(item ProjectedResource) {
 			result.Namespaces++
 			if phase := summaryString(item.Summary, "phase"); phase == "" || phase == "Active" {
 				result.ActiveNamespaces++
 			}
-		}},
-		{"apps~v1~deployments", "", func(ProjectedResource) { result.Workloads++ }},
-		{"apps~v1~statefulsets", "", func(ProjectedResource) { result.Workloads++ }},
-		{"apps~v1~daemonsets", "", func(ProjectedResource) { result.Workloads++ }},
-		{"batch~v1~jobs", "", func(ProjectedResource) { result.Workloads++ }},
-		{"batch~v1~cronjobs", "", func(ProjectedResource) { result.Workloads++ }},
-	} {
-		if request.kind != "" && readyIndexedKinds[request.kind] {
-			if records, ready := indexedRecords[request.kind]; ready {
-				for _, record := range records {
-					request.apply(projectedIndexRecord(record))
-				}
-				continue
-			}
+		},
+		"Deployment":  func(ProjectedResource) { result.Workloads++ },
+		"StatefulSet": func(ProjectedResource) { result.Workloads++ },
+		"DaemonSet":   func(ProjectedResource) { result.Workloads++ },
+		"Job":         func(ProjectedResource) { result.Workloads++ },
+		"CronJob":     func(ProjectedResource) { result.Workloads++ },
+	}
+	for _, record := range view.Records {
+		if consume := apply[record.Kind]; consume != nil {
+			consume(projectedIndexRecord(record))
 		}
-		page, err := service.listAll(ctx, ListOptions{ResourceID: request.id})
-		if err != nil {
-			result.Truncated = true
-			result.Omitted = appendUnique(result.Omitted, request.id)
-			result.Partial = append(result.Partial, PartialFailure{ResourceID: request.id, Class: errorClass(err)})
-			continue
-		}
-		for _, item := range page.Items {
-			request.apply(item)
-		}
-		result.Partial = append(result.Partial, page.Partial...)
-		if page.Truncated {
-			result.Truncated = true
-			result.Omitted = appendUnique(result.Omitted, request.id)
+	}
+	for kind, state := range status.Kinds {
+		if state.Error != "" {
+			result.Partial = append(result.Partial, PartialFailure{ResourceID: indexedResourceIDs[kind], Class: state.Error})
 		}
 	}
 	result.RequestedCPU, result.LimitedCPU, result.AllocatableCPU = rationalString(requestedCPU), rationalString(limitedCPU), rationalString(allocatableCPU)
@@ -994,8 +1192,11 @@ func projectedIndexRecord(record kubeindex.Record) ProjectedResource {
 		conditions = append(conditions, Condition{Type: "Ready", Status: status})
 	}
 	result := ProjectedResource{Kind: record.Kind, Summary: summary, Conditions: conditions}
+	if record.Summary["labels_partial"] == "true" {
+		result.ProjectionTruncated = appendUnique(result.ProjectionTruncated, "labels")
+	}
 	if record.Summary["references_partial"] == "true" {
-		result.ProjectionTruncated = []string{"references"}
+		result.ProjectionTruncated = appendUnique(result.ProjectionTruncated, "references")
 	}
 	return result
 }
@@ -1003,7 +1204,11 @@ func projectedIndexRecord(record kubeindex.Record) ProjectedResource {
 func projectedWorkloadIndexRecord(record kubeindex.Record) ProjectedResource {
 	projected := projectedIndexRecord(record)
 	projected.ResourceID = indexedResourceIDs[record.Kind]
+	projected.APIVersion, projected.CreatedAt = record.APIVersion, record.CreatedAt
 	projected.Kind, projected.Namespace, projected.Name, projected.UID = record.Kind, record.Namespace, record.Name, record.UID
+	if record.NodeName != "" {
+		projected.Summary["node"] = record.NodeName
+	}
 	projected.Labels = record.Labels
 	for _, owner := range record.Owners {
 		projected.Owners = append(projected.Owners, ObjectRef{Kind: owner.Kind, Namespace: owner.Namespace, Name: owner.Name, UID: owner.UID})
@@ -1013,117 +1218,85 @@ func projectedWorkloadIndexRecord(record kubeindex.Record) ProjectedResource {
 
 // Usage returns bounded pod and node Metrics API samples with freshness metadata.
 func (service *Service) Usage(ctx context.Context, namespace string, limit int) (Usage, error) {
-	ctx, cancel := ensureOperationBudget(ctx)
-	defer cancel()
-	if namespace != "" && !safeSegment(namespace) {
-		return Usage{}, ErrInvalidArguments
+	result, err := service.UsagePage(ctx, namespace, limit, "")
+	result.Truncated = result.Next != ""
+	return result, err
+}
+
+// UsagePage applies display paging without changing complete cached totals.
+func (service *Service) UsagePage(ctx context.Context, namespace string, limit int, cursor string) (Usage, error) {
+	result, err := service.cachedUsage(ctx, namespace, true)
+	if err != nil {
+		return result, err
 	}
 	if limit <= 0 || limit > maxPageSize {
 		limit = maxPageSize
 	}
-	result := Usage{
-		ObservedAt: time.Now().UTC(), Availability: "unavailable",
-		PodMetrics:  MetricsSourceStatus{Availability: "unavailable"},
-		NodeMetrics: MetricsSourceStatus{Availability: "unavailable"},
+	var continuation struct {
+		ObservedAt time.Time
+		Namespace  string
+		Offset     int
 	}
-	ctx, discovery, err := service.withDiscovery(ctx)
+	offset := ""
+	if cursor != "" {
+		if len(cursor) > 4096 {
+			return Usage{}, ErrInvalidArguments
+		}
+		raw, decodeErr := base64.RawURLEncoding.DecodeString(cursor)
+		if decodeErr != nil || json.Unmarshal(raw, &continuation) != nil || continuation.Namespace != namespace || !continuation.ObservedAt.Equal(result.ObservedAt) || continuation.Offset < 0 {
+			return Usage{}, ErrInvalidArguments
+		}
+		offset = strconv.Itoa(continuation.Offset)
+	}
+	start, end, next, err := pageWindow(offset, limit, max(len(result.Pods), len(result.Nodes)))
 	if err != nil {
-		return result, err
+		return Usage{}, err
 	}
-	available := make(map[string]bool, len(discovery.Resources))
-	for _, definition := range discovery.Resources {
-		available[definition.ID] = true
+	result.Pods = result.Pods[min(start, len(result.Pods)):min(end, len(result.Pods))]
+	result.Nodes = result.Nodes[min(start, len(result.Nodes)):min(end, len(result.Nodes))]
+	if next != "" {
+		continuation.ObservedAt, continuation.Namespace, continuation.Offset = result.ObservedAt, namespace, end
+		raw, _ := json.Marshal(continuation)
+		result.Next = base64.RawURLEncoding.EncodeToString(raw)
 	}
-	collectionIncomplete := false
-	for _, request := range []struct {
-		id   string
-		kind string
-	}{
-		{"metrics.k8s.io~v1beta1~nodes", "Node"},
-		{"metrics.k8s.io~v1beta1~pods", "Pod"},
-	} {
-		if !available[request.id] {
-			result.Omitted = appendUnique(result.Omitted, request.id)
-			continue
-		}
-		metricNamespace := namespace
-		if request.kind == "Node" {
-			metricNamespace = ""
-		}
-		page, listErr := service.listAll(ctx, ListOptions{ResourceID: request.id, Namespace: metricNamespace})
-		if listErr != nil {
-			collectionIncomplete = true
-			result.Partial = append(result.Partial, PartialFailure{ResourceID: request.id, Class: errorClass(listErr)})
-			continue
-		}
-		if page.Truncated {
-			result.Truncated = true
-			result.Omitted = appendUnique(result.Omitted, request.id)
-		}
-		result.Partial = append(result.Partial, page.Partial...)
-		complete := !page.Truncated && len(page.Partial) == 0
-		validSamples := true
-		var metrics []ResourceUsage
-		for _, item := range page.Items {
-			validSamples = validSamples && item.metricsValid
-			metric := ResourceUsage{Kind: request.kind, Namespace: item.Namespace, Name: item.Name, Window: summaryString(item.Summary, "window"), CPU: summaryString(item.Summary, "usage_cpu"), Memory: summaryString(item.Summary, "usage_memory")}
-			if timestamp := summaryString(item.Summary, "timestamp"); timestamp != "" {
-				metric.Timestamp, _ = time.Parse(time.RFC3339Nano, timestamp)
-			}
-			if request.kind == "Pod" {
-				result.Pods = append(result.Pods, metric)
-			} else {
-				result.Nodes = append(result.Nodes, metric)
-			}
-			metrics = append(metrics, metric)
-		}
-		status := summarizeMetricsSource(metrics, result.ObservedAt)
-		status.Complete = complete && validSamples
-		if !status.Complete {
-			collectionIncomplete = true
-			status.Fresh = false
-			if status.Total > 0 {
-				status.Availability = "partial"
+	return result, nil
+}
+
+func (service *Service) cachedUsage(ctx context.Context, namespace string, includeSamples bool) (Usage, error) {
+	if namespace != "" && !safeSegment(namespace) {
+		return Usage{}, ErrInvalidArguments
+	}
+	generation, err := service.readInventory(ctx)
+	if err != nil {
+		return Usage{}, err
+	}
+	result := generation.Usage
+	if result.Availability == "" {
+		result.Availability = "syncing"
+	}
+	if includeSamples {
+		result.Pods = append([]ResourceUsage(nil), result.Pods...)
+		result.Nodes = append([]ResourceUsage(nil), result.Nodes...)
+	} else {
+		result.Pods, result.Nodes = nil, nil
+	}
+	if namespace != "" && (generation.Usage.PodMetrics.Total > 0 || generation.Usage.PodMetrics.Complete) {
+		filtered := result.Pods[:0]
+		for _, sample := range result.Pods {
+			if sample.Namespace == namespace {
+				filtered = append(filtered, sample)
 			}
 		}
-		if request.kind == "Pod" {
-			result.PodMetrics = status
-		} else {
-			result.NodeMetrics = status
+		result.Pods = filtered
+		result.PodMetrics = summarizeMetricsSource(filtered, time.Now().UTC())
+		result.PodMetrics.Complete = generation.Usage.PodMetrics.Complete
+		if !result.PodMetrics.Complete {
+			result.PodMetrics.Availability, result.PodMetrics.Fresh = "partial", false
 		}
 	}
-	if len(result.Pods)+len(result.Nodes) == 0 {
-		if collectionIncomplete {
-			result.Availability = "partial"
-		}
-		return result, nil
-	}
-	result.Availability = "available"
-	result.Fresh = true
-	if collectionIncomplete {
-		result.Availability = "partial"
-		result.Fresh = false
-	}
-	cutoff := result.ObservedAt.Add(-5 * time.Minute)
-	for _, metric := range append(append([]ResourceUsage(nil), result.Pods...), result.Nodes...) {
-		if metric.Timestamp.IsZero() || metric.Timestamp.Before(cutoff) {
-			result.Fresh = false
-			result.Availability = "stale"
-			break
-		}
-	}
-	if len(result.Pods) > limit {
-		result.Pods = result.Pods[:limit]
-		result.Truncated = true
-		result.Omitted = appendUnique(result.Omitted, "metrics.k8s.io~v1beta1~pods")
-		result.Partial = append(result.Partial, PartialFailure{ResourceID: "metrics.k8s.io~v1beta1~pods", Class: "item_limit"})
-	}
-	if len(result.Nodes) > limit {
-		result.Nodes = result.Nodes[:limit]
-		result.Truncated = true
-		result.Omitted = appendUnique(result.Omitted, "metrics.k8s.io~v1beta1~nodes")
-		result.Partial = append(result.Partial, PartialFailure{ResourceID: "metrics.k8s.io~v1beta1~nodes", Class: "item_limit"})
-	}
+	result.PodMetrics.Fresh = result.PodMetrics.Fresh && (result.PodMetrics.ObservedAt == nil || time.Since(*result.PodMetrics.ObservedAt) < 5*time.Minute)
+	result.NodeMetrics.Fresh = result.NodeMetrics.Fresh && (result.NodeMetrics.ObservedAt == nil || time.Since(*result.NodeMetrics.ObservedAt) < 5*time.Minute)
+	result.Fresh = result.Fresh && (result.PodMetrics.Total == 0 || result.PodMetrics.Fresh) && (result.NodeMetrics.Total == 0 || result.NodeMetrics.Fresh)
 	return result, nil
 }
 
@@ -1157,9 +1330,105 @@ func (service *Service) PodLogs(ctx context.Context, namespace, pod, container s
 	return service.podLogs(ctx, namespace, pod, container, previous, sinceSeconds, tailLines, false)
 }
 
-func (service *Service) podLogs(ctx context.Context, namespace, pod, container string, previous bool, sinceSeconds, tailLines int, timestamps bool) (PodLogs, error) {
+type podLogBounds struct {
+	SinceTime  time.Time
+	LimitBytes int
+}
+
+// MaxLogClockSkew bounds how far ahead of this server a log timestamp may be
+// before it is refused. A container's clock runs a little ahead of the server's
+// often enough that a resume a few seconds in the future is a clock difference,
+// not a request for logs that cannot exist yet; anything further ahead is.
+const MaxLogClockSkew = 2 * time.Minute
+
+// logReadWindow is how far back this connector reads logs. Every resume point,
+// whichever shape it arrives in, is measured against this floor before it is
+// used, so a caller can neither ask for logs older than the window nor widen it
+// by handing back an edited resume state.
+const logReadWindow = 24 * time.Hour
+
+// logReadFloor is the oldest time a read may start from. A resume state that
+// carries line positions can lag the watermark it is anchored to by the resume
+// overlap, so the floor allows that overlap before a start is clamped.
+func logReadFloor(now time.Time) time.Time {
+	return now.Add(-logReadWindow - logResumeOverlap)
+}
+
+// clampCursorStart pulls a resume point a cursor asks its read to start from
+// back inside the read window. A Pod that has been quiet for longer than the
+// window still issued the cursor its viewer holds, so the resume is served
+// rather than refused; the read itself starts no earlier than the floor, which
+// is what the window bounds. The second result reports that the clamp dropped
+// part of the span the cursor asked for, so the stream can say the replay may
+// have a gap. A resume timestamp the viewer sent directly is not clamped here
+// and is still refused when it falls outside the window.
+func clampCursorStart(start time.Time, now time.Time) (time.Time, bool) {
+	if floor := logReadFloor(now); start.Before(floor) {
+		return floor, true
+	}
+	return start, false
+}
+
+// boundedSinceTime clamps a caller-supplied resume timestamp into the window
+// this connector serves. A timestamp inside the window is used as given, one a
+// little ahead of the server is clamped to now so the read still resumes, and a
+// timestamp further ahead than the tolerated skew or older than the window is
+// refused. Clamping never widens the window: the result is never after now and
+// never more than a day before it.
+func boundedSinceTime(value time.Time, now time.Time) (time.Time, bool) {
+	if value.IsZero() || now.Sub(value) > logReadWindow {
+		return time.Time{}, false
+	}
+	if value.After(now) {
+		if value.Sub(now) > MaxLogClockSkew {
+			return time.Time{}, false
+		}
+		return now, true
+	}
+	return value, true
+}
+
+// clampDerivedSinceTime pulls a start this connector derived itself back inside
+// the read window. A workload source starts just before the viewer's watermark
+// so a line written across the reconnect boundary is replayed instead of lost;
+// a viewer resuming at the very edge of the window therefore derives a start a
+// little before the floor. That start is clamped to the floor, and the read
+// serves the whole window, instead of failing a request validation already
+// accepted. The floor does not move: the result is never older than a day, and a
+// timestamp the viewer sent directly is still held to the window as it was.
+func clampDerivedSinceTime(value time.Time, now time.Time) time.Time {
+	if floor := now.Add(-logReadWindow); value.Before(floor) {
+		return floor
+	}
+	return value
+}
+
+func (service *Service) podLogs(ctx context.Context, namespace, pod, container string, previous bool, sinceSeconds, tailLines int, timestamps bool, bounds ...podLogBounds) (PodLogs, error) {
 	ctx, cancel := ensureOperationBudget(ctx)
 	defer cancel()
+	options := podLogBounds{}
+	if len(bounds) > 1 {
+		return PodLogs{}, ErrInvalidArguments
+	}
+	if len(bounds) == 1 {
+		options = bounds[0]
+	}
+	if options.LimitBytes < 0 || options.LimitBytes > maxPodLogBytes {
+		return PodLogs{}, ErrInvalidArguments
+	}
+	if !options.SinceTime.IsZero() {
+		if sinceSeconds != 0 {
+			return PodLogs{}, ErrInvalidArguments
+		}
+		// A resume timestamp a little ahead of this server is a container clock
+		// difference, so it is clamped rather than refused; the query carries the
+		// clamped value, never the future one.
+		clamped, ok := boundedSinceTime(options.SinceTime, time.Now())
+		if !ok {
+			return PodLogs{}, ErrInvalidArguments
+		}
+		options.SinceTime = clamped
+	}
 	for _, value := range []string{namespace, pod} {
 		if !safeSegment(value) {
 			return PodLogs{}, ErrInvalidEndpoint
@@ -1181,16 +1450,36 @@ func (service *Service) podLogs(ctx context.Context, namespace, pod, container s
 		tailLines = 500
 	}
 	query := url.Values{"previous": {strconv.FormatBool(previous)}, "sinceSeconds": {strconv.Itoa(sinceSeconds)}, "tailLines": {strconv.Itoa(tailLines)}}
+	if previous && len(bounds) == 1 {
+		query.Del("sinceSeconds")
+	}
+	if !options.SinceTime.IsZero() {
+		query.Del("sinceSeconds")
+		query.Set("sinceTime", options.SinceTime.UTC().Format(time.RFC3339Nano))
+	}
+	byteLimit := maxPodLogBytes
+	if options.LimitBytes > 0 {
+		byteLimit = options.LimitBytes
+		query.Set("limitBytes", strconv.Itoa(byteLimit))
+	}
 	if timestamps {
 		query.Set("timestamps", "true")
 	}
 	if container != "" {
 		query.Set("container", container)
 	}
-	payload, truncated, err := service.client.getBounded(ctx, "/api/v1/namespaces/"+url.PathEscape(namespace)+"/pods/"+url.PathEscape(pod)+"/log?"+query.Encode(), "*/*", maxPodLogBytes)
+	release, err := acquireLogRead()
 	if err != nil {
 		return PodLogs{}, err
 	}
+	defer release()
+	payload, truncated, err := service.client.getBounded(ctx, "/api/v1/namespaces/"+url.PathEscape(namespace)+"/pods/"+url.PathEscape(pod)+"/log?"+query.Encode(), "*/*", int64(byteLimit))
+	if err != nil {
+		return PodLogs{}, err
+	}
+	// Kubelet may honor limitBytes exactly, without an extra byte for the
+	// client-side truncation detector. An exhausted cap is not full coverage.
+	truncated = truncated || len(payload) >= byteLimit
 	text := strings.ToValidUTF8(string(payload), "")
 	if service.scrubber != nil {
 		text = service.scrubber.Scrub(text)
@@ -1261,20 +1550,30 @@ func abs(value int) int {
 }
 
 func (service *Service) resolve(ctx context.Context, id string) (ResourceDefinition, error) {
+	definition, _, err := service.resolveWithDiscovery(ctx, id)
+	return definition, err
+}
+
+// resolveWithDiscovery also returns the discovery it resolved against, so a
+// caller can tell a resource discovery could not read from one the cluster does
+// not serve. Failures for a version that could not be read are kept out of the
+// discovery's partial failures when another version of the group answered, and
+// they only travel with the discovery value itself.
+func (service *Service) resolveWithDiscovery(ctx context.Context, id string) (ResourceDefinition, Discovery, error) {
 	discovery, ok := ctx.Value(discoveryContextKey{}).(Discovery)
 	if !ok {
 		var err error
 		discovery, err = service.Discover(ctx)
 		if err != nil {
-			return ResourceDefinition{}, err
+			return ResourceDefinition{}, Discovery{}, err
 		}
 	}
 	for _, resource := range discovery.Resources {
 		if resource.ID == id {
-			return resource, nil
+			return resource, discovery, nil
 		}
 	}
-	return ResourceDefinition{}, ErrNotFound
+	return ResourceDefinition{}, discovery, ErrNotFound
 }
 
 func (service *Service) withDiscovery(ctx context.Context) (context.Context, Discovery, error) {
@@ -1318,8 +1617,9 @@ func resourcePath(definition ResourceDefinition, namespace, name string) (string
 
 func (service *Service) projectResource(definition ResourceDefinition, raw map[string]any) ProjectedResource {
 	metadata, _ := raw["metadata"].(map[string]any)
-	labels, labelsTruncated := boundedStringMap(metadata["labels"], maxProjectionItems)
+	labels, labelsTruncated := boundedStringMap(metadata["labels"], kubeindex.MaxLabels)
 	result := ProjectedResource{ResourceID: definition.ID, APIVersion: boundString(stringValue(raw["apiVersion"])), Kind: boundString(stringValue(raw["kind"])), Namespace: boundString(stringValue(metadata["namespace"])), Name: boundString(stringValue(metadata["name"])), UID: boundString(stringValue(metadata["uid"])), Labels: labels}
+	result.CreatedAt, _ = time.Parse(time.RFC3339Nano, stringValue(metadata["creationTimestamp"]))
 	if definition.Kind == "PodMetrics" || definition.Kind == "NodeMetrics" {
 		result.metricsValid = validMetricsSample(definition.Kind, raw)
 	}
@@ -1327,8 +1627,8 @@ func (service *Service) projectResource(definition ResourceDefinition, raw map[s
 		result.ProjectionTruncated = append(result.ProjectionTruncated, "labels")
 	}
 	owners := mapSlice(metadata["ownerReferences"])
-	if len(owners) > maxProjectionItems {
-		owners = owners[:maxProjectionItems]
+	if len(owners) > kubeindex.MaxOwners {
+		owners = owners[:kubeindex.MaxOwners]
 		result.ProjectionTruncated = append(result.ProjectionTruncated, "owners")
 	}
 	for _, owner := range owners {
@@ -1364,6 +1664,11 @@ func (service *Service) projectResource(definition ResourceDefinition, raw map[s
 	if len(mapSlice(podSpec["containers"])) > maxProjectionItems {
 		result.ProjectionTruncated = appendUnique(result.ProjectionTruncated, "containers")
 	}
+	if len(mapSlice(podSpec["containers"])) > kubeindex.MaxImages {
+		// The index keeps fewer container images than the projection does, so
+		// the image list is reported as partial rather than silently shortened.
+		result.ProjectionTruncated = appendUnique(result.ProjectionTruncated, "images")
+	}
 	if len(mapSlice(spec["rules"])) > maxProjectionItems {
 		result.ProjectionTruncated = appendUnique(result.ProjectionTruncated, "rbac_rules")
 	}
@@ -1376,6 +1681,15 @@ func (service *Service) projectResource(definition ResourceDefinition, raw map[s
 	return enforceProjectionSize(result)
 }
 
+// projectIndexRecord projects one object for the index. It applies the index's
+// per-record bounds on top of the response bounds, so the record the index
+// receives is always one the index can hold.
+func (service *Service) projectIndexRecord(definition ResourceDefinition, raw map[string]any) kubeindex.Record {
+	return indexRecord(enforceIndexedRecordBudget(service.projectResource(definition, raw)))
+}
+
+// enforceProjectionSize keeps one projected resource inside the response size
+// bounds used by list, search, and detail reads.
 func enforceProjectionSize(result ProjectedResource) ProjectedResource {
 	encodedSize := func() int { encoded, _ := json.Marshal(result); return len(encoded) }
 	if encodedSize() <= maxProjectionBytes {
@@ -1417,6 +1731,291 @@ func enforceProjectionSize(result ProjectedResource) ProjectedResource {
 	return result
 }
 
+// enforceIndexedRecordBudget keeps the projected resource inside the index's
+// per-record byte budget. It is a contract, not a best effort: the index refusing
+// a record marks its whole kind partial, which under the blocking rule takes the
+// cluster down for every view and for live logs, so a projection must always hand
+// over a record the index can hold.
+//
+// Fields give way in one fixed order, from the least load-bearing to the most:
+// informational summary values, reference names, labels, non-controller owners,
+// container images, selector keys, the remaining summary values, container
+// states, and finally container log states. Content that other features
+// correlate on is protected while the record can still fit; it is trimmed only
+// when nothing else is left, and every field that loses content is marked
+// truncated so the loss is visible instead of silent.
+func enforceIndexedRecordBudget(result ProjectedResource) ProjectedResource {
+	if len(result.Labels) > kubeindex.MaxLabels {
+		result = dropLabelsToBound(result)
+	}
+	if len(result.Owners) > kubeindex.MaxOwners {
+		result.Owners = result.Owners[:kubeindex.MaxOwners]
+		result.ProjectionTruncated = appendUnique(result.ProjectionTruncated, "owners")
+	}
+	if kubeindex.RecordWithinBudget(indexRecord(result)) {
+		return result
+	}
+	// Content that other features correlate on gives way last: a pod's node, a
+	// workload's selector, its controller, and its images all drive topology,
+	// ownership, and log membership, so the budget is paid first by labels and
+	// informational summary fields instead.
+	for _, drop := range []func(*ProjectedResource) bool{
+		dropInformationalSummaryField,
+		dropLastReferenceName,
+		dropLastLabel,
+		dropNonControllerOwner,
+		dropLastImageContainer,
+		dropLastSelectorKey,
+		dropLastProtectedSummaryField,
+		dropLastContainerState,
+		dropLastLogContainerState,
+	} {
+		for drop(&result) {
+			if kubeindex.RecordWithinBudget(indexRecord(result)) {
+				return result
+			}
+		}
+	}
+	return result
+}
+
+// dropLabelsToBound keeps the lowest-sorting labels up to the index bound, so the
+// retained set is the same on every cycle.
+func dropLabelsToBound(result ProjectedResource) ProjectedResource {
+	keys := make([]string, 0, len(result.Labels))
+	for key := range result.Labels {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	kept := make(map[string]string, kubeindex.MaxLabels)
+	for _, key := range keys[:kubeindex.MaxLabels] {
+		kept[key] = result.Labels[key]
+	}
+	result.Labels = kept
+	result.ProjectionTruncated = appendUnique(result.ProjectionTruncated, "labels")
+	return result
+}
+
+// dropLastLabel removes the highest-sorting label and marks the label list as
+// partial. Sorted order keeps the retained set stable between cycles.
+func dropLastLabel(result *ProjectedResource) bool {
+	if len(result.Labels) == 0 {
+		return false
+	}
+	keys := make([]string, 0, len(result.Labels))
+	for key := range result.Labels {
+		keys = append(keys, key)
+	}
+	sort.Sort(sort.Reverse(sort.StringSlice(keys)))
+	delete(result.Labels, keys[0])
+	result.ProjectionTruncated = appendUnique(result.ProjectionTruncated, "labels")
+	return true
+}
+
+// dropNonControllerOwner removes an owner that does not establish control. The
+// controller reference is what ownership chains are built from, so it is never
+// dropped for size: a record without it would lose its place in the topology and
+// in workload log membership.
+func dropNonControllerOwner(result *ProjectedResource) bool {
+	for index := len(result.Owners) - 1; index >= 0; index-- {
+		owner := result.Owners[index]
+		if owner.controller && owner.controllerKnown {
+			continue
+		}
+		result.Owners = append(result.Owners[:index], result.Owners[index+1:]...)
+		result.ProjectionTruncated = appendUnique(result.ProjectionTruncated, "owners")
+		return true
+	}
+	return false
+}
+
+// droppableSummaryFields are the summary values that inform a display without
+// being read back into a record field or a correlation. Everything else in the
+// summary is protected, including capacity quantities used in overview totals.
+// Unknown keys are kept, so a field added later cannot be lost by a bound nobody
+// re-checked.
+var droppableSummaryFields = map[string]bool{
+	"reason": true, "restart_count": true,
+	"pod_reason": true, "scheduled_status": true, "scheduled_reason": true, "scheduled_transition_at": true,
+	"disruption_status": true, "disruption_reason": true, "disruption_transition_at": true,
+	"job_failed_status": true, "job_failed_reason": true, "job_failed_transition_at": true,
+	"node_pressure": true, "failed": true,
+}
+
+// dropInformationalSummaryField removes the highest-sorting summary value that
+// nothing correlates on. It runs before labels and owners so a wide record keeps
+// the fields the rest of the product reads.
+func dropInformationalSummaryField(result *ProjectedResource) bool {
+	keys := make([]string, 0, len(result.Summary))
+	for key := range result.Summary {
+		if droppableSummaryFields[key] {
+			keys = append(keys, key)
+		}
+	}
+	if len(keys) == 0 {
+		return false
+	}
+	sort.Sort(sort.Reverse(sort.StringSlice(keys)))
+	delete(result.Summary, keys[0])
+	result.ProjectionTruncated = appendUnique(result.ProjectionTruncated, "summary")
+	return true
+}
+
+func dropLastImageContainer(result *ProjectedResource) bool {
+	containers, ok := result.Summary["containers"].([]map[string]any)
+	if !ok || len(containers) == 0 {
+		return false
+	}
+	result.Summary["containers"] = containers[:len(containers)-1]
+	result.ProjectionTruncated = appendUnique(result.ProjectionTruncated, "containers")
+	result.ProjectionTruncated = appendUnique(result.ProjectionTruncated, "images")
+	return true
+}
+
+// referenceSummaryFields are the summary keys that hold object references. They
+// are the largest repeatable contributor to a record: seven categories of up to
+// thirty-two names each, so they give way before labels do.
+var referenceSummaryFields = []string{"services", "gateways", "config_maps", "secrets", "persistent_volume_claims", "pods", "service_accounts"}
+
+// dropLastReferenceName removes one name from the reference category that holds
+// the most, and marks the reference list as partial.
+func dropLastReferenceName(result *ProjectedResource) bool {
+	largestKey, largest := "", 0
+	for _, key := range referenceSummaryFields {
+		if names := referenceNames(result.Summary[key]); len(names) > largest {
+			largestKey, largest = key, len(names)
+		}
+	}
+	if largestKey == "" {
+		return false
+	}
+	names := referenceNames(result.Summary[largestKey])
+	names = names[:len(names)-1]
+	if len(names) == 0 {
+		delete(result.Summary, largestKey)
+	} else if _, typed := result.Summary[largestKey].([]string); typed {
+		result.Summary[largestKey] = names
+	} else {
+		values := make([]any, 0, len(names))
+		for _, name := range names {
+			values = append(values, name)
+		}
+		result.Summary[largestKey] = values
+	}
+	result.ProjectionTruncated = appendUnique(result.ProjectionTruncated, "references")
+	return true
+}
+
+func referenceNames(value any) []string {
+	switch names := value.(type) {
+	case []string:
+		return names
+	case []any:
+		result := make([]string, 0, len(names))
+		for _, name := range names {
+			if text, ok := name.(string); ok {
+				result = append(result, text)
+			}
+		}
+		return result
+	}
+	return nil
+}
+
+// dropLastSelectorKey removes the highest-sorting selector key. A selector is
+// correlation data, so it is only trimmed once labels, owners, and images are
+// gone and the record still does not fit.
+func dropLastSelectorKey(result *ProjectedResource) bool {
+	selector, ok := result.Summary["selector"].(map[string]string)
+	if !ok || len(selector) == 0 {
+		return false
+	}
+	keys := make([]string, 0, len(selector))
+	for key := range selector {
+		keys = append(keys, key)
+	}
+	sort.Sort(sort.Reverse(sort.StringSlice(keys)))
+	delete(selector, keys[0])
+	if len(selector) == 0 {
+		delete(result.Summary, "selector")
+	} else {
+		result.Summary["selector"] = selector
+	}
+	result.ProjectionTruncated = appendUnique(result.ProjectionTruncated, "selector")
+	return true
+}
+
+// protectedSummaryFields keep their own rung, so the general summary rung never
+// hides which category actually lost content.
+var protectedSummaryFields = map[string]bool{
+	"selector": true, "containers": true, "container_states": true, "log_container_states": true,
+	"references_partial": true, "break_evidence_partial": true, "log_container_states_partial": true,
+}
+
+// dropLastProtectedSummaryField removes the highest-sorting summary value that
+// no other rung owns. It runs only when the record cannot fit any other way.
+func dropLastProtectedSummaryField(result *ProjectedResource) bool {
+	owned := map[string]bool{}
+	for _, key := range referenceSummaryFields {
+		owned[key] = true
+	}
+	keys := make([]string, 0, len(result.Summary))
+	for key := range result.Summary {
+		if protectedSummaryFields[key] || owned[key] {
+			continue
+		}
+		keys = append(keys, key)
+	}
+	if len(keys) == 0 {
+		return false
+	}
+	sort.Sort(sort.Reverse(sort.StringSlice(keys)))
+	delete(result.Summary, keys[0])
+	result.ProjectionTruncated = appendUnique(result.ProjectionTruncated, "summary")
+	return true
+}
+
+// dropLastContainerState removes one container state, the last resort before the
+// log container states. Both are marked with their own category.
+func dropLastContainerState(result *ProjectedResource) bool {
+	return dropLastContainerEntry(result, "container_states", "containers")
+}
+
+func dropLastLogContainerState(result *ProjectedResource) bool {
+	if !dropLastContainerEntry(result, "log_container_states", "logs") {
+		return false
+	}
+	result.Summary["log_container_states_partial"] = true
+	return true
+}
+
+func dropLastContainerEntry(result *ProjectedResource, key, category string) bool {
+	switch containers := result.Summary[key].(type) {
+	case []kubeindex.ContainerState:
+		if len(containers) == 0 {
+			return false
+		}
+		if len(containers) == 1 {
+			delete(result.Summary, key)
+		} else {
+			result.Summary[key] = containers[:len(containers)-1]
+		}
+	case []map[string]any:
+		if len(containers) == 0 {
+			return false
+		}
+		if len(containers) == 1 {
+			delete(result.Summary, key)
+		} else {
+			result.Summary[key] = containers[:len(containers)-1]
+		}
+	default:
+		return false
+	}
+	result.ProjectionTruncated = appendUnique(result.ProjectionTruncated, category)
+	return true
+}
+
 func appendUnique(values []string, value string) []string {
 	for _, existing := range values {
 		if existing == value {
@@ -1455,6 +2054,21 @@ func safeSummary(kind string, raw map[string]any, scrubber Scrubber) map[string]
 		summary["observed_generation"] = safeScalar(observedGeneration)
 	}
 	if kind == "Event" {
+		source, _ := raw["source"].(map[string]any)
+		for _, field := range []struct{ key, legacy, current string }{
+			{"source_component", "component", "reportingController"},
+			{"source_host", "host", "reportingInstance"},
+		} {
+			value := stringValue(source[field.legacy])
+			qualified := false
+			if value == "" {
+				value = stringValue(raw[field.current])
+				qualified = field.key == "source_component"
+			}
+			if validEventSource(value, qualified) {
+				summary[field.key] = value
+			}
+		}
 		if at := stringValue(raw["eventTime"]); at != "" {
 			summary["firstTimestamp"] = boundString(at)
 			summary["lastTimestamp"] = boundString(at)
@@ -1491,6 +2105,14 @@ func safeSummary(kind string, raw map[string]any, scrubber Scrubber) map[string]
 		summary["node"] = boundString(node)
 	}
 	if kind == "Pod" {
+		projectLogContainerSummary(metadata, spec, status, summary)
+		if address, err := netip.ParseAddr(stringValue(status["podIP"])); err == nil && address.Zone() == "" {
+			summary["pod_ip"] = address.String()
+		}
+		switch qos := stringValue(status["qosClass"]); qos {
+		case "Guaranteed", "Burstable", "BestEffort":
+			summary["qos_class"] = qos
+		}
 		resourceSummary(summary, mapSlice(spec["containers"]))
 		logContainers := make([]map[string]string, 0)
 		for _, group := range []struct{ field, kind string }{{"containers", "regular"}, {"initContainers", "init"}, {"ephemeralContainers", "ephemeral"}} {
@@ -1805,14 +2427,56 @@ func (service *Service) cacheKey() string {
 func cloneDiscovery(value Discovery) Discovery {
 	value.Resources = append([]ResourceDefinition(nil), value.Resources...)
 	value.Partial = append([]PartialFailure(nil), value.Partial...)
+	value.unlisted = append([]PartialFailure(nil), value.unlisted...)
 	return value
 }
+
+// retainUnreadableVersions keeps the discovery failures recorded for one group
+// out of Partial while another version of that group answered, so the group is
+// still reported as discovered. A resource pinned to a version that failed is
+// then visibly unreadable rather than silently missing.
+func retainUnreadableVersions(discovery *Discovery, from int) {
+	discovery.unlisted = append(discovery.unlisted, discovery.Partial[from:]...)
+	discovery.Partial = discovery.Partial[:from]
+}
+
+// discoveryVersionFailed reports whether discovery could not read the API
+// version the given resource ID is pinned to. A failure for that exact
+// group-version, or for /apis itself, leaves the group-version's contents
+// unknown, so a caller must report an error instead of an absent resource.
+func discoveryVersionFailed(discovery Discovery, resourceID string) bool {
+	pinned := pinnedGroupVersion(resourceID)
+	for _, failures := range [][]PartialFailure{discovery.Partial, discovery.unlisted} {
+		for _, failure := range failures {
+			if failure.GroupVersion == "" || failure.GroupVersion == pinned {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func pinnedGroupVersion(resourceID string) string {
+	parts := strings.SplitN(resourceID, "~", 3)
+	if len(parts) < 3 {
+		return ""
+	}
+	return parts[0] + "~" + parts[1]
+}
 func errorClass(err error) string {
+	var evidence *evidenceReadError
+	if errors.As(err, &evidence) {
+		return errorClass(evidence.cause)
+	}
 	var throttled *ErrThrottled
 	if errors.As(err, &throttled) {
 		return "throttled"
 	}
+	var conflict commitConflictError
+	var indexed indexReadError
 	switch {
+	case errors.As(err, &conflict):
+		return "commit_conflict"
 	case errors.Is(err, ErrOperationBudget):
 		return "budget_exhausted"
 	case errors.Is(err, errPreviousUnavailable):
@@ -1823,8 +2487,16 @@ func errorClass(err error) string {
 		return "unauthorized"
 	case errors.Is(err, ErrNotFound):
 		return "unsupported"
+	case errors.Is(err, ErrIncompleteInventory):
+		return "incomplete_pages"
+	case errors.Is(err, kubeindex.ErrRecordLimit):
+		return "record_limit"
+	case errors.Is(err, kubeindex.ErrInvalidRecord):
+		return "record_rejected"
 	case errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "deadline"):
 		return "timeout"
+	case errors.As(err, &indexed):
+		return inventoryCycleClass(indexed.class)
 	default:
 		return "unavailable"
 	}

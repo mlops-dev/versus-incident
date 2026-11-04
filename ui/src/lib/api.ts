@@ -62,6 +62,9 @@ export type KubernetesPodLogEvent = KubernetesPodLogLine & {
   action?: string;
   retryable?: boolean;
   replay_uncertain?: boolean;
+  // The server's own word that the cursor on a terminal limit is behind the
+  // newest retained line and cannot serve as the next resume point.
+  cursor_lagging?: boolean;
 };
 
 export interface KubernetesPodLogOptions {
@@ -71,16 +74,82 @@ export interface KubernetesPodLogOptions {
   tail_lines?: number;
   timestamps?: boolean;
   cursor?: string;
+  since_time?: string;
+}
+
+// The workload stream resumes from a wall-clock time instead of a cursor: one
+// cursor covering every source Pod grows with the Deployment and overflows the
+// request line, while a timestamp stays small no matter how wide the workload is.
+export type KubernetesWorkloadLogOptions = Omit<KubernetesPodLogOptions, "cursor"> & { pod_uid?: string[] };
+
+export interface KubernetesWorkloadLogSource {
+  source_id: string;
+  pod_uid: string;
+  pod: string;
+  namespace: string;
+  container: string;
+  incarnation: string;
+  admitted: boolean;
+  reason?: string;
+}
+export interface KubernetesWorkloadLogPod {
+  uid: string;
+  name: string;
+  containers: string[];
+  init_containers: string[];
+  admitted: boolean;
+  all_pods_admitted?: boolean;
+  all_pods_reason?: "source_limit" | "container_unavailable";
+  main_container?: string;
+  truncated?: boolean;
+  reason?: string;
+}
+export type KubernetesWorkloadLogEvent = Omit<KubernetesPodLogEvent, "event"> & {
+  event: KubernetesPodLogEvent["event"] | "sources" | "source_status";
+  workload_uid?: string;
+  pod_uid?: string;
+  pod?: string;
+  namespace?: string;
+  incarnation?: string;
+  source_id?: string;
+  sources?: KubernetesWorkloadLogSource[];
+  pods?: KubernetesWorkloadLogPod[];
+  truncated?: boolean;
+};
+export interface KubernetesUsageHistory {
+  observed_at: string;
+  source: "capture";
+  availability: "available" | "unavailable";
+  live_since?: string;
+  samples: Array<{ timestamp: string; cpu_milli: number; memory_bytes: number }>;
+  retention_seconds: number;
 }
 
 export class ApiError extends Error {
   status: number;
   body?: unknown;
+  retryAfterMs?: number;
   constructor(status: number, message: string, body?: unknown) {
     super(message);
     this.status = status;
     this.body = body;
   }
+}
+
+async function logStreamError(response: Response, label: string): Promise<ApiError> {
+  const text = await response.text().catch(() => "");
+  let body: unknown = null;
+  try { body = text ? JSON.parse(text) : null; } catch { /* Non-JSON proxy errors use the HTTP fallback. */ }
+  const payload = body && typeof body === "object" && "error" in body ? body.error : undefined;
+  const message = typeof payload === "string" ? payload
+    : payload && typeof payload === "object" && "message" in payload && typeof payload.message === "string" ? payload.message
+    : "";
+  if (response.status === 401) notifyAuthExpired();
+  const failure = new ApiError(response.status, message || `${label} log stream failed (HTTP ${response.status}).`, body);
+  const retryAfter = response.headers.get("Retry-After");
+  // Accept only short delta-second hints; admission retries also have a session budget.
+  if (retryAfter && /^\d+$/.test(retryAfter)) failure.retryAfterMs = Math.min(Number(retryAfter) * 1000, 2000);
+  return failure;
 }
 
 export function getSecret(): string | null {
@@ -1588,7 +1657,12 @@ export interface KubernetesClusterSummary {
   display_name?: string;
   provider: string;
   version?: string;
-  health: "healthy" | "attention" | "partial" | "unreachable" | "unknown";
+  /**
+   * "syncing" marks a cluster whose first sync is still running: its node,
+   * pod and issue numbers are placeholders until the first generation
+   * publishes, so surfaces must present them as pending rather than as facts.
+   */
+  health: "healthy" | "attention" | "partial" | "unreachable" | "unknown" | "syncing";
   nodes: number;
   ready_nodes: number;
   pods: number;
@@ -1597,7 +1671,8 @@ export interface KubernetesClusterSummary {
   issues?: number;
   broken?: number;
   last_change_at?: string;
-  sync: { state: string };
+  /** Same freshness envelope as every other Kubernetes view, including first-sync progress. */
+  sync: KubernetesSync;
   observed_at: string;
   error?: { code: string; message: string };
 }
@@ -2055,7 +2130,40 @@ export interface AgentToolsetAvailability {
   health?: string;
 }
 
+/** First-sync progress; present until the first cluster-wide ready publication. */
+export interface KubernetesSyncProgress {
+  step: "connected" | "listing" | "building" | "metrics";
+  step_index: number;
+  step_total: number;
+  steps_done: string[];
+  /** Records listed so far, keyed by singular Kubernetes Kind ("Pod", "Deployment"). */
+  counts: Record<string, number>;
+  kinds_done: number;
+  kinds_total: number;
+  remaining_kinds?: string[];
+  kind_status?: Record<string, string>;
+  phase_seconds?: Record<string, number>;
+  phase_status?: Record<string, string>;
+  cluster_version?: string;
+  node_count?: number;
+  started_at: string;
+  updated_at: string;
+}
+
+/** Freshness of a Kubernetes view, shared by every explorer response. */
+export interface KubernetesSync {
+  state: string;
+  age_s: number;
+  partial: boolean;
+  progress?: KubernetesSyncProgress;
+  /** Cluster-wide count of resource types still loading after the core set published; omitted when none. */
+  pending_kinds?: number;
+  /** Resource ids this response depends on that are not listed yet; omitted when none. */
+  pending?: string[];
+}
+
 export interface KubernetesOverview {
+  sync?: KubernetesSync;
   connector: string;
   cluster_id: string;
   observed_at: string;
@@ -2091,9 +2199,11 @@ export interface KubernetesResource {
   namespace?: string;
   name: string;
   uid?: string;
+  created_at?: string;
+  owners?: Array<{ api_version?: string; kind: string; namespace?: string; name: string; uid?: string }>;
   labels?: Record<string, string>;
   summary?: Record<string, unknown> | null;
-  conditions?: Array<{ type: string; status: string; reason?: string }> | null;
+  conditions?: Array<{ type: string; status: string; reason?: string; last_transition_at?: string }> | null;
   projection_truncated?: string[] | null;
 }
 
@@ -2111,35 +2221,6 @@ async function listKubernetesResources(resourceId: string, fields = "", continua
   if (continuation) query.set("continue", continuation);
   const page = await request<KubernetesResourcePage>(kubernetesClusterPath(`/api/admin/kubernetes/resources?${query}`, cluster));
   return { ...page, items: page.items ?? [] };
-}
-
-async function listAllKubernetesNamespaces(cluster?: string): Promise<KubernetesResourcePage> {
-  const items: KubernetesResource[] = [];
-  const partial_failures: NonNullable<KubernetesResourcePage["partial_failures"]> = [];
-  const omitted_categories = new Set<string>();
-  const seenContinuations = new Set<string>();
-  let continuation = "";
-  let truncated = false;
-
-  do {
-    const page = await listKubernetesResources("core~v1~namespaces", "", continuation, cluster);
-    items.push(...page.items ?? []);
-    partial_failures.push(...page.partial_failures ?? []);
-    page.omitted_categories?.forEach((category) => omitted_categories.add(category));
-    continuation = page.continue ?? "";
-    truncated = page.truncated && !continuation;
-    if (continuation && seenContinuations.has(continuation)) {
-      throw new Error("Namespace listing returned a repeated continuation token.");
-    }
-    if (continuation) seenContinuations.add(continuation);
-  } while (continuation);
-
-  return {
-    items,
-    truncated,
-    ...(omitted_categories.size ? { omitted_categories: [...omitted_categories] } : {}),
-    ...(partial_failures.length ? { partial_failures } : {}),
-  };
 }
 
 export interface KubernetesMetricsSourceStatus {
@@ -2181,9 +2262,9 @@ export interface KubernetesWorkload {
   generation?: number;
   observed_generation?: number;
   update_strategy?: string;
-  conditions?: Array<{ type: string; status: string; reason?: string }>;
+  conditions?: Array<{ type: string; status: string; reason?: string; last_transition_at?: string }>;
   containers?: Array<{ name: string; image?: string; probes?: string[]; requests?: Record<string, string>; limits?: Record<string, string> }>;
-  pods?: Array<{ name: string; phase?: string; node?: string; restart_count: number }>;
+  pods?: Array<{ name: string; uid?: string; phase?: string; node?: string; restart_count: number; started_at?: string }>;
   usage?: Array<{ kind: "Pod"; namespace?: string; name: string; timestamp?: string; window?: string; cpu?: string; memory?: string }>;
   nodes?: string[];
   affinity?: string[];
@@ -2194,6 +2275,7 @@ export interface KubernetesWorkload {
 }
 
 export interface KubernetesWorkloadPage {
+  sync?: KubernetesSync;
   items: KubernetesResource[];
   counts?: Record<string, number>;
   next?: string;
@@ -2211,6 +2293,9 @@ export interface KubernetesObjectRef {
 }
 
 export interface KubernetesIssue {
+  occurrence_id?: string;
+  state?: "open" | "resolved" | "observed";
+  closed_at?: string;
   root: KubernetesObjectRef;
   rule: string;
   severity: "critical" | "warning" | "info";
@@ -2241,17 +2326,42 @@ export interface KubernetesIssue {
   gaps?: Array<{ from: string; to: string }>;
   rebuilt?: string[];
   untracked?: string[];
+  /** True only for real evidence failures, never for evidence that is still loading. */
   partial?: boolean;
+  /** Evidence resource ids still loading; history and changes may be incomplete for that reason only. */
+  pending?: string[];
 }
 
-export interface KubernetesIssuePage {
+export interface KubernetesHistoryCounts {
+  count_capped?: boolean;
+  total?: number;
+}
+
+/** Continuations carry rows, while the first page owns snapshot count metadata. */
+export function retainKubernetesHistoryCounts<T>(first: unknown, page: T): T {
+  if (!first || typeof first !== "object") return page;
+  const prior = first as Record<string, unknown>;
+  if (prior.authority === "denied" || prior.authority === "unknown") return page;
+  const incoming = page as { authority?: string; partial_failures?: Array<{ class?: string }> } | undefined;
+  if (incoming?.authority === "denied" || incoming?.authority === "unknown"
+    || incoming?.partial_failures?.some(failure => ["forbidden", "unauthorized", "namespace_scope", "credential_unavailable"].includes(failure.class ?? ""))) return page;
+  const fields = ["total", "counts", "totals", "crash_count", "broken", "count_capped"];
+  return { ...page, ...Object.fromEntries(fields.filter(field => field in prior).map(field => [field, prior[field]])) };
+}
+
+export interface KubernetesIssuePage extends KubernetesHistoryCounts {
+  authority?: "current" | "stale" | "denied" | "unknown";
+  selected_occurrence?: KubernetesIssue;
+  selection_status?: "not_requested" | "not_found" | "resolved" | "ambiguous" | "partial";
+  /** Persisted UID identity, independent of the selected history window and its totals. */
+  root_context?: { root: KubernetesObjectRef; occurrence: KubernetesIssue; retained: true };
   items: KubernetesIssue[];
   totals: Record<string, number>;
   broken?: { total: number; by_severity: Record<string, number> };
   truncated: boolean;
   next?: string;
   partial_failures?: Array<{ resource_id?: string; class: string }>;
-  sync: { state: string; age_s: number; partial: boolean };
+  sync: KubernetesSync;
 }
 
 export type KubernetesChangeType = "created" | "deleted" | "image_changed" | "replicas_changed" | "spec_changed" | "rollout_started" | "rollout_completed" | "rollout_stalled" | "config_ref_changed" | "config_changed" | "warning_burst";
@@ -2298,13 +2408,16 @@ export interface KubernetesCrashEvent {
 export interface KubernetesCrashQuery {
   namespace?: string;
   root_uid?: string;
+  pod_uid?: string;
   since?: string;
   until?: string;
   limit?: number;
   cursor?: string;
 }
 
-export interface KubernetesCrashPage {
+export interface KubernetesCrashPage extends KubernetesHistoryCounts {
+  authority?: "current" | "stale" | "denied" | "unknown";
+  crash_count?: number;
   items: KubernetesCrashEvent[];
   next?: string;
   since: string;
@@ -2316,17 +2429,53 @@ export interface KubernetesCrashPage {
   capture_gaps: Array<{ from: string; to: string }>;
   coverage: Record<string, { from: string; to: string }>;
   limitations: string[];
-  capture: { mode: string; reason?: string; last_cycle_at?: string; behind: boolean; verification?: { stage: string; http_status?: number } };
-  sync: { state: string; age_s: number; partial: boolean };
+  capture: { mode: string; evidence_mode?: string; evidence_error?: string; reason?: string; last_cycle_at?: string; behind: boolean; verification?: { stage: string; http_status?: number } };
+  sync: KubernetesSync;
 }
 
-export interface KubernetesChangesPage {
+export interface KubernetesChangesPage extends KubernetesHistoryCounts {
+  authority?: "current" | "stale" | "denied" | "unknown";
   items: KubernetesChange[];
   next?: string;
   truncated?: boolean;
   partial_failures?: Array<{ resource_id?: string; class: string }>;
   gaps?: Array<{ from: string; to: string }>;
-  sync: { state: string; age_s: number; partial: boolean };
+  sync: KubernetesSync;
+}
+
+export type KubernetesTimelineEntry =
+  | { type: "change"; id: string; at: string; change: KubernetesChange }
+  | { type: "crash"; id: string; at: string; crash: KubernetesCrashEvent }
+  | { type: "break"; id: string; at: string; issue: KubernetesIssue };
+
+export interface KubernetesTimelinePage extends KubernetesHistoryCounts {
+  authority?: "current" | "stale" | "denied" | "unknown";
+  items: KubernetesTimelineEntry[];
+  next?: string;
+  sync: KubernetesSync;
+  partial_failures?: Array<{ resource_id?: string; class: string }>;
+  gaps: Array<{ from: string; to: string }>;
+  crash_count: number;
+  total: number;
+  counts: { change: number; crash: number; break: number };
+  /** Echoed when the server filtered to breaks only. */
+  breaks_only?: boolean;
+  since: string;
+  until: string;
+}
+
+export interface KubernetesTimelineQuery {
+  since: string;
+  until: string;
+  namespace?: string;
+  kind?: string;
+  root_uid?: string;
+  pod_uid?: string;
+  resource_uid?: string;
+  /** 1 returns only break entries; the server filters so paging and counts match. */
+  breaks?: 1;
+  limit?: number;
+  cursor?: string;
 }
 
 export interface KubernetesGraphNode {
@@ -2351,7 +2500,7 @@ export interface KubernetesGraph {
   next?: string;
   truncated?: boolean;
   partial_failures?: Array<{ resource_id?: string; class: string }>;
-  sync: { state: string; age_s: number; partial: boolean };
+  sync: KubernetesSync;
 }
 
 export interface KubernetesTrafficEdge {
@@ -2375,11 +2524,108 @@ export interface KubernetesTraffic {
   truncated: boolean;
 }
 
+/**
+ * Index state of one resource kind, exactly as the index reports it.
+ * `observed_at` and `completed_at` are always present, and the zero time
+ * ("0001-01-01T00:00:00Z") means the kind was never observed, so it is never
+ * rendered as a date. `error` is the failure class, present only when the kind
+ * is not clean; `skipped` is the number of records this listing could not keep.
+ * `absent` marks a kind the cluster does not serve; `pending` a known kind that
+ * has no listing yet.
+ */
+export interface KubernetesKindStatus {
+  state: "ready" | "partial" | "error" | "warming" | "stale" | "pending";
+  observed_at?: string;
+  completed_at?: string;
+  last_attempt_at?: string;
+  records: number;
+  partial: boolean;
+  error?: string;
+  /** The entire current inventory attempt failed, not an isolated unreadable kind. */
+  cycle_failure?: boolean;
+  skipped?: number;
+  /**
+   * When this kind's failure began, kept until its state or class changes, so
+   * "since" does not move with every retry. Present only on a failing or
+   * unreadable kind.
+   */
+  failing_since?: string;
+  /** The cluster does not serve this kind, so it is known, empty and not failing. */
+  absent?: boolean;
+}
+
 export interface KubernetesIndexStatus {
   state: string;
   age_s: number;
   partial: boolean;
-  kinds?: Record<string, { state: string; observed_at?: string; last_attempt_at?: string; records: number; partial: boolean; error?: string }>;
+  kinds?: Record<string, KubernetesKindStatus>;
+}
+
+/**
+ * Cluster-wide sync health: every kind the index knows for this cluster, not
+ * only the kinds one view asked for. This is the single authoritative source
+ * for the blocking gate, the sync health surface and the top bar.
+ */
+/** One kind the index could not use, with the class that explains it. */
+export interface KubernetesFailingKind {
+  kind: string;
+  state?: string;
+  /** Failure class, e.g. "record_rejected" or "forbidden". */
+  class?: string;
+  skipped?: number;
+  records?: number;
+  /** When the failure began; the same time until the kind's state changes. */
+  since?: string;
+  observed_at?: string;
+}
+
+/**
+ * A kind the connector identity is not allowed to read. That is a capability
+ * gap rather than a sync fault, so it is excluded from `failing` and from the
+ * aggregate state and never closes a view. Same row shape as a failing kind.
+ */
+export type KubernetesUnreadableKind = KubernetesFailingKind;
+
+export interface KubernetesSyncHealthReport {
+  class?: string;
+  progress?: KubernetesSyncProgress;
+  /** ready | syncing | partial | stale | error, worst state first. */
+  state: string;
+  partial: boolean;
+  age_s: number;
+  kinds: Record<string, KubernetesKindStatus>;
+  total_kinds: number;
+  ready_kinds: number;
+  failing_kinds: number;
+  pending_kinds: number;
+  /** Kinds the connector identity may not read; excluded from every other count. */
+  unreadable_kinds?: number;
+  truncated: boolean;
+  omitted_kinds?: string[] | null;
+  /** Rows for the kinds that made the sync unusable, with a stable failure time. */
+  failing?: KubernetesFailingKind[] | null;
+  /** Kinds the connector identity may not read; never part of `failing`. */
+  unreadable?: KubernetesUnreadableKind[] | null;
+  /**
+   * When this cluster first published a ready generation, as RFC3339. A
+   * property of the cluster rather than of the process: it is absent until the
+   * first publication and is never cleared by a later failure or restart, so
+   * the UI can tell a first boot from a background resync.
+   */
+  first_ready_at?: string;
+}
+
+/**
+ * The body a failed sync-health answer carries. The request itself could not be
+ * served — a revoked credential, a gateway failure — but when this cluster first
+ * published and how old its last snapshot is describe the cluster, not the
+ * request, so they are sent with the failure and the UI can keep naming what is
+ * on screen instead of going blank.
+ */
+export interface KubernetesSyncFailureReport {
+  error: string;
+  first_ready_at?: string;
+  age_s?: number;
 }
 
 export interface KubernetesTopPage {
@@ -2401,7 +2647,7 @@ export interface KubernetesTopPage {
   availability: "available" | "stale" | "unavailable";
   fresh: boolean;
   partial_failures?: Array<{ resource_id?: string; class: string }>;
-  sync: { state: string; age_s: number; partial: boolean };
+  sync: KubernetesSync;
 }
 
 type KubernetesTopPageDto = Omit<KubernetesTopPage, "items" | "items_available"> & {
@@ -2445,7 +2691,7 @@ export interface KubernetesDiagnosis {
   partial_failures?: Array<{ resource_id?: string; scope?: string; class: string }>;
   omitted_categories?: string[];
   truncated: boolean;
-  sync: { state: string; age_s: number; partial: boolean };
+  sync: KubernetesSync;
 }
 
 export interface KubernetesHelmRevision {
@@ -2684,31 +2930,144 @@ const agentCapabilitiesApi = {
 
 const unscopedRequest = request;
 
+export type KubernetesLogSourceType = "loki" | "elasticsearch" | "cloudwatchlogs" | "graylog" | "splunk" | "signoz";
+export interface KubernetesLogFields { namespace: string; pod: string; container: string; time?: string; message?: string }
+export interface KubernetesAgentSettingsInput {
+  learning: { logs: boolean; metrics: boolean; traces: boolean; scope: { include: string[]; exclude: string[] } };
+  break_logs: { linked_source: string; fields: Record<KubernetesLogSourceType, KubernetesLogFields>; ingest_delay?: number };
+}
+export interface KubernetesAgentSettings extends KubernetesAgentSettingsInput {
+  sources: Array<{ name: string; type: KubernetesLogSourceType; scope: string; health: "healthy" | "slow" | "failing" | "not_checked"; checked_at?: string }>;
+  detected: { metrics_server: boolean; traces: { kind: string; namespace: string } | null; workloads: number; namespaces: number };
+  linked_source_missing: boolean;
+  can_write: boolean;
+}
+export interface KubernetesTestLinkResult { lines: number; namespace: string; workload: string; duration_ms: number; preview: string; truncated: boolean }
+export interface KubernetesIssueAlertsInput {
+  enabled: boolean;
+  level: "critical" | "warning";
+}
+export interface KubernetesIssueAlertsSettings extends KubernetesIssueAlertsInput {
+  enabled_at?: string;
+  can_write: boolean;
+  available: boolean;
+  reason: "" | "demand_capture";
+  links_ready: boolean;
+  channels_enabled: boolean;
+}
+export interface KubernetesBreakLogQuery {
+  namespace: string; root_uid: string; since: string; until: string; pods?: string[];
+  occurrence_id?: string; center?: string;
+  mode?: "merged" | "previous" | "current"; level?: "error" | "warning" | "info" | "debug"; q?: string; cursor?: string; limit?: number;
+  /** One container name, or `kubernetesAllContainers`; omitted lets the server pick the main container. */
+  container?: string;
+}
+export const kubernetesAllContainers = "*";
+export interface KubernetesBreakLogPage {
+  occurrence_id?: string;
+  window: { from: string; to: string };
+  pods: Array<{ name: string; uid: string; state: string; short: string }>;
+  lines: Array<{ at: string; pod?: string; pod_uid: string; container: string; init: boolean; slot: string; level: string; text: string; source: string }>;
+  markers: Array<{ type: string; at: string; label: string }>;
+  counts: { errors: number; warnings: number; all: number };
+  rate: Array<{ minute: string; total: number; errors: number }>;
+  patterns: Array<{ template: string; level: string; count: number }>;
+  sources: Array<{ kind: string; name: string; type?: string; at: string }>;
+  coverage: { state: "complete" | "partial" | "none" | "pending"; gaps: Array<{ from: string; to: string; reason?: string; ready_at?: string }>; reason: string; tip: boolean };
+  next?: string;
+  /** Applied container filter: a name, or `kubernetesAllContainers`. */
+  container?: string;
+  main_container?: string;
+  /** Every container seen for the break, independent of the filter. */
+  containers?: Array<{ name: string; init?: boolean; main?: boolean }>;
+}
+
 export function createKubernetesApi(cluster?: string) {
   const request: typeof unscopedRequest = (path, options) => unscopedRequest(kubernetesClusterPath(path, cluster), options);
+  async function historyPage<T extends { items: unknown[]; next?: string; gaps?: unknown[] }>(path: string, original: URLSearchParams, signal?: AbortSignal, pageMode?: "single"): Promise<T> {
+    const query = new URLSearchParams(original);
+    if (query.has("limit")) query.set("limit", String(Math.min(500, Math.max(1, Number(query.get("limit")) || 100))));
+    // Focused scans own one shared HTTP request budget, including empty pages.
+    if (pageMode === "single") return request<T>(`${path}?${query}`, { signal });
+    const seen = new Set<string>();
+    const gaps: unknown[] = [];
+    let firstPage: T | undefined;
+    let restarted = false;
+    for (let page = 0; ; page++) {
+      signal?.throwIfAborted();
+      let result: T;
+      try {
+        result = await request<T>(`${path}?${query}`, { signal });
+      } catch (error) {
+        if (!(error instanceof ApiError) || error.status !== 400 || !query.has("cursor") || restarted) throw error;
+        // File pruning expires a query position, never the retained store.
+        query.delete("cursor");
+        seen.clear();
+        gaps.length = 0;
+        firstPage = undefined;
+        restarted = true;
+        continue;
+      }
+      const authority = (result as { authority?: string }).authority;
+      if (authority === "denied" || authority === "unknown") return result;
+      if (!query.has("cursor")) firstPage = result;
+      if (firstPage && result !== firstPage) result = retainKubernetesHistoryCounts(firstPage, result);
+      gaps.push(...(result.gaps ?? []));
+      if (result.items?.length || !result.next || page >= 15) return gaps.length ? { ...result, gaps } : result;
+      if (seen.has(result.next) || result.next === query.get("cursor")) throw new ApiError(502, "History continuation did not advance.");
+      seen.add(result.next);
+      query.set("cursor", result.next);
+    }
+  }
   return {
   kubernetesOverview: () => request<KubernetesOverview>("/api/admin/kubernetes/overview"),
+  /**
+   * Every kind the index knows, with its own state. The per-view `sync`
+   * envelope cannot answer "is anything failing anywhere", so the gate, the
+   * surface and the top bar read this instead.
+   */
+  kubernetesSyncHealth: () => request<KubernetesSyncHealthReport>("/api/admin/kubernetes/sync"),
+  kubernetesBreakLogs: (options: KubernetesBreakLogQuery, signal?: AbortSignal) => {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(options)) {
+      if (Array.isArray(value)) value.forEach((pod) => query.append("pods[]", pod));
+      else if (value !== undefined && value !== "") query.set(key, String(value));
+    }
+    return request<KubernetesBreakLogPage>(`/api/admin/kubernetes/break-logs?${query}`, { signal });
+  },
+  kubernetesAgentSettings: () => request<KubernetesAgentSettings>("/api/admin/kubernetes/agent-settings"),
+  kubernetesIssueAlerts: (signal?: AbortSignal) => request<KubernetesIssueAlertsSettings>("/api/admin/kubernetes/issue-alerts", { signal }),
+  kubernetesSaveIssueAlerts: (settings: KubernetesIssueAlertsInput) => request<KubernetesIssueAlertsSettings>("/api/admin/kubernetes/issue-alerts", { method: "PUT", body: JSON.stringify({ enabled: settings.enabled, level: settings.level }) }),
+  kubernetesSaveAgentSettings: (settings: KubernetesAgentSettingsInput) => request<KubernetesAgentSettings>("/api/admin/kubernetes/agent-settings", { method: "PUT", body: JSON.stringify({ learning: settings.learning, break_logs: settings.break_logs }) }),
+  kubernetesTestLink: (source: string, fields: KubernetesLogFields) => request<KubernetesTestLinkResult>("/api/admin/kubernetes/agent-settings/test-link", { method: "POST", body: JSON.stringify({ source, fields }) }),
   kubernetesOverviewGraph: () => request<KubernetesGraph>("/api/admin/kubernetes/graph/overview"),
-  kubernetesIssues: (options: { namespace?: string; severity?: string; kind?: string; limit?: number; cursor?: string; broken?: boolean; include?: "changes"; root_uid?: string } = {}) => {
+  kubernetesIssues: (options: { since?: string; until?: string; namespace?: string; severity?: string; kind?: string; limit?: number; cursor?: string; broken?: boolean; include?: "changes"; root_uid?: string; context?: "persisted"; occurrence_id?: string; center?: string } = {}, signal?: AbortSignal) => {
     const query = new URLSearchParams();
     for (const [key, value] of Object.entries(options)) {
       if (value !== undefined && value !== "") query.set(key, String(value));
     }
-    return request<KubernetesIssuePage>(`/api/admin/kubernetes/issues?${query}`);
+    return historyPage<KubernetesIssuePage>("/api/admin/kubernetes/issues", query, signal);
   },
-  kubernetesChanges: (options: { since?: string; until?: string; namespace?: string; kind?: string; name?: string; type?: KubernetesChangeType; limit?: number; cursor?: string } = {}) => {
+  kubernetesChanges: (options: { since?: string; until?: string; namespace?: string; kind?: string; name?: string; root_uid?: string; type?: KubernetesChangeType; limit?: number; cursor?: string } = {}, signal?: AbortSignal, pageMode?: "single") => {
     const query = new URLSearchParams();
     for (const [key, value] of Object.entries(options)) {
       if (value !== undefined && value !== "") query.set(key, String(value));
     }
-    return request<KubernetesChangesPage>(`/api/admin/kubernetes/changes?${query}`);
+    return historyPage<KubernetesChangesPage>("/api/admin/kubernetes/changes", query, signal, pageMode);
   },
-  kubernetesCrashes: (options: KubernetesCrashQuery = {}, signal?: AbortSignal) => {
+  kubernetesCrashes: (options: KubernetesCrashQuery = {}, signal?: AbortSignal, pageMode?: "single") => {
     const query = new URLSearchParams();
     for (const [key, value] of Object.entries(options)) {
       if (value !== undefined && value !== "") query.set(key, String(value));
     }
-    return request<KubernetesCrashPage>(`/api/admin/kubernetes/crashes?${query}`, { signal });
+    return historyPage<KubernetesCrashPage>("/api/admin/kubernetes/crashes", query, signal, pageMode);
+  },
+  kubernetesTimeline: (options: KubernetesTimelineQuery, signal?: AbortSignal) => {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(options)) {
+      if (value !== undefined && value !== "") query.set(key, String(value));
+    }
+    return historyPage<KubernetesTimelinePage>("/api/admin/kubernetes/timeline", query, signal);
   },
   kubernetesGraph: (options: { namespace?: string; group_by?: "namespace" | "app"; max_nodes?: number; connected_only?: boolean; complete?: boolean; limit?: number; cursor?: string } = {}) => {
     const query = new URLSearchParams();
@@ -2723,6 +3082,11 @@ export function createKubernetesApi(cluster?: string) {
       if (value !== undefined && value !== "") query.set(key, String(value));
     }
     return request<KubernetesGraph>(`/api/admin/kubernetes/graph/neighborhood?${query}`);
+  },
+  kubernetesRelated: (options: { resource_id: string; namespace?: string; name: string }, signal?: AbortSignal) => {
+    const query = new URLSearchParams({ resource_id: options.resource_id, name: options.name });
+    if (options.namespace) query.set("namespace", options.namespace);
+    return request<KubernetesGraph>(`/api/admin/kubernetes/graph/related?${query}`, { signal });
   },
   kubernetesTraffic: (options: { namespace?: string; source?: string; window?: "5m" | "15m" | "1h" } = {}) => {
     const query = new URLSearchParams({ window: options.window ?? "15m" });
@@ -2743,15 +3107,17 @@ export function createKubernetesApi(cluster?: string) {
       }));
   },
   kubernetesNodes: (cursor?: string) => listKubernetesResources("core~v1~nodes", "", cursor, cluster),
-  kubernetesNamespaces: () => listAllKubernetesNamespaces(cluster),
+  kubernetesNamespaces: (namespace?: string) => request<{ items: string[]; sync: KubernetesSync; partial_failures?: Array<{ resource_id?: string; class: string }> }>(`/api/admin/kubernetes/namespaces${namespace ? `?${new URLSearchParams({ namespace })}` : ""}`),
   kubernetesNodePods: (node: string, cursor?: string) => listKubernetesResources("core~v1~pods", "spec.nodeName=" + node, cursor, cluster),
   kubernetesUsage: (namespace = "") => request<KubernetesUsage>(`/api/admin/kubernetes/usage?namespace=${encodeURIComponent(namespace)}`),
-  kubernetesWorkloads: async (options: { namespace?: string; kind?: string; q?: string; limit?: number; cursor?: string } = {}) => {
+  kubernetesUsageHistory: (namespace: string, pod: string, signal?: AbortSignal) =>
+    request<KubernetesUsageHistory>(`/api/admin/kubernetes/usage-history?${new URLSearchParams({ namespace, pod })}`, { signal }),
+  kubernetesWorkloads: async (options: { namespace?: string; kind?: string; q?: string; limit?: number; cursor?: string } = {}, signal?: AbortSignal) => {
     const query = new URLSearchParams();
     for (const [key, value] of Object.entries(options)) {
       if (value !== undefined && value !== "") query.set(key, String(value));
     }
-    const page = await request<Omit<KubernetesWorkloadPage, "items"> & { items: KubernetesResource[] | null }>(`/api/admin/kubernetes/workloads?${query}`);
+    const page = await request<Omit<KubernetesWorkloadPage, "items"> & { items: KubernetesResource[] | null }>(`/api/admin/kubernetes/workloads?${query}`, { signal });
     return { ...page, items: Array.isArray(page.items) ? page.items : [] };
   },
   kubernetesWorkload: (kind: string, namespace: string, name: string) =>
@@ -2782,9 +3148,7 @@ export function createKubernetesApi(cluster?: string) {
     if (secret) headers.set("X-Gateway-Secret", secret);
     const response = await fetch(`${API_BASE}${kubernetesClusterPath(`/api/admin/kubernetes/pods/${encodeURIComponent(namespace)}/${encodeURIComponent(name)}/logs/stream?${query}`, cluster)}`, { headers, credentials: "same-origin", cache: "no-store", signal });
     if (!response.ok || !response.body) {
-      await response.body?.cancel();
-      if (response.status === 401) notifyAuthExpired();
-      throw new ApiError(response.status, `Pod log stream failed (HTTP ${response.status}).`);
+      throw await logStreamError(response, "Pod");
     }
     if (!response.headers.get("Content-Type")?.toLowerCase().startsWith("text/event-stream")) {
       await response.body.cancel();
@@ -2803,9 +3167,67 @@ export function createKubernetesApi(cluster?: string) {
       for (const field of ["sequence", "ordinal"]) {
         if (payload[field] !== undefined && (typeof payload[field] !== "number" || !Number.isSafeInteger(payload[field]) || Number(payload[field]) < 1)) throw new ApiError(502, "Invalid Pod log ordering.");
       }
-      if (typeof payload.cursor === "string" && payload.cursor.length > 16 << 10 || typeof payload.timestamp === "string" && payload.timestamp.length > 64 || ["retryable", "replay_uncertain"].some((field) => payload[field] !== undefined && typeof payload[field] !== "boolean")) throw new ApiError(502, "Invalid Pod log stream event.");
-      onEvent({ event, text: payload.text ?? "", container: payload.container ?? "", timestamp: payload.timestamp, sequence: payload.sequence, ordinal: payload.ordinal, cursor: payload.cursor, reason: payload.reason, code: payload.code, message: payload.message, action: payload.action, retryable: payload.retryable, replay_uncertain: payload.replay_uncertain ?? false } as KubernetesPodLogEvent);
+      if (typeof payload.cursor === "string" && payload.cursor.length > 16 << 10 || typeof payload.timestamp === "string" && payload.timestamp.length > 64 || ["retryable", "replay_uncertain", "cursor_lagging"].some((field) => payload[field] !== undefined && typeof payload[field] !== "boolean")) throw new ApiError(502, "Invalid Pod log stream event.");
+      onEvent({ event, text: payload.text ?? "", container: payload.container ?? "", timestamp: payload.timestamp, sequence: payload.sequence, ordinal: payload.ordinal, cursor: payload.cursor, reason: payload.reason, code: payload.code, message: payload.message, action: payload.action, retryable: payload.retryable, replay_uncertain: payload.replay_uncertain ?? false, cursor_lagging: payload.cursor_lagging ?? false } as KubernetesPodLogEvent);
     }, { maxLineBytes: 128 << 10, maxFrameBytes: 132 << 10, maxTotalBytes: 128 << 20, maxEvents: 1_000_000, maxDurationMs: 31 * 60 * 1000 });
+  },
+  kubernetesWorkloadLogStream: async (kind: string, namespace: string, name: string, uid: string, options: KubernetesWorkloadLogOptions, onEvent: (event: KubernetesWorkloadLogEvent) => void, signal: AbortSignal): Promise<void> => {
+    const query = new URLSearchParams({ namespace, uid });
+    for (const [key, value] of Object.entries(options)) {
+      // A resume reads forward from the newest line the reader holds, so the
+      // opening tail and the wall-clock window are mutually exclusive.
+      if (options.since_time && (key === "since_seconds" || key === "tail_lines")) continue;
+      if (Array.isArray(value)) value.forEach((item) => query.append(key, item));
+      else if (value !== undefined && value !== "") query.set(key, String(value));
+    }
+    const headers = new Headers({ Accept: "text/event-stream" });
+    const secret = getSecret();
+    if (secret) headers.set("X-Gateway-Secret", secret);
+    const response = await fetch(`${API_BASE}${kubernetesClusterPath(`/api/admin/kubernetes/workloads/${encodeURIComponent(kind)}/${encodeURIComponent(name)}/logs/stream?${query}`, cluster)}`, { headers, credentials: "same-origin", cache: "no-store", signal });
+    if (!response.ok || !response.body) {
+      throw await logStreamError(response, "Workload");
+    }
+    if (!response.headers.get("Content-Type")?.toLowerCase().startsWith("text/event-stream")) {
+      await response.body.cancel();
+      throw new ApiError(502, "Workload log stream returned an invalid content type.");
+    }
+    await readEventStream(response.body, ({ event, data }) => {
+      if (!["line", "sources", "source_status", "heartbeat", "limit", "error", "end"].includes(event)) return;
+      let value: unknown;
+      try { value = JSON.parse(data); } catch { throw new ApiError(502, "Invalid workload log stream event."); }
+      if (!value || typeof value !== "object") throw new ApiError(502, "Invalid workload log stream event.");
+      const payload = value as Record<string, unknown>;
+      for (const field of ["text", "container", "timestamp", "reason", "code", "message", "action", "workload_uid", "pod_uid", "pod", "namespace", "incarnation", "source_id"]) {
+        if (payload[field] !== undefined && (typeof payload[field] !== "string" || String(payload[field]).length > (field === "text" ? 16384 : 4096))) throw new ApiError(502, "Invalid workload log stream field.");
+      }
+      if (event === "line" && (typeof payload.text !== "string" || new TextEncoder().encode(payload.text).byteLength > 16 << 10 || typeof payload.container !== "string" || typeof payload.pod !== "string" || typeof payload.pod_uid !== "string" || typeof payload.source_id !== "string")) throw new ApiError(502, "Invalid workload log line.");
+      for (const field of ["sequence", "ordinal"]) {
+        if (payload[field] !== undefined && (typeof payload[field] !== "number" || !Number.isSafeInteger(payload[field]) || Number(payload[field]) < 1)) throw new ApiError(502, "Invalid workload log ordering.");
+      }
+      for (const field of ["retryable", "replay_uncertain", "truncated", "cursor_lagging"]) {
+        if (payload[field] !== undefined && typeof payload[field] !== "boolean") throw new ApiError(502, "Invalid workload log flag.");
+      }
+      if (event === "sources") {
+        for (const field of ["sources", "pods"]) {
+          payload[field] ??= [];
+          if (!Array.isArray(payload[field]) || payload[field].length > (field === "pods" ? 200 : 40)) throw new ApiError(502, "Invalid workload source list.");
+          for (const raw of payload[field] as unknown[]) {
+            if (!raw || typeof raw !== "object") throw new ApiError(502, "Invalid workload source.");
+            const item = raw as Record<string, unknown>;
+            const keys = field === "pods" ? ["uid", "name"] : ["source_id", "pod_uid", "pod", "namespace", "container", "incarnation"];
+            if (keys.some((key) => typeof item[key] !== "string" || String(item[key]).length > 512) || typeof item.admitted !== "boolean") throw new ApiError(502, "Invalid workload source identity.");
+            if (field === "pods" && ["containers", "init_containers"].some((key) => {
+              const names = item[key];
+              return !Array.isArray(names) || names.length > 128 || names.some((name: unknown) => typeof name !== "string" || name.length > 63);
+            })) throw new ApiError(502, "Invalid workload containers.");
+            if (field === "pods" && (item.all_pods_admitted !== undefined && typeof item.all_pods_admitted !== "boolean" || item.all_pods_reason !== undefined && (typeof item.all_pods_reason !== "string" || item.all_pods_reason.length > 256))) throw new ApiError(502, "Invalid workload capacity metadata.");
+          }
+        }
+      }
+      // No cursor crosses this boundary: a workload read resumes from a time.
+      delete payload.cursor;
+      onEvent({ ...payload, event, text: payload.text ?? "", container: payload.container ?? "" } as KubernetesWorkloadLogEvent);
+    }, { maxLineBytes: 1 << 20, maxFrameBytes: (1 << 20) + 4096, maxTotalBytes: 128 << 20, maxEvents: 1_000_000, maxDurationMs: 31 * 60 * 1000 });
   },
   kubernetesDiagnose: (resourceId: string, namespace: string, name: string, logTail = 40) => {
     const query = new URLSearchParams({ namespace, log_tail: String(logTail) });
@@ -2827,10 +3249,33 @@ export function createKubernetesApi(cluster?: string) {
     }
     return request<KubernetesGitOpsPage>(`/api/admin/kubernetes/gitops/apps?${query}`);
   },
+  kubernetesCommitStream: async (onEvent: (event: ServerSentEvent) => void, signal?: AbortSignal, lastEventID?: string): Promise<void> => {
+    const headers = new Headers({ Accept: "text/event-stream" });
+    const secret = getSecret();
+    if (secret) headers.set("X-Gateway-Secret", secret);
+    if (lastEventID) headers.set("Last-Event-ID", lastEventID);
+    const response = await fetch(`${API_BASE}${kubernetesClusterPath("/api/admin/kubernetes/commits/stream", cluster)}`, {
+      headers, credentials: "same-origin", cache: "no-store", signal,
+    });
+    if (!response.ok || !response.body) {
+      if (response.status === 401) notifyAuthExpired();
+      const body: unknown = await response.json().catch(() => undefined);
+      throw new ApiError(response.status, "Kubernetes commit stream unavailable.", body);
+    }
+    if (!response.headers.get("Content-Type")?.toLowerCase().startsWith("text/event-stream")) {
+      await response.body.cancel();
+      throw new ApiError(502, "Kubernetes commit stream returned an invalid content type.");
+    }
+    await readEventStream(response.body, onEvent, { ...ANALYSIS_SSE_LIMITS, maxTotalBytes: 16 << 20, maxEvents: 10000, maxIdleMs: 60000 });
+  },
   kubernetesStream: async (onEvent: (event: ServerSentEvent) => void, signal?: AbortSignal): Promise<void> => {
     const headers = new Headers({ Accept: "text/event-stream" });
     const secret = getSecret() ?? "";
     if (secret) headers.set("X-Gateway-Secret", secret);
+    // The record feed for the pods, deployments and nodes views. Its `sync`
+    // envelope only covers the kinds this request names, so nothing here
+    // decides whether a cluster is healthy: sync health reads the cluster-wide
+    // report.
     const response = await fetch(`${API_BASE}${kubernetesClusterPath("/api/admin/kubernetes/stream?kinds=Node,Pod,Deployment", cluster)}`, {
       headers,
       credentials: "same-origin",
@@ -2880,6 +3325,11 @@ export const api = {
   ...agentCapabilitiesApi,
   ...createKubernetesApi(),
   kubernetesClusters: () => request<KubernetesClusters>("/api/admin/kubernetes/clusters"),
+  /**
+   * The cluster-wide sync report for one named cluster, for surfaces that show
+   * several clusters at once and therefore cannot use the scoped client.
+   */
+  kubernetesClusterSyncHealth: (cluster: string) => request<KubernetesSyncHealthReport>(kubernetesClusterPath("/api/admin/kubernetes/sync", cluster)),
   status: () => request<Status>("/api/agent/status"),
   listPatterns: () =>
     request<{ patterns: Pattern[] }>("/api/agent/patterns").then(

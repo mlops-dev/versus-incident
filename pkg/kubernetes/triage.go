@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/VersusControl/versus-incident/pkg/kubernetes/breaklogs"
 	kubebreaks "github.com/VersusControl/versus-incident/pkg/kubernetes/breaks"
 	kubechanges "github.com/VersusControl/versus-incident/pkg/kubernetes/changes"
 )
@@ -16,9 +17,18 @@ type SyncStatus struct {
 	State      string  `json:"state"`
 	AgeSeconds float64 `json:"age_s"`
 	Partial    bool    `json:"partial"`
+	// Progress is present only during a cluster's first sync.
+	Progress *SyncProgress `json:"progress,omitempty"`
+	// Pending lists resource IDs this view needs that are still loading after
+	// the core generation; PendingKinds counts all resource types still loading.
+	Pending      []string `json:"pending,omitempty"`
+	PendingKinds int      `json:"pending_kinds,omitempty"`
 }
 
 type IssueOptions struct {
+	unpaged        bool
+	captureOnly    bool
+	Since, Until   time.Time
 	Namespace      string
 	Severity       string
 	Kind           string
@@ -27,10 +37,16 @@ type IssueOptions struct {
 	Broken         bool
 	IncludeChanges bool
 	RootUID        string
+	Context        string
+	OccurrenceID   string
+	Center         time.Time
 	targetObject   *ObjectRef
 }
 
 type Issue struct {
+	OccurrenceID  string                    `json:"occurrence_id,omitempty"`
+	State         string                    `json:"state,omitempty"`
+	ClosedAt      *time.Time                `json:"closed_at,omitempty"`
 	Root          ObjectRef                 `json:"root"`
 	Rule          string                    `json:"rule"`
 	Severity      string                    `json:"severity"`
@@ -50,6 +66,9 @@ type Issue struct {
 	Rebuilt       []string                  `json:"rebuilt,omitempty"`
 	Untracked     []string                  `json:"untracked,omitempty"`
 	Partial       bool                      `json:"partial,omitempty"`
+	// Pending lists resource IDs whose evidence is still loading; History
+	// and Changes may fill in once they are listed.
+	Pending []string `json:"pending,omitempty"`
 }
 
 type BrokenTotals struct {
@@ -58,13 +77,25 @@ type BrokenTotals struct {
 }
 
 type IssuePage struct {
-	Items     []Issue          `json:"items"`
-	Totals    map[string]int   `json:"totals"`
-	Truncated bool             `json:"truncated"`
-	Next      string           `json:"next,omitempty"`
-	Partial   []PartialFailure `json:"partial_failures,omitempty"`
-	Sync      SyncStatus       `json:"sync"`
-	Broken    BrokenTotals     `json:"broken"`
+	Authority          string                `json:"authority,omitempty"`
+	CountCapped        bool                  `json:"count_capped,omitempty"`
+	SelectedOccurrence *Issue                `json:"selected_occurrence,omitempty"`
+	SelectionStatus    string                `json:"selection_status,omitempty"`
+	RootContext        *PersistedRootContext `json:"root_context,omitempty"`
+	Items              []Issue               `json:"items"`
+	Totals             map[string]int        `json:"totals"`
+	Truncated          bool                  `json:"truncated"`
+	Next               string                `json:"next,omitempty"`
+	Partial            []PartialFailure      `json:"partial_failures,omitempty"`
+	Sync               SyncStatus            `json:"sync"`
+	Broken             BrokenTotals          `json:"broken"`
+}
+
+// PersistedRootContext describes captured identity, not a live graph lookup.
+type PersistedRootContext struct {
+	Root       ObjectRef `json:"root"`
+	Occurrence Issue     `json:"occurrence"`
+	Retained   bool      `json:"retained"`
 }
 
 type TopOptions struct {
@@ -93,7 +124,94 @@ type TopPage struct {
 
 // Issues returns bounded findings from projected cluster resources.
 func (service *Service) Issues(ctx context.Context, options IssueOptions) (IssuePage, error) {
-	return service.issuesSnapshot(ctx, options)
+	if options.Context != "" {
+		if options.Context != "persisted" || options.RootUID == "" || !safeSegment(options.RootUID) || options.Namespace != "" && !safeSegment(options.Namespace) || !options.Since.IsZero() || !options.Until.IsZero() || options.Cursor != "" || options.Kind != "" || options.Severity != "" || options.Broken {
+			return IssuePage{}, ErrInvalidArguments
+		}
+		if options.OccurrenceID != "" && (!safeSegment(options.OccurrenceID) || len(options.OccurrenceID) > 253) || !options.Center.IsZero() && (options.Center.Before(time.Unix(1, 0)) || options.Center.After(time.Now())) {
+			return IssuePage{}, ErrInvalidArguments
+		}
+		return service.persistedRootContext(ctx, options)
+	}
+	if options.OccurrenceID != "" || !options.Center.IsZero() {
+		return IssuePage{}, ErrInvalidArguments
+	}
+	currentCursor := options.Cursor != ""
+	for _, ch := range options.Cursor {
+		if ch < '0' || ch > '9' {
+			currentCursor = false
+			break
+		}
+	}
+	if !options.Since.IsZero() || !options.Until.IsZero() || options.Cursor != "" && !currentCursor {
+		if options.Severity != "" && options.Severity != "critical" && options.Severity != "warning" && options.Severity != "info" {
+			return IssuePage{}, ErrInvalidArguments
+		}
+		if options.Namespace != "" && !safeSegment(options.Namespace) || options.Kind != "" && !safeSegment(options.Kind) || options.RootUID != "" && !safeSegment(options.RootUID) {
+			return IssuePage{}, ErrInvalidArguments
+		}
+		if options.Until.IsZero() && options.Cursor == "" {
+			options.Until = time.Now().UTC()
+		}
+		if options.Since.IsZero() && options.Cursor == "" || !options.Since.IsZero() && !options.Until.IsZero() && options.Since.After(options.Until) {
+			return IssuePage{}, ErrInvalidArguments
+		}
+		return service.historicalIssues(ctx, options)
+	}
+	page, err := service.issuesSnapshot(ctx, options)
+	if err == nil && !options.captureOnly {
+		if err = service.pinOpenOccurrences(ctx, &page); err != nil {
+			return IssuePage{}, err
+		}
+	}
+	return page, err
+}
+
+// pinOpenOccurrences makes live broken items carry the identity and break time
+// of their persisted open occurrence, so a selection built from the live list
+// keeps resolving after the live condition time moves.
+func (service *Service) pinOpenOccurrences(ctx context.Context, page *IssuePage) error {
+	if service.evidenceStore() == nil {
+		return nil
+	}
+	need := map[string][]int{}
+	for position, issue := range page.Items {
+		if issue.Broken && issue.Root.UID != "" {
+			need[issue.Root.UID] = append(need[issue.Root.UID], position)
+		}
+	}
+	for rootUID, positions := range need {
+		lookup, stop := context.WithTimeout(ctx, 500*time.Millisecond)
+		stored, err := service.historicalIssues(lookup, IssueOptions{RootUID: rootUID, Namespace: page.Items[positions[0]].Root.Namespace, Since: time.Now().UTC().Add(-breaklogs.Retention), Until: time.Now().UTC(), Limit: 100})
+		stop()
+		if err != nil {
+			return err
+		}
+		incomplete := stored.Sync.Partial || stored.Next != ""
+		if incomplete {
+			page.Sync.Partial = true
+			page.Partial = append(page.Partial, PartialFailure{ResourceID: "kubernetes.history", Class: "historical_evidence_unavailable"})
+		}
+		for _, position := range positions {
+			live := &page.Items[position]
+			if incomplete {
+				// Unavailable history cannot authorize a live condition time as
+				// an occurrence selector. A decoded open record below can.
+				live.OccurrenceID, live.BrokeAt, live.BrokeAtSource = "", nil, ""
+				live.Partial = true
+			}
+			for _, item := range stored.Items {
+				if item.Rule == live.Rule && item.Broken && item.ClosedAt == nil && item.BrokeAt != nil && item.OccurrenceID != "" {
+					live.OccurrenceID, live.BrokeAt = item.OccurrenceID, item.BrokeAt
+					if item.BrokeAtSource != "" {
+						live.BrokeAtSource = item.BrokeAtSource
+					}
+					break
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // Top returns the highest-usage pods or nodes from the Metrics API.
@@ -110,7 +228,7 @@ func (service *Service) Top(ctx context.Context, options TopOptions) (TopPage, e
 	if options.Limit <= 0 || options.Limit > 50 {
 		options.Limit = 20
 	}
-	usage, err := service.Usage(ctx, options.Namespace, maxPageSize)
+	usage, err := service.cachedUsage(ctx, options.Namespace, true)
 	if err != nil {
 		return TopPage{}, err
 	}
@@ -121,12 +239,16 @@ func (service *Service) Top(ctx context.Context, options TopOptions) (TopPage, e
 		status = usage.NodeMetrics
 	}
 	result := TopPage{Availability: status.Availability, Fresh: status.Fresh, Partial: append([]PartialFailure(nil), usage.Partial...), Sync: SyncStatus{State: "direct", Partial: !status.Fresh || len(usage.Partial) > 0}}
+	if usage.Availability == "syncing" {
+		result.Availability, result.Sync = "syncing", service.withSyncProgress(SyncStatus{State: "syncing"})
+		return result, nil
+	}
 	result.Total = len(items)
 	for _, item := range items {
 		result.Items = append(result.Items, TopItem{ResourceUsage: item})
 	}
 	if options.Kind == "pod" && len(result.Items) > 0 {
-		pods, listErr := service.listAll(ctx, ListOptions{ResourceID: "core~v1~pods", Namespace: options.Namespace})
+		pods, listErr := service.cachedList(ctx, ListOptions{ResourceID: "core~v1~pods", Namespace: options.Namespace})
 		if listErr != nil {
 			result.Partial = append(result.Partial, PartialFailure{ResourceID: "core~v1~pods", Class: errorClass(listErr)})
 			result.Sync.Partial = true

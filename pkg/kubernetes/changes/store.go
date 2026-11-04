@@ -3,6 +3,7 @@ package changes
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/VersusControl/versus-incident/pkg/kubernetes/breaklogs"
 	"github.com/VersusControl/versus-incident/pkg/kubernetes/index"
 	"github.com/VersusControl/versus-incident/pkg/storage"
 )
@@ -25,7 +27,7 @@ var (
 const (
 	defaultRetention    = 24 * time.Hour
 	maxChanges          = 5000
-	maxStoreBytes       = 4 << 20
+	maxStoreBytes       = (4 << 20) + breaklogs.MaxBytes
 	maxChangeFields     = 16
 	maxLifecycleSamples = 256
 )
@@ -36,6 +38,8 @@ type Gap struct {
 }
 
 type Query struct {
+	RootUID   string
+	UIDs      map[string]bool
 	Since     time.Time
 	Until     time.Time
 	Namespace string
@@ -54,6 +58,7 @@ type Page struct {
 }
 
 type snapshot struct {
+	BreakLogs      breaklogs.State              `json:"break_logs,omitempty"`
 	Changes        []Change                     `json:"changes"`
 	Gaps           []Gap                        `json:"gaps,omitempty"`
 	Coverage       map[string]Gap               `json:"coverage,omitempty"`
@@ -74,6 +79,7 @@ type warningCheckpoint struct {
 type Lease struct {
 	Owner   string    `json:"owner"`
 	Expires time.Time `json:"expires"`
+	Epoch   time.Time `json:"epoch,omitempty,omitzero"`
 }
 
 type Store struct {
@@ -107,6 +113,17 @@ func NewStore(provider storage.Provider, scope index.Scope) *Store {
 	}
 	digest := sha256.Sum256([]byte(scope.OrgID + "\x00" + scope.ClusterID + "\x00" + scope.CredentialID))
 	return &Store{provider: provider, key: "kubernetes/changes/" + hex.EncodeToString(digest[:]) + ".json", retention: defaultRetention}
+}
+
+// NewCaptureState isolates leases and bounded sensitive capture controls from
+// the old timeline blob. Durable evidence is owned by the provider capability.
+func NewCaptureState(provider storage.Provider, scope index.Scope) *Store {
+	store := NewStore(provider, scope)
+	if store == nil {
+		return nil
+	}
+	store.key = strings.Replace(store.key, "kubernetes/changes/", "kubernetes/capture-state/", 1)
+	return store
 }
 
 // Append adds projected changes and evicts only the oldest records as required by bounds.
@@ -163,6 +180,9 @@ func (store *Store) CommitCapture(changes []Change, gaps []Gap, coverage map[str
 			return ErrLeaseLost
 		}
 		if err := mergeCrashes(current, crashes, crashGaps, podRead, now, store.retention); err != nil {
+			return err
+		}
+		if err := breaklogs.Merge(&current.BreakLogs, nil, nil, "", now); err != nil {
 			return err
 		}
 		cutoff := now.Add(-store.retention)
@@ -260,15 +280,15 @@ func (store *Store) CommitCapture(changes []Change, gaps []Gap, coverage map[str
 			}
 		}
 		compactGaps(current)
-		for size := encodedSize(*current); size > maxStoreBytes && len(current.Crashes) > 0; size = encodedSize(*current) {
+		for size := historySize(*current); size > 4<<20 && len(current.Crashes) > 0; size = historySize(*current) {
 			removed := 0
-			for removed < size-maxStoreBytes && len(current.Crashes) > 0 {
+			for removed < size-(4<<20) && len(current.Crashes) > 0 {
 				encoded, _ := json.Marshal(current.Crashes[0])
 				removed += len(encoded) + 1
 				dropCrash(current)
 			}
 		}
-		for len(current.Changes) > maxChanges || encodedSize(*current) > maxStoreBytes {
+		for len(current.Changes) > maxChanges || historySize(*current) > 4<<20 {
 			if len(current.Changes) == 0 {
 				return ErrStoreLimit
 			}
@@ -371,6 +391,11 @@ func accumulateWarning(current *snapshot, change Change, now time.Time) (Change,
 	return change, window.Count >= 5
 }
 
+func historySize(current snapshot) int {
+	current.BreakLogs = breaklogs.State{}
+	return encodedSize(current)
+}
+
 func (store *Store) commitSnapshot(update func(*snapshot) error) error {
 	if store == nil || store.provider == nil {
 		return ErrStoreLimit
@@ -429,7 +454,11 @@ func (store *Store) ClaimLease(owner string, now time.Time, ttl time.Duration) e
 		if current.Lease != nil && current.Lease.Owner != owner && current.Lease.Expires.After(now) {
 			return ErrLeaseLost
 		}
-		current.Lease = &Lease{Owner: owner, Expires: now.Add(ttl)}
+		epoch := time.Now().UTC()
+		if current.Lease != nil && current.Lease.Owner == owner && current.Lease.Expires.After(now) {
+			epoch = current.Lease.Epoch
+		}
+		current.Lease = &Lease{Owner: owner, Expires: now.Add(ttl), Epoch: epoch}
 		return nil
 	})
 }
@@ -453,16 +482,40 @@ func (store *Store) ReleaseLease(owner string) error {
 	})
 }
 
-// Query returns at most 500 newest matching changes and a numeric offset cursor.
+type changeCursor struct {
+	Binding string
+	Since   time.Time
+	Until   time.Time
+	LastAt  time.Time
+	LastID  string
+}
+
+// Query returns a stable keyset page over the retained journal.
 func (store *Store) Query(query Query, now time.Time) (Page, error) {
 	if store == nil || store.provider == nil {
 		return Page{}, ErrStoreLimit
 	}
-	if query.Namespace != "" && !safeFilter(query.Namespace) || query.Kind != "" && !safeFilter(query.Kind) || query.Name != "" && !safeFilter(query.Name) || query.Type != "" && !validType(query.Type) {
+	if len(query.Cursor) > 4096 || query.Namespace != "" && !safeFilter(query.Namespace) || query.Kind != "" && !safeFilter(query.Kind) || query.Name != "" && !safeFilter(query.Name) || query.RootUID != "" && !safeFilter(query.RootUID) || query.Type != "" && !validType(query.Type) {
 		return Page{}, ErrInvalidQuery
 	}
 	if now.IsZero() {
 		now = time.Now().UTC()
+	}
+	requestedSince, requestedUntil := query.Since, query.Until
+	bindingBytes, _ := json.Marshal([]string{store.key, query.Namespace, query.Kind, query.Name, string(query.Type), query.RootUID})
+	bindingDigest := sha256.Sum256(bindingBytes)
+	binding := hex.EncodeToString(bindingDigest[:])
+	cursor := changeCursor{Binding: binding}
+	offset := 0
+	if query.Cursor != "" {
+		raw, err := base64.RawURLEncoding.DecodeString(query.Cursor)
+		if err != nil || json.Unmarshal(raw, &cursor) != nil || cursor.Binding != binding || cursor.Since.IsZero() || cursor.Until.Before(cursor.Since) || cursor.LastAt.IsZero() || cursor.LastID == "" {
+			return Page{}, ErrInvalidQuery
+		}
+		if !requestedSince.IsZero() && !requestedSince.Equal(cursor.Since) || !requestedUntil.IsZero() && !requestedUntil.Equal(cursor.Until) {
+			return Page{}, ErrInvalidQuery
+		}
+		query.Since, query.Until = cursor.Since, cursor.Until
 	}
 	if query.Until.IsZero() {
 		query.Until = now
@@ -473,14 +526,7 @@ func (store *Store) Query(query Query, now time.Time) (Page, error) {
 	if query.Limit <= 0 || query.Limit > 500 {
 		query.Limit = 100
 	}
-	offset := 0
-	if query.Cursor != "" {
-		parsed, err := strconv.Atoi(query.Cursor)
-		if err != nil || parsed < 0 || parsed > maxChanges*(1+len(store.archives)) {
-			return Page{}, ErrInvalidQuery
-		}
-		offset = parsed
-	}
+	cursor.Since, cursor.Until = query.Since, query.Until
 	store.mu.Lock()
 	defer store.mu.Unlock()
 	current, err := store.read()
@@ -517,6 +563,12 @@ func (store *Store) Query(query Query, now time.Time) (Page, error) {
 		if change.At.Before(query.Since) || change.At.After(query.Until) || query.Namespace != "" && change.Namespace != query.Namespace || query.Kind != "" && change.Kind != query.Kind || query.Name != "" && change.Name != query.Name || query.Type != "" && change.Type != query.Type {
 			continue
 		}
+		if query.RootUID != "" && change.UID != query.RootUID && change.RootUID != query.RootUID && !query.UIDs[change.UID] {
+			continue
+		}
+		if query.Cursor != "" && (change.At.After(cursor.LastAt) || change.At.Equal(cursor.LastAt) && change.ID >= cursor.LastID) {
+			continue
+		}
 		filtered = append(filtered, change)
 	}
 	sort.Slice(filtered, func(left, right int) bool {
@@ -531,7 +583,9 @@ func (store *Store) Query(query Query, now time.Time) (Page, error) {
 	end := min(offset+query.Limit, len(filtered))
 	page := Page{Items: append([]Change(nil), filtered[offset:end]...), Gaps: gapsInWindow(current.Gaps, query.Since, query.Until), Coverage: current.Coverage}
 	if end < len(filtered) {
-		page.Next = strconv.Itoa(end)
+		cursor.LastAt, cursor.LastID = filtered[end-1].At, filtered[end-1].ID
+		raw, _ := json.Marshal(cursor)
+		page.Next = base64.RawURLEncoding.EncodeToString(raw)
 	}
 	return page, nil
 }
@@ -619,7 +673,7 @@ func validChange(change Change) bool {
 	if change.Coalesced && (change.Kind != "Pod" || change.Type != Created && change.Type != Deleted) {
 		return false
 	}
-	if change.Source != "" && change.Source != "observed" && change.Source != "reconstructed" || len(change.Revision) > 256 {
+	if change.Source != "" && change.Source != "observed" && change.Source != "reconstructed" || len(change.Revision) > 256 || len(change.RootUID) > 256 || strings.ContainsAny(change.RootUID, "\x00\r\n") {
 		return false
 	}
 	if change.ID == "" || len(change.ID) > 128 || change.Cluster == "" || len(change.Cluster) > 256 || change.Kind == "" || len(change.Kind) > 128 || change.Name == "" || len(change.Name) > 253 || len(change.Namespace) > 253 || len(change.UID) > 256 || change.At.IsZero() || !validType(change.Type) || len(change.Fields) > maxChangeFields || len(change.Service) > 253 {

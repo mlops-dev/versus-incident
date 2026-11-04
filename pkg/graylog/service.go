@@ -174,7 +174,13 @@ func (service *Service) Discover(ctx context.Context, request DiscoveryRequest) 
 }
 
 type ReadRequest struct {
+	// OneOfFilters matches a bounded set of exact values in one native query.
+	OneOfFilters map[string][]string
+	// MaxRequests lowers the native page bound for a bounded window planner.
+	MaxRequests   int
+	PrefixFilters map[string]string
 	Filters       map[string]string
+	StringFields  []string
 	Search        string
 	Lookback      time.Duration
 	Offset, Limit int
@@ -198,8 +204,36 @@ type ReadResult struct {
 }
 
 func (service *Service) Read(ctx context.Context, request ReadRequest) (ReadResult, error) {
-	if request.Offset < 0 || request.Offset > MaximumOffset || request.Limit < 0 || request.Limit > MaximumLimit || request.Lookback < 0 || len(request.Filters) > 12 || (request.Search != "" && !exactValue.MatchString(request.Search)) {
+	if len(request.OneOfFilters) > 3 || request.MaxRequests < 0 || request.MaxRequests > maximumSearchRequests {
 		return ReadResult{}, ErrInvalidArgument
+	}
+	alternatives := []string{}
+	for field, values := range request.OneOfFilters {
+		if !fieldName.MatchString(field) || len(values) < 1 || len(values) > 20 {
+			return ReadResult{}, ErrInvalidArgument
+		}
+		parts := []string{}
+		for _, value := range values {
+			if !exactValue.MatchString(value) {
+				return ReadResult{}, ErrInvalidArgument
+			}
+			parts = append(parts, field+":"+strconv.Quote(value))
+		}
+		alternatives = append(alternatives, "("+strings.Join(parts, " OR ")+")")
+	}
+	sort.Strings(alternatives)
+	if request.Offset < 0 || request.Offset > MaximumOffset || request.Limit < 0 || request.Limit > MaximumLimit || request.Lookback < 0 || len(request.Filters)+len(request.PrefixFilters) > 12 || (request.Search != "" && !exactValue.MatchString(request.Search)) {
+		return ReadResult{}, ErrInvalidArgument
+	}
+	if len(request.StringFields) > 12 {
+		return ReadResult{}, ErrInvalidArgument
+	}
+	stringFields := make(map[string]bool, len(request.StringFields))
+	for _, field := range request.StringFields {
+		if !fieldName.MatchString(field) {
+			return ReadResult{}, ErrInvalidArgument
+		}
+		stringFields[field] = true
 	}
 	if request.Limit == 0 {
 		request.Limit = 25
@@ -214,6 +248,12 @@ func (service *Service) Read(ctx context.Context, request ReadRequest) (ReadResu
 		request.Lookback = service.policy.MaxLookback
 	}
 	filters := make([]clause, 0, len(request.Filters)+1)
+	for field, value := range request.PrefixFilters {
+		if !fieldName.MatchString(field) || !exactValue.MatchString(value) {
+			return ReadResult{}, ErrInvalidArgument
+		}
+		filters = append(filters, clause{field: field, value: value + "-*"})
+	}
 	for field, value := range request.Filters {
 		if !fieldName.MatchString(field) || !exactValue.MatchString(value) {
 			return ReadResult{}, ErrInvalidArgument
@@ -223,6 +263,7 @@ func (service *Service) Read(ctx context.Context, request ReadRequest) (ReadResu
 	if request.Search != "" {
 		filters = append(filters, clause{field: "message", value: request.Search})
 	}
+	sort.Slice(filters, func(left, right int) bool { return filters[left].field < filters[right].field })
 	result := ReadResult{Offset: request.Offset, Limit: request.Limit}
 	unsupportedField := false
 	fieldLimited := false
@@ -244,13 +285,17 @@ func (service *Service) Read(ctx context.Context, request ReadRequest) (ReadResu
 			result.Partial = true
 			break
 		}
-		if searchRequests >= maximumSearchRequests {
+		maxRequests := maximumSearchRequests
+		if request.MaxRequests > 0 {
+			maxRequests = request.MaxRequests
+		}
+		if searchRequests >= maxRequests {
 			result.Truncation = append(result.Truncation, "request_limit")
 			result.Partial = true
 			break
 		}
 		searchRequests++
-		response, err := service.search(ctx, filters, request.Lookback, request.Offset+result.Count, batch)
+		response, err := service.search(ctx, filters, request.Lookback, request.Offset+result.Count, batch, alternatives...)
 		if errors.Is(err, ErrResponseTooLarge) {
 			if batch > 1 {
 				batch = max(1, batch/2)
@@ -291,7 +336,9 @@ func (service *Service) Read(ctx context.Context, request ReadRequest) (ReadResu
 			sort.Strings(names)
 			for _, name := range names {
 				if !service.visibleField(name) {
-					unsupportedField = true
+					if name != "_id" {
+						unsupportedField = true
+					}
 					continue
 				}
 				var text string
@@ -299,6 +346,10 @@ func (service *Service) Read(ctx context.Context, request ReadRequest) (ReadResu
 				case string:
 					text = value
 				case float64, bool:
+					if stringFields[name] {
+						unsupportedField = true
+						continue
+					}
 					text = fmt.Sprint(value)
 				default:
 					unsupportedField = true
@@ -382,7 +433,7 @@ type searchResponse struct {
 	TotalResults int `json:"total_results"`
 }
 
-func (service *Service) search(ctx context.Context, filters []clause, lookback time.Duration, offset, limit int) (searchResponse, error) {
+func (service *Service) search(ctx context.Context, filters []clause, lookback time.Duration, offset, limit int, alternatives ...string) (searchResponse, error) {
 	end := service.now().UTC()
 	clauses := append([]clause(nil), service.scope...)
 	clauses = append(clauses, filters...)
@@ -390,9 +441,16 @@ func (service *Service) search(ctx context.Context, filters []clause, lookback t
 	if len(clauses) > 0 {
 		parts := make([]string, 0, len(clauses))
 		for _, item := range clauses {
-			parts = append(parts, item.field+":"+strconv.Quote(item.value))
+			if strings.HasSuffix(item.value, "-*") {
+				parts = append(parts, item.field+":"+strings.NewReplacer("-", `\-`, "/", `\/`).Replace(strings.TrimSuffix(item.value, "*"))+"*")
+			} else {
+				parts = append(parts, item.field+":"+strconv.Quote(item.value))
+			}
 		}
 		query = strings.Join(parts, " AND ")
+	}
+	if len(alternatives) > 0 {
+		query += " AND " + strings.Join(alternatives, " AND ")
 	}
 	values := url.Values{"query": {query}, "from": {end.Add(-lookback).Format("2006-01-02T15:04:05.000Z")}, "to": {end.Format("2006-01-02T15:04:05.000Z")}, "offset": {strconv.Itoa(offset)}, "limit": {strconv.Itoa(limit)}, "sort": {"timestamp:desc"}}
 	if len(service.config.Fields) > 0 {
