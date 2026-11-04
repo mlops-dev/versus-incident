@@ -68,7 +68,7 @@ HIGH AVAILABILITY (enterprise) is ENABLED:
 For more information on using Versus Incident, refer to the documentation at:
 https://github.com/versuscontrol/versus-incident
 
-{{- if not (or .Values.gatewaySecret .Values.gatewaySecretExistingSecret) }}
+{{- if not (or .Values.gatewaySecret .Values.gatewaySecretExistingSecret (((.Values.sreext | default dict).auth | default dict).enable)) }}
 
 WARNING: gatewaySecret is empty. The admin endpoints (/api/admin/*,
 /api/agent/*) and the management UI are NOT registered. Set a strong

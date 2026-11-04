@@ -182,6 +182,12 @@ config:
 # return 404. This is the safest default; set a strong value (32+ random
 # bytes) before exposing the UI or admin endpoints.
 #
+# With per-user sign-in on (sreext.auth.enable) the secret is optional. Left
+# empty, the secret path is closed and only signed-in users get in; there is
+# then no way in while the identity provider is down, short of setting a
+# secret and redeploying. Set it to keep a break-glass path. With agent.enable
+# and neither a secret nor sign-in, the app refuses to start.
+#
 # Prefer gatewaySecretExistingSecret: it reads the value from a Secret you
 # manage (e.g. synced by External Secrets) and keeps it out of values. Set
 # one of the two, not both.

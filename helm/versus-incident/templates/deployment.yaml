@@ -84,7 +84,8 @@ spec:
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           env:
-            {{- /* Gateway secret — always wired. Empty value leaves admin endpoints unregistered. */}}
+            {{- /* Gateway secret — always wired. An empty value closes the
+                   secret path; with sreext.auth on, signed-in users still get in. */}}
             - name: GATEWAY_SECRET
               valueFrom:
                 secretKeyRef:

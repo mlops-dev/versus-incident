@@ -62,6 +62,14 @@ func SetAuthMiddleware(h fiber.Handler) {
 	authSlot.Store(h)
 }
 
+// AuthMiddlewareRegistered reports whether an auth handler is installed, that
+// is, whether requests can be admitted by something other than the gateway
+// secret.
+func AuthMiddlewareRegistered() bool {
+	v, ok := authSlot.Load().(fiber.Handler)
+	return ok && v != nil
+}
+
 // AuthMiddleware returns the registered auth handler, or a no-op
 // pass-through when none is registered (community mode).
 func AuthMiddleware() fiber.Handler {

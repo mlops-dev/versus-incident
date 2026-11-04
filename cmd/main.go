@@ -5,7 +5,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
-	_ "github.com/VersusControl/versus-incident/pkg/storage/sqlitedriver"
 	"log"
 	"os"
 	"os/signal"
@@ -13,6 +12,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	_ "github.com/VersusControl/versus-incident/pkg/storage/sqlitedriver"
 
 	"github.com/VersusControl/versus-incident/pkg/agent"
 	"github.com/VersusControl/versus-incident/pkg/agent/act"
@@ -486,9 +487,15 @@ func startAgent(ctx context.Context, app *fiber.App, cfg c.AgentConfig, connecto
 
 	agentDone := agent.StartWorker(ctx, worker)
 
-	// Admin endpoints (require GATEWAY_SECRET).
+	// Admin endpoints need a way in: the gateway secret, or a registered auth
+	// handler that signs users in. An empty secret closes the secret path
+	// entirely (no exchange, no session cookie), so with an auth handler the
+	// endpoints are reachable only by users it verified.
 	if gatewaySecret == "" {
-		return nil, nil, fmt.Errorf("agent: gateway_secret is not configured — /api/agent/* admin endpoints require a secret")
+		if !middleware.AuthMiddlewareRegistered() {
+			return nil, nil, fmt.Errorf("agent: gateway_secret is not configured — /api/agent/* admin endpoints require a secret or a user sign-in handler")
+		}
+		log.Printf("agent: gateway_secret is not set; admin endpoints accept signed-in users only, with no fallback when the identity provider is unavailable")
 	}
 	api := app.Group("/api")
 	// The worker parses PollInterval with a 30s default (agent.parseDurationOr);
