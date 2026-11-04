@@ -66,8 +66,11 @@ type AIBundle struct {
 	AnalyzeRate *ai.RateLimiter // separate hourly cap for analyze
 	ChatRate    *ai.RateLimiter
 	// ChatService returns an org-scoped durable service. Nil when chat is unavailable.
-	ChatService   func(scope tenancy.OrgScope) *chatagent.Service
-	ActionService func(scope tenancy.OrgScope) *act.Service
+	ChatService func(scope tenancy.OrgScope) *chatagent.Service
+	// ChatServiceForOwner returns a service whose sessions belong to one owner
+	// within the org. The empty owner is the same shared service as ChatService.
+	ChatServiceForOwner func(scope tenancy.OrgScope, owner string) *chatagent.Service
+	ActionService       func(scope tenancy.OrgScope) *act.Service
 	// Runbooks is the runbook corpus manager shared by the find_runbook
 	// read path and the admin runbooks UI (upload/list/delete). Nil when
 	// storage is unavailable. Present even without embeddings so operators
@@ -460,12 +463,13 @@ func buildAIs(cfg config.AgentConfig, connectors config.ConnectorsConfig, catalo
 	}
 	r := router.NewWithChat(entries, router.ChatEntry{Agent: chatAgent, Rate: chatRate})
 	var chatServiceFactory func(tenancy.OrgScope) *chatagent.Service
+	var chatServiceForOwner func(tenancy.OrgScope, string) *chatagent.Service
 	if concreteChat != nil && store != nil {
 		bootScope := scope.Normalized()
 		if locationProvider == nil {
 			locationProvider = func() *time.Location { return chatagent.LocationFromReportSettings(store) }
 		}
-		chatServiceFactory = func(serviceScope tenancy.OrgScope) *chatagent.Service {
+		chatServiceForOwner = func(serviceScope tenancy.OrgScope, owner string) *chatagent.Service {
 			// The read-only tool catalog is boot-scoped. Reject a mismatched
 			// request scope until tools are constructed per request as well.
 			if serviceScope.Normalized().Write != bootScope.Write {
@@ -473,12 +477,15 @@ func buildAIs(cfg config.AgentConfig, connectors config.ConnectorsConfig, catalo
 			}
 			serviceScope = tenancy.TrustedOrgScope(bootScope, serviceScope.Write)
 			return chatagent.NewServiceWithLocationProviderAndContextDecorator(
-				chatagent.NewSessionStore(store, serviceScope, time.Now), r, concreteChat, time.Now,
+				chatagent.NewSessionStoreForOwner(store, serviceScope, owner, time.Now), r, concreteChat, time.Now,
 				locationProvider,
 				func(ctx context.Context) context.Context {
 					return DecorateAIContext(ctx, serviceScope)
 				},
 			)
+		}
+		chatServiceFactory = func(serviceScope tenancy.OrgScope) *chatagent.Service {
+			return chatServiceForOwner(serviceScope, "")
 		}
 	}
 
@@ -492,6 +499,7 @@ func buildAIs(cfg config.AgentConfig, connectors config.ConnectorsConfig, catalo
 		AnalyzeRate:         analyzeRate,
 		ChatRate:            chatRate,
 		ChatService:         chatServiceFactory,
+		ChatServiceForOwner: chatServiceForOwner,
 		ActionService:       actionServiceFactory,
 		Runbooks:            runbookMgr,
 		ToolSettings:        toolSettings,

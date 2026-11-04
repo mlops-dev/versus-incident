@@ -34,3 +34,23 @@ sreext:
     file: persona/heobot.md
     # Inline style text. When set it is used instead of the file.
     prompt: ""
+
+  # Per-user sign-in from an OIDC ID token forwarded by an authenticating proxy
+  # (for example oauth2-proxy with --pass-authorization-header). The token is
+  # verified against the issuer's keys. A verified user skips the gateway
+  # secret, is recorded as the requester and gets private chat sessions;
+  # permissions are the same for everyone. Requests without a token still use
+  # the gateway secret.
+  auth:
+    enable: false
+    # OIDC issuer, e.g. https://sso.example.com/realms/main
+    issuer_url: ""
+    # Client the proxy signs users in with; the token's audience.
+    client_id: ""
+    # Header carrying the token. Authorization expects "Bearer <token>".
+    token_header: Authorization
+    # Claims tried in order for the name recorded as the requester.
+    identity_claims: [email, preferred_username, sub]
+    # When set, only members of one of these groups are signed in.
+    allowed_groups: []
+    groups_claim: groups

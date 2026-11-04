@@ -1,0 +1,4 @@
+replicaCount: 1
+gatewaySecret: "test-secret-do-not-use-in-prod"
+sreext:
+  auth: {enable: true, issuerUrl: "https://sso.example.com/realms/main"}

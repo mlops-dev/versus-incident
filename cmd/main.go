@@ -41,6 +41,7 @@ import (
 	// Blank imports register sreext runtime tool contributors through their
 	// package init; the agent picks them up when their configuration enables
 	// them, and they contribute nothing otherwise.
+	_ "github.com/VersusControl/versus-incident/pkg/sreext/auth"
 	_ "github.com/VersusControl/versus-incident/pkg/sreext/persona"
 	_ "github.com/VersusControl/versus-incident/pkg/sreext/tools/jira"
 	_ "github.com/VersusControl/versus-incident/pkg/sreext/tools/platform"
@@ -503,6 +504,7 @@ func startAgent(ctx context.Context, app *fiber.App, cfg c.AgentConfig, connecto
 		Register(api)
 	controllers.NewRunbookAdminController(aiBundle.Runbooks).Register(api)
 	controllers.SetChatServiceFactory(aiBundle.ChatService)
+	controllers.SetChatOwnerServiceFactory(aiBundle.ChatServiceForOwner)
 	controllers.SetAgentApprovalServiceFactory(aiBundle.ActionService)
 
 	return catalog, agentDone, nil

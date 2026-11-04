@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -150,7 +151,9 @@ func TestHelmChartSreextLoads(t *testing.T) {
 	// Inline text set in values wins over the default file.
 	const inline = "반말로 짧게 답한다. \"응\", '오키' 정도로 받는다.\n비용 $5, 쉘은 $HOME, 백슬래시 \\n 도 그대로.\n"
 	want.Persona = PersonaConfig{Enable: true, File: "persona/heobot.md", Prompt: inline, Text: inline}
-	if root != want {
+	want.Auth = AuthConfig{Enable: true, IssuerURL: "https://sso.example.com/realms/main", ClientID: "heobot", TokenHeader: "X-Forwarded-Id-Token",
+		IdentityClaims: []string{"preferred_username"}, AllowedGroups: []string{"sre", "mlops"}, GroupsClaim: "roles"}
+	if !reflect.DeepEqual(root, want) {
 		t.Fatalf("loaded = %+v\nwant     %+v", root, want)
 	}
 }

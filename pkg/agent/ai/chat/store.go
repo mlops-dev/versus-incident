@@ -114,6 +114,15 @@ type SessionStore struct {
 }
 
 func NewSessionStore(provider storage.Provider, scope tenancy.OrgScope, now func() time.Time) *SessionStore {
+	return NewSessionStoreForOwner(provider, scope, "", now)
+}
+
+// NewSessionStoreForOwner returns a store whose sessions belong to one owner.
+// Each owner gets a separate storage namespace, so a session id from another
+// owner does not resolve here at all, rather than being filtered out by every
+// handler. The empty owner keeps the original namespace of the org, so stores
+// created before owners existed keep their sessions.
+func NewSessionStoreForOwner(provider storage.Provider, scope tenancy.OrgScope, owner string, now func() time.Time) *SessionStore {
 	if provider == nil {
 		return nil
 	}
@@ -125,11 +134,17 @@ func NewSessionStore(provider storage.Provider, scope tenancy.OrgScope, now func
 		return nil
 	}
 	org := scope.Write
-	hash := sha256.Sum256([]byte(org))
+	namespace := org
+	if owner != "" {
+		// The NUL separator keeps an org id and an owner from combining into
+		// the namespace of a different org or owner.
+		namespace = org + "\x00owner\x00" + owner
+	}
+	hash := sha256.Sum256([]byte(namespace))
 	blobName := chatSessionBlobPrefix + hex.EncodeToString(hash[:8])
 	store := &SessionStore{provider: provider, org: org, blobName: blobName, now: now}
 	for _, archiveOrg := range scope.Read[1:] {
-		archive := NewSessionStore(provider, tenancy.NewOrgScope(archiveOrg), now)
+		archive := NewSessionStoreForOwner(provider, tenancy.NewOrgScope(archiveOrg), owner, now)
 		archive.readOnly = true
 		store.archives = append(store.archives, archive)
 	}

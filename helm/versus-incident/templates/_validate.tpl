@@ -130,6 +130,15 @@ in use; fail so the inline copy is removed instead of silently ignored.
 {{- if and $argo.enable (not $argo.endpoint) -}}
   {{- fail "versus-incident: sreext.argo.enable=true requires sreext.argo.endpoint, e.g. http://argo-workflows-server.argo:2746." -}}
 {{- end -}}
+{{- $auth := $sreext.auth | default dict -}}
+{{- if $auth.enable -}}
+  {{- if not $auth.issuerUrl -}}
+    {{- fail "versus-incident: sreext.auth.enable=true requires sreext.auth.issuerUrl, the OIDC issuer (e.g. https://sso.example.com/realms/main)." -}}
+  {{- end -}}
+  {{- if not $auth.clientId -}}
+    {{- fail "versus-incident: sreext.auth.enable=true requires sreext.auth.clientId, the client the proxy signs users in with." -}}
+  {{- end -}}
+{{- end -}}
 {{- end -}}
 {{- define "versus-incident.validateAgent" -}}
 {{- if .Values.agent.enable -}}

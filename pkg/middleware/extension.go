@@ -118,6 +118,25 @@ func RequestActor(c *fiber.Ctx) string {
 	return actor
 }
 
+const sessionOwnerContextKey = "versus.session_owner"
+
+// SetSessionOwner records the stable identity that owns this caller's private
+// data, such as chat sessions. Only an auth adapter that verified the caller's
+// identity may set it. It is kept apart from the actor because an actor is a
+// display name that can change (an email address), while an owner must stay
+// the same for as long as the identity exists.
+func SetSessionOwner(c *fiber.Ctx, owner string) {
+	c.Locals(sessionOwnerContextKey, strings.Clone(strings.TrimSpace(owner)))
+}
+
+// SessionOwner returns the verified owner identity, or "" when the caller has
+// none. Callers signed in with the shared gateway secret have none and keep
+// sharing one set of chat sessions, as they always have.
+func SessionOwner(c *fiber.Ctx) string {
+	owner, _ := c.Locals(sessionOwnerContextKey).(string)
+	return owner
+}
+
 // SetOrgResolver registers the function used to resolve an org id from a
 // request. OSS ships none, so every request resolves to the default org.
 // Passing nil clears it. Call at boot.

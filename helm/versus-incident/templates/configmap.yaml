@@ -498,6 +498,15 @@ data:
         enable: {{ dig "enable" true $sreextPersona }}
         file: {{ $sreextPersona.file | default "" | toJson }}
         prompt: {{ $sreextPersona.prompt | default "" | toJson }}
+      {{- $sreextAuth := $sreext.auth | default dict }}
+      auth:
+        enable: {{ dig "enable" false $sreextAuth }}
+        issuer_url: {{ $sreextAuth.issuerUrl | default "" | toJson }}
+        client_id: {{ $sreextAuth.clientId | default "" | toJson }}
+        token_header: {{ $sreextAuth.tokenHeader | default "Authorization" | toJson }}
+        identity_claims: {{ $sreextAuth.identityClaims | default (list "email" "preferred_username" "sub") | toJson }}
+        allowed_groups: {{ $sreextAuth.allowedGroups | default list | toJson }}
+        groups_claim: {{ $sreextAuth.groupsClaim | default "groups" | toJson }}
   {{- if .Values.templates.slack }}
   slack_message.tmpl: |
 {{ .Values.templates.slack | indent 4 }}

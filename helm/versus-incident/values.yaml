@@ -499,6 +499,34 @@ sreext:
     file: "persona/heobot.md"
     # Inline style text. When set it is used instead of the file.
     prompt: ""
+  # Per-user sign-in. An authenticating proxy in front of the app (oauth2-proxy)
+  # runs the OIDC login and forwards the user's ID token; the app verifies it
+  # against the issuer's signing keys. A verified user skips the gateway
+  # secret, is recorded as the requester and gets private chat sessions.
+  # Permissions are the same for every user. Requests without a valid token
+  # still need the gateway secret, which stays the way in when the identity
+  # provider is down.
+  #
+  # Proxy requirements (oauth2-proxy):
+  #   --pass-authorization-header   forwards "Authorization: Bearer <id_token>"
+  #   --cookie-refresh shorter than the ID token lifetime (Keycloak's default
+  #     is 5m, so e.g. 4m); an expired token falls back to the gateway login.
+  #   --cookie-samesite=lax (or strict)
+  # The app must only be reachable through the proxy; the token signature
+  # makes a forged header useless, but direct access still bypasses login.
+  auth:
+    enable: false
+    # OIDC issuer, e.g. https://sso.example.com/realms/main. The pod must be
+    # able to reach its discovery document and signing keys.
+    issuerUrl: ""
+    # Client the proxy signs users in with (the ID token audience).
+    clientId: ""
+    tokenHeader: "Authorization"
+    # Claims tried in order for the name recorded as the requester.
+    identityClaims: ["email", "preferred_username", "sub"]
+    # When non-empty, only members of one of these groups are signed in.
+    allowedGroups: []
+    groupsClaim: "groups"
 
 # Extra environment variables for the container, appended after everything the
 # chart wires itself. Use these to supply values referenced as ${VAR} from

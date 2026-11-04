@@ -29,3 +29,11 @@ sreext:
     prompt: |
       반말로 짧게 답한다. "응", '오키' 정도로 받는다.
       비용 $5, 쉘은 $HOME, 백슬래시 \n 도 그대로.
+  auth:
+    enable: true
+    issuerUrl: "https://sso.example.com/realms/main"
+    clientId: "heobot"
+    tokenHeader: "X-Forwarded-Id-Token"
+    identityClaims: ["preferred_username"]
+    allowedGroups: ["sre", "mlops"]
+    groupsClaim: "roles"

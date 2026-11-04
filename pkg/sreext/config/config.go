@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -65,7 +66,99 @@ type Root struct {
 	Jira    JiraConfig    `mapstructure:"jira"`
 	Argo    ArgoConfig    `mapstructure:"argo"`
 	Persona PersonaConfig `mapstructure:"persona"`
+	Auth    AuthConfig    `mapstructure:"auth"`
 }
+
+// AuthConfig identifies users from an OpenID Connect ID token that an
+// authenticating proxy in front of the app (for example oauth2-proxy) forwards
+// with each request. The app does not run a login flow itself; it verifies the
+// token's signature, issuer, audience and expiry against the identity
+// provider's published keys, so a forged or replayed header is rejected.
+//
+// A verified user gets the same permissions as a gateway-secret user and a
+// private set of chat sessions. Requests without a token are left to the
+// gateway secret, which remains the break-glass way in.
+type AuthConfig struct {
+	Enable bool `mapstructure:"enable"`
+	// IssuerURL is the OIDC issuer, e.g. https://sso.example.com/realms/main.
+	// Its discovery document supplies the signing keys.
+	IssuerURL string `mapstructure:"issuer_url"`
+	// ClientID is the client the token must be issued to (its audience): the
+	// client the proxy signs users in with.
+	ClientID string `mapstructure:"client_id"`
+	// TokenHeader is the request header carrying the ID token. "Authorization"
+	// expects a Bearer token; any other header carries the bare token.
+	TokenHeader string `mapstructure:"token_header"`
+	// IdentityClaims lists the claims tried in order for the name recorded as
+	// the requester. Chat sessions are keyed by issuer and subject instead, so
+	// a changed email address does not orphan a user's history.
+	IdentityClaims []string `mapstructure:"identity_claims"`
+	// AllowedGroups, when set, admits only tokens whose GroupsClaim contains at
+	// least one of these groups. Empty admits any user of the client.
+	AllowedGroups []string `mapstructure:"allowed_groups"`
+	GroupsClaim   string   `mapstructure:"groups_claim"`
+}
+
+// Defaults applied when an enabled auth block leaves a field empty.
+const (
+	defaultTokenHeader = "Authorization"
+	defaultGroupsClaim = "groups"
+)
+
+var defaultIdentityClaims = []string{"email", "preferred_username", "sub"}
+
+// withDefaults fills the optional fields of an enabled auth block.
+func (a AuthConfig) withDefaults() AuthConfig {
+	if !a.Enable {
+		return a
+	}
+	if strings.TrimSpace(a.TokenHeader) == "" {
+		a.TokenHeader = defaultTokenHeader
+	}
+	if len(a.IdentityClaims) == 0 {
+		a.IdentityClaims = append([]string(nil), defaultIdentityClaims...)
+	}
+	if strings.TrimSpace(a.GroupsClaim) == "" {
+		a.GroupsClaim = defaultGroupsClaim
+	}
+	return a
+}
+
+func (a AuthConfig) validate() []error {
+	if !a.Enable {
+		return nil
+	}
+	var problems []error
+	issuer, err := url.Parse(strings.TrimSpace(a.IssuerURL))
+	switch {
+	case strings.TrimSpace(a.IssuerURL) == "":
+		problems = append(problems, errors.New("sreext.auth.issuer_url is required when sreext.auth.enable is true"))
+	case err != nil || (issuer.Scheme != "https" && issuer.Scheme != "http") || issuer.Host == "" || issuer.User != nil || issuer.RawQuery != "" || issuer.Fragment != "":
+		problems = append(problems, fmt.Errorf("sreext.auth.issuer_url %q must be an http(s) URL without credentials, query or fragment", a.IssuerURL))
+	}
+	if strings.TrimSpace(a.ClientID) == "" {
+		problems = append(problems, errors.New("sreext.auth.client_id is required when sreext.auth.enable is true"))
+	}
+	if !headerName.MatchString(a.TokenHeader) {
+		problems = append(problems, fmt.Errorf("sreext.auth.token_header %q is not a valid header name", a.TokenHeader))
+	}
+	for _, claim := range a.IdentityClaims {
+		if strings.TrimSpace(claim) == "" {
+			problems = append(problems, errors.New("sreext.auth.identity_claims must not contain an empty claim name"))
+			break
+		}
+	}
+	for _, group := range a.AllowedGroups {
+		if strings.TrimSpace(group) == "" {
+			problems = append(problems, errors.New("sreext.auth.allowed_groups must not contain an empty group"))
+			break
+		}
+	}
+	return problems
+}
+
+// headerName matches an HTTP header field name (an RFC 9110 token).
+var headerName = regexp.MustCompile("^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
 
 // PersonaConfig sets the tone of the chat agent. It changes how the agent
 // speaks and nothing else: which tools it uses and how it grounds its answers
@@ -193,6 +286,7 @@ func (r Root) Validate() error {
 			problems = append(problems, fmt.Errorf("sreext.jira.max_comments %d must be between 0 and %d", j.MaxComments, maxCommentsLimit))
 		}
 	}
+	problems = append(problems, r.Auth.withDefaults().validate()...)
 	if a := r.Argo; a.Enable {
 		if strings.TrimSpace(a.Endpoint) == "" {
 			problems = append(problems, errors.New("sreext.argo.endpoint is required when sreext.argo.enable is true"))
@@ -260,6 +354,7 @@ func loadFrom(path string) (Root, error) {
 	if err := root.Persona.resolve(filepath.Dir(path)); err != nil {
 		return Root{}, fmt.Errorf("sreext config: %w", err)
 	}
+	root.Auth = root.Auth.withDefaults()
 	if err := root.Validate(); err != nil {
 		return Root{}, fmt.Errorf("sreext config: %w", err)
 	}

@@ -15,6 +15,14 @@ const (
 	PermissionAgentApprove                Permission = "agent:approve"
 )
 
+// CommunityPermissions is the permission set every authenticated caller holds
+// when no per-user authorization is configured. Every path that authenticates
+// a caller (the shared gateway secret, an upstream identity) grants this same
+// set, so the way a caller signed in never changes what they may do.
+func CommunityPermissions() []Permission {
+	return []Permission{PermissionInfrastructureView, PermissionInfrastructureSettingsWrite, PermissionServiceHealthSettingsWrite, PermissionAgentApprove}
+}
+
 type callerAuthorizationKey struct{}
 
 // CallerAuthorization is a request-scoped, role-neutral permission decision.

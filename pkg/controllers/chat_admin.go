@@ -62,6 +62,27 @@ func currentChatServiceFactory() ChatServiceFactory {
 	return chatFactory
 }
 
+// ChatOwnerServiceFactory builds a chat service whose sessions belong to one
+// owner within the org.
+type ChatOwnerServiceFactory func(scope tenancy.OrgScope, owner string) *chatagent.Service
+
+var chatOwnerFactory ChatOwnerServiceFactory
+
+// SetChatOwnerServiceFactory installs the factory used for callers that carry a
+// verified session owner. Callers without an owner keep using the shared
+// factory installed by SetChatServiceFactory.
+func SetChatOwnerServiceFactory(factory ChatOwnerServiceFactory) {
+	chatFactoryMu.Lock()
+	chatOwnerFactory = factory
+	chatFactoryMu.Unlock()
+}
+
+func currentChatOwnerServiceFactory() ChatOwnerServiceFactory {
+	chatFactoryMu.RLock()
+	defer chatFactoryMu.RUnlock()
+	return chatOwnerFactory
+}
+
 // SetAgentApprovalServiceFactory installs the org-scoped H4 approval service factory.
 func SetAgentApprovalServiceFactory(factory AgentApprovalServiceFactory) {
 	approvalFactoryMu.Lock()
@@ -117,6 +138,11 @@ func (controller *ChatAdminController) service(c *fiber.Ctx) *chatagent.Service 
 	if controller == nil {
 		return nil
 	}
+	org := strings.Clone(middleware.OrgFromContext(c))
+	owner := strings.Clone(middleware.SessionOwner(c))
+	if owner != "" {
+		return controller.ownerService(org, owner)
+	}
 	factory := controller.factory
 	if factory == nil {
 		factory = currentChatServiceFactory()
@@ -124,7 +150,6 @@ func (controller *ChatAdminController) service(c *fiber.Ctx) *chatagent.Service 
 	if factory == nil {
 		return nil
 	}
-	org := strings.Clone(middleware.OrgFromContext(c))
 	controller.mu.Lock()
 	defer controller.mu.Unlock()
 	if service := controller.byOrg[org]; service != nil {
@@ -132,6 +157,30 @@ func (controller *ChatAdminController) service(c *fiber.Ctx) *chatagent.Service 
 	}
 	service := factory(tenancy.NewOrgScope(org))
 	controller.byOrg[org] = service
+	return service
+}
+
+// ownerService returns the chat service private to one owner. Without an owner
+// factory it returns nil, so the caller gets "chat unavailable" rather than the
+// shared sessions of the org: an identified caller must never be served
+// another caller's history.
+func (controller *ChatAdminController) ownerService(org, owner string) *chatagent.Service {
+	factory := currentChatOwnerServiceFactory()
+	if factory == nil {
+		return nil
+	}
+	// The NUL separator cannot appear in an org id, so no owner can collide
+	// with the shared cache entry of an org or with another owner.
+	key := org + "\x00" + owner
+	controller.mu.Lock()
+	defer controller.mu.Unlock()
+	if service := controller.byOrg[key]; service != nil {
+		return service
+	}
+	service := factory(tenancy.NewOrgScope(org), owner)
+	if service != nil {
+		controller.byOrg[key] = service
+	}
 	return service
 }
 

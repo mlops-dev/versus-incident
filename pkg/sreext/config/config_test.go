@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -66,7 +67,7 @@ sreext:
 		Jira: JiraConfig{Enable: true, CloudID: "cid-123", SecretDir: "/mnt/secrets/jira", ProjectScope: "OPS", MaxComments: 5, AllowPrivate: true, InsecureSkipVerify: true},
 		Argo: ArgoConfig{Enable: true, Endpoint: "http://argo-workflows-server.argo:2746", InsecureSkipVerify: true},
 	}
-	if root != want {
+	if !reflect.DeepEqual(root, want) {
 		t.Fatalf("decoded = %+v\nwant     %+v", root, want)
 	}
 }
@@ -393,7 +394,7 @@ func TestShippedSampleLoadsWithToolsOffAndPersonaOn(t *testing.T) {
 	}
 	// The sample must document every key the loader accepts, so an operator can
 	// discover them; this fails when a field is added without a sample entry.
-	for _, key := range []string{"enable", "cloud_id", "secret_dir", "project_scope", "max_comments", "endpoint", "prompt", "file"} {
+	for _, key := range []string{"enable", "cloud_id", "secret_dir", "project_scope", "max_comments", "endpoint", "prompt", "file", "issuer_url", "client_id"} {
 		if !strings.Contains(string(raw), key+":") {
 			t.Errorf("sample does not mention %q", key)
 		}
@@ -406,5 +407,83 @@ func TestLoad_NoFileIsDisabled(t *testing.T) {
 	root, err := Load()
 	if err != nil || root.Jira.Enable || root.Argo.Enable {
 		t.Fatalf("Load() = %+v, %v; want disabled and no error", root, err)
+	}
+}
+
+func TestLoadFrom_AuthDefaultsApplyOnlyWhenEnabled(t *testing.T) {
+	root, err := loadFrom(writeConfig(t, "sreext:\n  auth:\n    enable: true\n    issuer_url: https://sso.example.com/realms/main\n    client_id: heobot\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := root.Auth
+	if a.TokenHeader != "Authorization" || a.GroupsClaim != "groups" || !reflect.DeepEqual(a.IdentityClaims, []string{"email", "preferred_username", "sub"}) {
+		t.Fatalf("auth = %+v; want the documented defaults", a)
+	}
+	off, err := loadFrom(writeConfig(t, "sreext:\n  auth:\n    enable: false\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(off.Auth, AuthConfig{}) {
+		t.Fatalf("disabled auth = %+v; want it left empty", off.Auth)
+	}
+}
+
+func TestLoadFrom_AuthExplicitValuesWin(t *testing.T) {
+	root, err := loadFrom(writeConfig(t, `
+sreext:
+  auth:
+    enable: true
+    issuer_url: https://sso.example.com/realms/main
+    client_id: heobot
+    token_header: X-Forwarded-Id-Token
+    identity_claims: [preferred_username]
+    allowed_groups: [sre, mlops]
+    groups_claim: roles
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := AuthConfig{Enable: true, IssuerURL: "https://sso.example.com/realms/main", ClientID: "heobot", TokenHeader: "X-Forwarded-Id-Token",
+		IdentityClaims: []string{"preferred_username"}, AllowedGroups: []string{"sre", "mlops"}, GroupsClaim: "roles"}
+	if !reflect.DeepEqual(root.Auth, want) {
+		t.Fatalf("auth = %+v\nwant  %+v", root.Auth, want)
+	}
+}
+
+func TestValidate_Auth(t *testing.T) {
+	ok := AuthConfig{Enable: true, IssuerURL: "https://sso.example.com/realms/main", ClientID: "heobot"}
+	cases := []struct {
+		name    string
+		change  func(*AuthConfig)
+		wantErr string
+	}{
+		{"valid", func(*AuthConfig) {}, ""},
+		{"plain http issuer is allowed", func(a *AuthConfig) { a.IssuerURL = "http://keycloak.auth:8080/realms/main" }, ""},
+		{"missing issuer", func(a *AuthConfig) { a.IssuerURL = "" }, "sreext.auth.issuer_url is required"},
+		{"issuer without scheme", func(a *AuthConfig) { a.IssuerURL = "sso.example.com/realms/main" }, "sreext.auth.issuer_url"},
+		{"issuer with other scheme", func(a *AuthConfig) { a.IssuerURL = "ftp://sso.example.com" }, "sreext.auth.issuer_url"},
+		{"issuer with credentials", func(a *AuthConfig) { a.IssuerURL = "https://u:p@sso.example.com" }, "sreext.auth.issuer_url"},
+		{"issuer with query", func(a *AuthConfig) { a.IssuerURL = "https://sso.example.com?x=1" }, "sreext.auth.issuer_url"},
+		{"issuer with fragment", func(a *AuthConfig) { a.IssuerURL = "https://sso.example.com#x" }, "sreext.auth.issuer_url"},
+		{"missing client", func(a *AuthConfig) { a.ClientID = " " }, "sreext.auth.client_id"},
+		{"bad header", func(a *AuthConfig) { a.TokenHeader = "Bad Header" }, "sreext.auth.token_header"},
+		{"empty claim", func(a *AuthConfig) { a.IdentityClaims = []string{"email", " "} }, "identity_claims"},
+		{"empty group", func(a *AuthConfig) { a.AllowedGroups = []string{""} }, "allowed_groups"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := ok
+			tc.change(&a)
+			err := Root{Auth: a}.Validate()
+			switch {
+			case tc.wantErr == "" && err != nil:
+				t.Fatalf("unexpected error: %v", err)
+			case tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)):
+				t.Fatalf("err = %v; want one containing %q", err, tc.wantErr)
+			}
+		})
+	}
+	if err := (Root{Auth: AuthConfig{IssuerURL: "nonsense", TokenHeader: "bad header"}}).Validate(); err != nil {
+		t.Fatalf("a disabled auth block must not be checked: %v", err)
 	}
 }
