@@ -67,7 +67,10 @@ func TestCloneConfigCarriesAnalyzeKnobs(t *testing.T) {
 
 func TestCloneConfigCarriesChatKnobs(t *testing.T) {
 	src := &Config{}
-	src.Agent.AI.Chat = AgentAITaskConfig{Model: "chat-model", MaxTokens: 2048, MaxCallsPerHour: 17}
+	src.Agent.AI.Chat = AgentAIChatConfig{
+		AgentAITaskConfig: AgentAITaskConfig{Model: "chat-model", MaxTokens: 2048, MaxCallsPerHour: 17},
+		RunTimeout:        "12m",
+	}
 	dst := cloneConfig(src)
 	if dst.Agent.AI.Chat != src.Agent.AI.Chat {
 		t.Fatalf("chat block = %+v, want %+v", dst.Agent.AI.Chat, src.Agent.AI.Chat)

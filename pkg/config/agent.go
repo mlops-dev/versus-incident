@@ -480,10 +480,10 @@ type AgentAIConfig struct {
 	// avoid re-asking about the same pattern. Default "1h".
 	CacheTTL string `mapstructure:"cache_ttl"`
 	// Timeout caps one model request end to end, including reading the
-	// response, e.g. "120s". It applies to every model call of detect, analyze
+	// response, e.g. "3m". It applies to every model call of detect, analyze
 	// and chat. A slow or reasoning model that needs longer than the default
 	// fails the request, so raise it for such models. Empty, "0", or an
-	// unparseable value (a bare "120" has no unit) keeps the 30s default.
+	// unparseable value (a bare "120" has no unit) keeps the 3m default.
 	Timeout string `mapstructure:"timeout"`
 
 	// Detect, Analyze, and Chat are per-task overrides. Empty fields fall back
@@ -495,7 +495,7 @@ type AgentAIConfig struct {
 	// There is no `framework` knob: Eino is the only LLM path.
 	Detect  AgentAITaskConfig    `mapstructure:"detect"`
 	Analyze AgentAIAnalyzeConfig `mapstructure:"analyze"`
-	Chat    AgentAITaskConfig    `mapstructure:"chat"`
+	Chat    AgentAIChatConfig    `mapstructure:"chat"`
 }
 
 // AgentAIAnalyzeConfig is the analyze-agent override block. The model
@@ -513,6 +513,21 @@ type AgentAIAnalyzeConfig struct {
 	// Model overrides the shared ai.model for analyze deep dives.
 	// Empty inherits ai.model.
 	Model string `mapstructure:"model"`
+	// RunTimeout caps one whole analyze run, e.g. "5m". A run makes several
+	// model calls, each bounded by ai.timeout, so it should be several times
+	// that value. Empty, "0" or an unparseable value keeps the 5m default.
+	RunTimeout string `mapstructure:"run_timeout"`
+}
+
+// AgentAIChatConfig is the chat-agent override block: the shared per-task
+// overrides plus the cap on one whole chat turn. The embedded block is
+// squashed, so its keys stay directly under ai.chat.
+type AgentAIChatConfig struct {
+	AgentAITaskConfig `mapstructure:",squash"`
+	// RunTimeout caps one whole chat turn, e.g. "10m". A turn makes several
+	// model calls, each bounded by ai.timeout, so it should be several times
+	// that value. Empty, "0" or an unparseable value keeps the 10m default.
+	RunTimeout string `mapstructure:"run_timeout"`
 }
 
 // AgentAITaskConfig is the per-task override block. Zero values mean
@@ -536,7 +551,7 @@ func (c AgentAIConfig) Resolve(task AgentAITaskConfig) AgentAIConfig {
 	// receive a flat AgentAIConfig.
 	out.Detect = AgentAITaskConfig{}
 	out.Analyze = AgentAIAnalyzeConfig{}
-	out.Chat = AgentAITaskConfig{}
+	out.Chat = AgentAIChatConfig{}
 
 	if task.Model != "" {
 		out.Model = task.Model

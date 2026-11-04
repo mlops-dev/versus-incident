@@ -324,9 +324,20 @@ data:
         max_calls_per_hour: {{ $ai.maxCallsPerHour | default 60 }}
         cache_ttl: {{ $ai.cacheTtl | default "1h" | quote }}
         timeout: {{ $ai.timeout | default "" | quote }}
-        {{- if ($ai.analyze | default dict).model }}
+        {{- $analyze := $ai.analyze | default dict }}
+        {{- if or $analyze.model $analyze.runTimeout }}
         analyze:
-          model: {{ $ai.analyze.model | quote }}
+          {{- if $analyze.model }}
+          model: {{ $analyze.model | quote }}
+          {{- end }}
+          {{- if $analyze.runTimeout }}
+          run_timeout: {{ $analyze.runTimeout | quote }}
+          {{- end }}
+        {{- end }}
+        {{- $chat := $ai.chat | default dict }}
+        {{- if $chat.runTimeout }}
+        chat:
+          run_timeout: {{ $chat.runTimeout | quote }}
         {{- end }}
     {{- end }}
 

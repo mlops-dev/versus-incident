@@ -268,7 +268,7 @@ agent:
     max_calls_per_hour: 60          # 0 = unlimited
     cache_ttl: "1h"
     # Cap on one model request, including reading the reply (env:
-    # AGENT_AI_TIMEOUT). Needs a unit, e.g. "120s". Empty keeps the 30s default;
+    # AGENT_AI_TIMEOUT). Needs a unit, e.g. "3m". Empty keeps the 3m default;
     # raise it for slow or reasoning models, otherwise the answer is cut off.
     timeout: ""
 
@@ -280,7 +280,11 @@ agent:
     # as analysis records only. It is active whenever `ai.enable` is
     # true; the block below only tunes it.
     analyze:
-      # model: "gpt-4o"             # override the shared `ai.model` for analyze deep dives
+      model: ""                     # override the shared `ai.model`, e.g. "gpt-4o"; empty inherits it
+      # Cap on one whole analyze run, e.g. "5m" (env: AGENT_AI_ANALYZE_RUN_TIMEOUT).
+      # A run makes several model calls, each bounded by `timeout` above, so
+      # keep it several times that value. Empty keeps the 5m default.
+      run_timeout: ""
 
     # ChatAgent — powers the read-only DevOps/SRE conversation API under
     # /api/admin/chat. Empty fields inherit the shared ai.* values.
@@ -288,6 +292,10 @@ agent:
       # model: "gpt-4o"             # optional chat-specific model
       # max_tokens: 4096
       # max_calls_per_hour: 60
+      # Cap on one whole chat turn, e.g. "10m" (env: AGENT_AI_CHAT_RUN_TIMEOUT).
+      # A turn makes several model calls, each bounded by `timeout` above, so
+      # keep it several times that value. Empty keeps the 10m default.
+      run_timeout: ""
 
   # New-service grace: when a previously unseen service starts emitting logs
   # in detect mode, it enters an implicit training window so the catalog can

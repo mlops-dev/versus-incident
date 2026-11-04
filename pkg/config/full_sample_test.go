@@ -284,3 +284,59 @@ func TestAutoPromoteAfterNormalization(t *testing.T) {
 		})
 	}
 }
+
+// The chat block embeds the shared per-task overrides with squash, so its
+// task keys and its run_timeout must both sit directly under ai.chat, and
+// the model timeout and both run caps must be overridable from the environment.
+func TestAgentAIRunTimeoutsLoad(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	body := `
+agent:
+  ai:
+    analyze:
+      run_timeout: 7m
+    chat:
+      model: chat-model
+      max_tokens: 2048
+      run_timeout: 12m
+`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	t.Run("yaml", func(t *testing.T) {
+		c, err := loadConfigFromPath(path)
+		if err != nil {
+			t.Fatalf("loadConfigFromPath: %v", err)
+		}
+		chat := c.Agent.AI.Chat
+		if chat.Model != "chat-model" || chat.MaxTokens != 2048 || chat.RunTimeout != "12m" {
+			t.Errorf("Agent.AI.Chat = %+v, want model chat-model, max_tokens 2048, run_timeout 12m", chat)
+		}
+		if c.Agent.AI.Analyze.RunTimeout != "7m" {
+			t.Errorf("Agent.AI.Analyze.RunTimeout = %q, want 7m", c.Agent.AI.Analyze.RunTimeout)
+		}
+	})
+
+	t.Run("env overrides yaml", func(t *testing.T) {
+		t.Setenv("AGENT_AI_ANALYZE_RUN_TIMEOUT", "8m")
+		t.Setenv("AGENT_AI_CHAT_RUN_TIMEOUT", "15m")
+		t.Setenv("AGENT_AI_TIMEOUT", "4m")
+		c, err := loadConfigFromPath(path)
+		if err != nil {
+			t.Fatalf("loadConfigFromPath: %v", err)
+		}
+		if got := c.Agent.AI.Analyze.RunTimeout; got != "8m" {
+			t.Errorf("Agent.AI.Analyze.RunTimeout = %q, want 8m from env", got)
+		}
+		if got := c.Agent.AI.Chat.RunTimeout; got != "15m" {
+			t.Errorf("Agent.AI.Chat.RunTimeout = %q, want 15m from env", got)
+		}
+		if got := c.Agent.AI.Timeout; got != "4m" {
+			t.Errorf("Agent.AI.Timeout = %q, want 4m from env", got)
+		}
+		if got := c.Agent.AI.Chat.Model; got != "chat-model" {
+			t.Errorf("Agent.AI.Chat.Model = %q, want chat-model kept from yaml", got)
+		}
+	})
+}

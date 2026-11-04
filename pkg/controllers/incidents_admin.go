@@ -793,7 +793,7 @@ func (i *IncidentAdminController) analyze(c *fiber.Ctx) error {
 
 	// Hard ceiling so a stuck tool loop cannot pin a request open
 	// forever. The agent has its own iteration cap on top of this.
-	ctx, cancel := context.WithTimeout(callerContext(c, c.UserContext()), analyzeRunTimeout)
+	ctx, cancel := context.WithTimeout(callerContext(c, c.UserContext()), analyzeRunTimeout())
 	defer cancel()
 	ctx = agent.DecorateAIContext(ctx, requestScope)
 
@@ -810,8 +810,15 @@ func (i *IncidentAdminController) analyze(c *fiber.Ctx) error {
 }
 
 // analyzeRunTimeout is the hard ceiling on one analyze run, shared by the
-// synchronous and streaming paths so they cannot drift apart.
-const analyzeRunTimeout = 2 * time.Minute
+// synchronous and streaming paths so they cannot drift apart. It is read per
+// run so an unloaded configuration (tests) falls back to the default.
+func analyzeRunTimeout() time.Duration {
+	cfg := config.GetConfigOrNil()
+	if cfg == nil {
+		return agent.DefaultAnalyzeRunTimeout
+	}
+	return agent.AnalyzeRunTimeout(cfg.Agent.AI)
+}
 
 // runAndPersistAnalysis runs the agent against one incident and saves the
 // record. The two errors are separate on purpose: a failed RUN is still a
@@ -916,7 +923,7 @@ func (i *IncidentAdminController) analyzeStream(c *fiber.Ctx) error {
 
 	events := make(chan core.AnalyzeEvent, 256)
 
-	runCtx, cancel := context.WithTimeout(callerContext(c, context.Background()), analyzeRunTimeout)
+	runCtx, cancel := context.WithTimeout(callerContext(c, context.Background()), analyzeRunTimeout())
 	runCtx = agent.DecorateAIContext(runCtx, requestScope)
 	go func() {
 		defer cancel()

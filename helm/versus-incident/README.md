@@ -186,6 +186,9 @@ alert:
 | `agent.ai.temperature` | Randomness control. Set `-1` to omit the field for beta-limited / reasoning models that reject explicit temperature values. | `0.2` |
 | `agent.ai.maxCallsPerHour` | Per-hour AI call rate limit (`0` = unlimited) | `60` |
 | `agent.ai.analyze.model` | Override model for the on-demand analyze agent (empty inherits `agent.ai.model`) | `""` |
+| `agent.ai.timeout` | Cap on one model request, including reading the reply (needs a unit, e.g. `"3m"`; empty keeps 3m) | `""` |
+| `agent.ai.analyze.runTimeout` | Cap on one whole analyze run, which makes several model calls (empty keeps 5m) | `""` |
+| `agent.ai.chat.runTimeout` | Cap on one whole chat turn, which makes several model calls (empty keeps 10m) | `""` |
 | `agent.tools.toolTimeout` | Per-tool dispatch timeout for analyze tools | `"20s"` |
 | `agent.tools.parallelTools` | Run multiple tool calls in one model turn concurrently | `false` |
 | `agent.tools.recentChanges.git.auth.token` | Git HTTPS token/PAT (stored in chart Secret, injected as `GIT_AUTH_TOKEN`) | `""` |

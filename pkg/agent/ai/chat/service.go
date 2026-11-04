@@ -111,6 +111,14 @@ func (service *Service) SetLedgerWriter(writer ledger.Writer) {
 	}
 }
 
+// SetRunTimeout replaces the cap on one whole chat turn. It must be called
+// before the service handles turns; a non-positive value keeps the current cap.
+func (service *Service) SetRunTimeout(timeout time.Duration) {
+	if service != nil && timeout > 0 {
+		service.runTimeout = timeout
+	}
+}
+
 func (service *Service) Available() bool {
 	return service != nil && service.store != nil && service.router != nil
 }

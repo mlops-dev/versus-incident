@@ -225,6 +225,10 @@ func buildAIs(cfg config.AgentConfig, connectors config.ConnectorsConfig, catalo
 	if timeoutWarning != "" {
 		log.Printf("agent: %s", timeoutWarning)
 	}
+	for _, warning := range timeoutWarnings(cfg.AI) {
+		log.Printf("agent: %s", warning)
+	}
+	chatRunTimeout, _ := resolveChatRunTimeout(cfg.AI.Chat.RunTimeout)
 
 	// Detect-task wiring -----------------------------------------------------
 	detectAgent, err := detect.New(context.Background(), detectCfg, detect.Options{
@@ -427,7 +431,7 @@ func buildAIs(cfg config.AgentConfig, connectors config.ConnectorsConfig, catalo
 	var chatAgent core.ChatTurnAgent
 	var concreteChat *chatagent.Agent
 	var chatRate *ai.RateLimiter
-	chatCfg := cfg.AI.Resolve(cfg.AI.Chat)
+	chatCfg := cfg.AI.Resolve(cfg.AI.Chat.AgentAITaskConfig)
 	chatGeneration := newToolGeneration(toolSettings, scope, toolSnapshot)
 	chatRuntime := aiRT
 	chatRuntime.Revision = chatGeneration.Revision
@@ -476,13 +480,15 @@ func buildAIs(cfg config.AgentConfig, connectors config.ConnectorsConfig, catalo
 				return nil
 			}
 			serviceScope = tenancy.TrustedOrgScope(bootScope, serviceScope.Write)
-			return chatagent.NewServiceWithLocationProviderAndContextDecorator(
+			service := chatagent.NewServiceWithLocationProviderAndContextDecorator(
 				chatagent.NewSessionStoreForOwner(store, serviceScope, owner, time.Now), r, concreteChat, time.Now,
 				locationProvider,
 				func(ctx context.Context) context.Context {
 					return DecorateAIContext(ctx, serviceScope)
 				},
 			)
+			service.SetRunTimeout(chatRunTimeout)
+			return service
 		}
 		chatServiceFactory = func(serviceScope tenancy.OrgScope) *chatagent.Service {
 			return chatServiceForOwner(serviceScope, "")

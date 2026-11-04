@@ -689,8 +689,8 @@ func TestAnalyzeStream_DetachedRunUsesItsOwnDeadline(t *testing.T) {
 	if !probe.hasDeadline {
 		t.Fatalf("run context has no deadline; a stuck run would never be reclaimed")
 	}
-	if probe.remaining <= 0 || probe.remaining > analyzeRunTimeout {
-		t.Fatalf("run deadline is %s away, want within (0, %s]", probe.remaining, analyzeRunTimeout)
+	if probe.remaining <= 0 || probe.remaining > analyzeRunTimeout() {
+		t.Fatalf("run deadline is %s away, want within (0, %s]", probe.remaining, analyzeRunTimeout())
 	}
 }
 

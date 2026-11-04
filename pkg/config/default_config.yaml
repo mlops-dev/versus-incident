@@ -216,9 +216,16 @@ agent:
     max_tokens: 4096
     max_calls_per_hour: 60
     cache_ttl: "1h"
-    # Per model request timeout (env: AGENT_AI_TIMEOUT), e.g. "120s". Empty keeps 30s.
+    # Per model request timeout (env: AGENT_AI_TIMEOUT), e.g. "3m". Empty keeps 3m.
     timeout: ""
     analyze:
+      # Model for analyze deep dives. Empty inherits ai.model.
+      model: ""
+      # Cap on one whole analyze run (env: AGENT_AI_ANALYZE_RUN_TIMEOUT). Empty keeps 5m.
+      run_timeout: ""
+    chat:
+      # Cap on one whole chat turn (env: AGENT_AI_CHAT_RUN_TIMEOUT). Empty keeps 10m.
+      run_timeout: ""
 
   new_service_grace: 24h
   service_patterns:

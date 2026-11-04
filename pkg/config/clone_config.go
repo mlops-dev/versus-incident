@@ -360,7 +360,10 @@ func cloneAgentConfig(src AgentConfig) AgentConfig {
 			Timeout:         src.AI.Timeout,
 			Detect:          cloneAgentAITaskConfig(src.AI.Detect),
 			Analyze:         cloneAgentAIAnalyzeConfig(src.AI.Analyze),
-			Chat:            cloneAgentAITaskConfig(src.AI.Chat),
+			Chat: AgentAIChatConfig{
+				AgentAITaskConfig: cloneAgentAITaskConfig(src.AI.Chat.AgentAITaskConfig),
+				RunTimeout:        src.AI.Chat.RunTimeout,
+			},
 		},
 	}
 
@@ -552,7 +555,8 @@ func cloneAgentAITaskConfig(src AgentAITaskConfig) AgentAITaskConfig {
 // override only; the tool-loop knobs live on the shared tools block).
 func cloneAgentAIAnalyzeConfig(src AgentAIAnalyzeConfig) AgentAIAnalyzeConfig {
 	return AgentAIAnalyzeConfig{
-		Model: src.Model,
+		Model:      src.Model,
+		RunTimeout: src.RunTimeout,
 	}
 }
 

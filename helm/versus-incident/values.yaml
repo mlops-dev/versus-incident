@@ -351,9 +351,9 @@ agent:
     maxTokens: 512
     maxCallsPerHour: 60
     cacheTtl: "1h"
-    # Cap on one model request including reading the reply, e.g. "120s" (needs
-    # a unit). Empty keeps the 30s default, which cuts off slow or reasoning
-    # models mid-answer; raise it for those.
+    # Cap on one model request including reading the reply, e.g. "3m" (needs
+    # a unit). Empty keeps the 3m default; raise it for models that think
+    # longer than that before answering.
     timeout: ""
     # AnalyzeAgent — powers POST /api/admin/incidents/:id/analyze and the
     # "Run analysis" button in the UI. Tool-calling (ReAct), read-only, never
@@ -363,6 +363,16 @@ agent:
       # Override the shared ai.model for analyze deep dives. Empty inherits
       # the top-level model above.
       model: ""
+      # Cap on one whole analyze run, e.g. "5m" (needs a unit). A run makes
+      # several model calls, each bounded by ai.timeout, so keep it several
+      # times that value. Empty keeps the 5m default.
+      runTimeout: ""
+    # ChatAgent — powers the read-only conversation API under /api/admin/chat.
+    chat:
+      # Cap on one whole chat turn, e.g. "10m" (needs a unit). A turn makes
+      # several model calls, each bounded by ai.timeout, so keep it several
+      # times that value. Empty keeps the 10m default.
+      runTimeout: ""
 
   # Per-tool configuration for the analyze tools (rendered into tools.yaml).
   # This is DATA config only, never a registration allow-list — tools are

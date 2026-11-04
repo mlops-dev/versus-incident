@@ -145,6 +145,9 @@ agent:
     timeout: "120s"
     analyze:
       model: "gpt-4o"
+      runTimeout: "10m"
+    chat:
+      runTimeout: "20m"
   sources:
     - name: app-logs
       type: file

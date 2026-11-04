@@ -12,3 +12,7 @@ agent:
     apiKey: "test-key"
     model: "gemma"
     timeout: "180s"
+    analyze:
+      runTimeout: "6m"
+    chat:
+      runTimeout: "12m"
