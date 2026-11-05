@@ -51,10 +51,10 @@ function SidebarBrand({ collapsed }: { collapsed?: boolean }) {
         collapsed ? "justify-center px-2" : "px-4",
       )}
     >
-      <img src={logoSrc} alt="Versus" className="h-5 w-auto" />
+      <img src={logoSrc} alt="HeoBot" className="h-5 w-auto" />
       {!collapsed && (
         <div className="text-2xs uppercase tracking-wider text-ink-200">
-          Versus Incident
+          HeoBot
         </div>
       )}
     </div>

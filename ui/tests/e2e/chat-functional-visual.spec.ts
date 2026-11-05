@@ -460,7 +460,7 @@ for (const theme of ["dark", "light"] as const) {
           await expect(page.getByLabel("Message")).toBeVisible();
         }
         if (visualState === "empty") {
-          await expect(page.getByLabel("Conversation").getByRole("img", { name: "Versus" })).toHaveAttribute(
+          await expect(page.getByLabel("Conversation").getByRole("img", { name: "HeoBot" })).toHaveAttribute(
             "src",
             theme === "dark" ? "/versus-logo-light.svg" : "/versus-logo-dark.svg",
           );

@@ -325,11 +325,11 @@ function SecretForm({
     <div className="w-full max-w-[380px] animate-[modal-in_200ms_ease-out]">
       <div className="mb-6 flex flex-col items-center gap-3">
         <div className="flex h-12 w-12 items-center justify-center rounded-xl border border-accent/30 bg-accent-subtle shadow-[0_0_24px_rgb(var(--accent)/0.25)]">
-          <img src={logoSrc} alt="Versus" className="h-5 w-auto" />
+          <img src={logoSrc} alt="HeoBot" className="h-5 w-auto" />
         </div>
         <div className="text-center">
           <div className="text-sm font-semibold uppercase tracking-[0.18em] text-ink-50">
-            Versus Incident
+            HeoBot
           </div>
           <div className="mt-0.5 text-2xs text-ink-300">
             Incident Console
