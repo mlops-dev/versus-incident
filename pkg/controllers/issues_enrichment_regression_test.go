@@ -141,9 +141,12 @@ func TestEnrichedIssuesHTTPTruncatedHistoryRemainsPartial(t *testing.T) {
 	scope := storage.EvidenceScope{OrgID: "default", ClusterID: "cluster", ClusterUID: "enrichment-physical"}
 	store := provider.(storage.EvidenceStore)
 	batch := storage.EvidenceBatch{ID: "capture:synthetic-enrichment-history", At: now, Epoch: "synthetic"}
-	for i := 0; i < 501; i++ {
+	// Each issue reads only its own namespace's changes, so "other" must hold
+	// more rows than the 500-row read cap for its issues to be truncated.
+	const otherChanges = 501
+	for i := 0; i <= otherChanges; i++ {
 		namespace := "other"
-		if i == 500 {
+		if i == otherChanges {
 			namespace = "payments"
 		}
 		change := kubechanges.Change{ID: fmt.Sprintf("synthetic-change-%03d", i), Cluster: "cluster", Kind: "Pod", Namespace: namespace, Name: "synthetic", UID: fmt.Sprintf("synthetic-history-%03d", i), Type: kubechanges.ImageChanged, At: now.Add(-time.Second)}
@@ -196,10 +199,22 @@ func TestEnrichedIssuesHTTPTruncatedHistoryRemainsPartial(t *testing.T) {
 					t.Fatalf("a per-issue history cap leaked into a page-level partial: class=%s", partial.Class)
 				}
 			}
+			affected := 0
 			for _, issue := range page.Items[:min(5, len(page.Items))] {
+				if issue.Root.Namespace != "other" {
+					// No capped history in its namespace: it must not carry the warning.
+					if issue.HistoryTruncated {
+						t.Fatalf("issue in namespace %q has no capped history but is marked truncated", issue.Root.Namespace)
+					}
+					continue
+				}
+				affected++
 				if !issue.Partial || !issue.HistoryTruncated || issue.History == "complete" {
 					t.Fatalf("bounded enrichment did not warn on the affected issue: partial=%t truncated=%t history=%q", issue.Partial, issue.HistoryTruncated, issue.History)
 				}
+			}
+			if affected == 0 {
+				t.Fatal("no enriched issue read the capped namespace; the check would pass without testing anything")
 			}
 			if limit == "5" && (len(page.Items) != 5 || page.Next == "") {
 				t.Fatal("enrichment changed current Issues page limit/continuation")
