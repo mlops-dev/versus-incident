@@ -189,6 +189,8 @@ alert:
 | `agent.ai.timeout` | Cap on one model request, including reading the reply (needs a unit, e.g. `"3m"`; empty keeps 3m) | `""` |
 | `agent.ai.analyze.runTimeout` | Cap on one whole analyze run, which makes several model calls (empty keeps 5m) | `""` |
 | `agent.ai.chat.runTimeout` | Cap on one whole chat turn, which makes several model calls (empty keeps 10m) | `""` |
+| `connectors.kubernetes.multiple` | Connect several clusters (1 to 16) listed under `connectors.kubernetes.clusters`; the agent then picks a cluster per tool call | `false` |
+| `connectors.kubernetes.existingSecret` | Secret you manage that holds the cluster credentials (keys: `token`, `ca_data`, `client_certificate_data`, `client_key_data`, `aks_client_secret`, and `actor_`-prefixed ones; absent keys stay unset). Set per entry under `clusters` when `multiple` is on. Not combinable with inline credentials | `""` |
 | `agent.tools.toolTimeout` | Per-tool dispatch timeout for analyze tools | `"20s"` |
 | `agent.tools.parallelTools` | Run multiple tool calls in one model turn concurrently | `false` |
 | `agent.tools.recentChanges.git.auth.token` | Git HTTPS token/PAT (stored in chart Secret, injected as `GIT_AUTH_TOKEN`) | `""` |

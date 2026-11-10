@@ -177,48 +177,11 @@ spec:
             {{- if $kubernetes.multiple }}
             {{- range $cluster := $kubernetes.clusters }}
             {{- $id := $cluster.clusterId | default $cluster.clusterID }}
-            {{- range $key := list "token" "ca_data" "client_certificate_data" "client_key_data" "aks_client_secret" "actor_token" "actor_client_certificate_data" "actor_client_key_data" "actor_aks_client_secret" }}
-            - name: KUBERNETES_CLUSTER_{{ $id | upper | replace "-" "_" }}_{{ $key | upper }}
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "versus-incident.fullname" $ }}-secrets
-                  key: kubernetes_cluster_{{ $id }}_{{ $key }}
-            {{- end }}
+            {{- include "versus-incident.connectorEnv" (dict "root" $ "envPrefix" (printf "KUBERNETES_CLUSTER_%s_" ($id | upper | replace "-" "_")) "chartKeyPrefix" (printf "kubernetes_cluster_%s_" $id) "existing" $cluster.existingSecret) | nindent 12 }}
             {{- end }}
             {{- else }}
-            - name: KUBERNETES_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "versus-incident.fullname" . }}-secrets
-                  key: kubernetes_token
-            - name: KUBERNETES_CA_DATA
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "versus-incident.fullname" . }}-secrets
-                  key: kubernetes_ca_data
-            - name: KUBERNETES_CLIENT_CERTIFICATE_DATA
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "versus-incident.fullname" . }}-secrets
-                  key: kubernetes_client_certificate_data
-            - name: KUBERNETES_CLIENT_KEY_DATA
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "versus-incident.fullname" . }}-secrets
-                  key: kubernetes_client_key_data
-            - name: KUBERNETES_AKS_CLIENT_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "versus-incident.fullname" . }}-secrets
-                  key: kubernetes_aks_client_secret
-            {{- range $key := list "token" "client_certificate_data" "client_key_data" "aks_client_secret" }}
-            - name: KUBERNETES_ACTOR_{{ $key | upper }}
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "versus-incident.fullname" $ }}-secrets
-                  key: kubernetes_actor_{{ $key }}
+            {{- include "versus-incident.connectorEnv" (dict "root" . "envPrefix" "KUBERNETES_" "chartKeyPrefix" "kubernetes_" "existing" $kubernetes.existingSecret) | nindent 12 }}
             {{- end }}
-                {{- end }}
 
             {{- if .Values.alert.slack.enable }}
             - name: SLACK_ENABLE

@@ -79,7 +79,7 @@ actions:
 {{- define "versus-incident.validateClusters" -}}
 {{- if and .changeCapture (ne .changeCapture "continuous") }}{{ fail "connectors.kubernetes: configure changeCapture for each cluster under clusters" }}{{ end -}}
 {{- if or (lt (len (.clusters | default list)) 1) (gt (len (.clusters | default list)) 16) }}{{ fail "connectors.kubernetes.clusters must contain 1 to 16 entries" }}{{ end -}}
-{{- if or .endpoint .tokenFile .caFile .caData .serverName .credentialID .credentialId .clusterId .allowLoopback .allowPrivateNetworks .endpointCIDRs (include "versus-incident.connectorHasValues" (.auth | default dict)) (include "versus-incident.connectorHasValues" ((.actions | default dict).auth | default dict)) (.actions | default dict).enable }}{{ fail "connectors.kubernetes: configure each cluster under clusters" }}{{ end -}}
+{{- if or .existingSecret .endpoint .tokenFile .caFile .caData .serverName .credentialID .credentialId .clusterId .allowLoopback .allowPrivateNetworks .endpointCIDRs (include "versus-incident.connectorHasValues" (.auth | default dict)) (include "versus-incident.connectorHasValues" ((.actions | default dict).auth | default dict)) (.actions | default dict).enable }}{{ fail "connectors.kubernetes: configure each cluster under clusters" }}{{ end -}}
 {{- if or (and .clusterID (ne .clusterID "default")) (and .timeout (ne .timeout "10s")) (and .discoveryTTL (ne .discoveryTTL "5m")) (and (.actions | default dict).timeout (ne (.actions | default dict).timeout "15s")) (and (.actions | default dict).maxReplicas (ne (int (.actions | default dict).maxReplicas) 20)) }}{{ fail "connectors.kubernetes: configure each cluster under clusters" }}{{ end -}}
 {{- $ids := dict -}}{{- $endpoints := dict -}}{{- $inCluster := false -}}
 {{- range $index, $cluster := .clusters -}}
@@ -88,6 +88,7 @@ actions:
 {{- $_ := set $ids $id true -}}
 {{- $endpoint := $cluster.endpoint | default "" | trim | trimSuffix "/" -}}
 {{- if $endpoint -}}{{- if hasKey $endpoints $endpoint }}{{ fail (printf "connectors.kubernetes.clusters[%d]: duplicate endpoint" $index) }}{{ end -}}{{- $_ := set $endpoints $endpoint true -}}{{- end -}}
+{{- if and $cluster.existingSecret (include "versus-incident.connectorHasInlineSecrets" $cluster) }}{{ fail (printf "connectors.kubernetes.clusters[%d]: set either existingSecret or inline credentials, not both" $index) }}{{ end -}}
 {{- if eq (($cluster.auth | default dict).mode | default "") "in_cluster" -}}{{- if $inCluster }}{{ fail (printf "connectors.kubernetes.clusters[%d]: duplicate in_cluster entry" $index) }}{{ end -}}{{- $inCluster = true -}}{{- end -}}
 {{- end -}}
 {{- end -}}
@@ -114,4 +115,35 @@ actions:
 "actor_client_key_data" (($actor.clientCertificate | default dict).keyData | default "" | b64enc)
 "actor_aks_client_secret" (($actor.aks | default dict).clientSecret | default "" | b64enc)
 | toYaml -}}
+{{- end -}}
+
+{{- /* Credential keys a cluster's Secret may hold. The same names are used as
+       the suffix of the env var and of the key in the chart-managed Secret, and
+       as the key inside a user-supplied existingSecret. */ -}}
+{{- define "versus-incident.connectorSecretKeys" -}}
+token ca_data client_certificate_data client_key_data aks_client_secret actor_token actor_client_certificate_data actor_client_key_data actor_aks_client_secret
+{{- end -}}
+
+{{- /* Env vars for one cluster's credentials. With existing set they are read
+       from that Secret, and a key the Secret lacks is left unset (a mode needs
+       only some of them); otherwise from the chart-managed Secret. */ -}}
+{{- define "versus-incident.connectorEnv" -}}
+{{- range $key := splitList " " (include "versus-incident.connectorSecretKeys" .root) }}
+- name: {{ $.envPrefix }}{{ $key | upper }}
+  valueFrom:
+    secretKeyRef:
+      {{- if $.existing }}
+      name: {{ $.existing }}
+      key: {{ $key }}
+      optional: true
+      {{- else }}
+      name: {{ include "versus-incident.fullname" $.root }}-secrets
+      key: {{ $.chartKeyPrefix }}{{ $key }}
+      {{- end }}
+{{- end }}
+{{- end -}}
+
+{{- /* True when a connector entry carries credential material inline. */ -}}
+{{- define "versus-incident.connectorHasInlineSecrets" -}}
+{{- range $key, $value := (include "versus-incident.connectorSecrets" . | fromYaml) -}}{{- if $value -}}true{{- end -}}{{- end -}}
 {{- end -}}

@@ -368,6 +368,7 @@ data:
           {{- end }}
         {{- else }}
         {{- if $kubernetes.clusters }}{{ fail "connectors.kubernetes.clusters requires multiple: true" }}{{ end }}
+        {{- if and $kubernetes.existingSecret (include "versus-incident.connectorHasInlineSecrets" $kubernetes) }}{{ fail "connectors.kubernetes: set either existingSecret or inline credentials, not both" }}{{ end }}
         {{- $kubernetesAuthMode := $kubernetesAuth.mode | default "" }}
         {{- if and (ne $kubernetesAuthMode "in_cluster") (ne $kubernetesAuthMode "kubeconfig") }}
         endpoint: {{ $kubernetes.endpoint | default "" | quote }}

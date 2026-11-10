@@ -447,8 +447,23 @@ agent:
 
 connectors:
   kubernetes:
+    # Read credentials from a Secret you manage (e.g. synced by External
+    # Secrets) instead of from values. The Secret's keys are: token, ca_data,
+    # client_certificate_data, client_key_data, aks_client_secret and the
+    # actor_-prefixed counterparts; a mode needs only some of them, and a key
+    # the Secret lacks is left unset. Set this or inline credentials, not both.
+    # With multiple: true set it on each entry under clusters, one Secret per
+    # cluster, and leave it empty here.
+    existingSecret: ""
     multiple: false
     clusters: []
+    # Example of a fleet; each entry takes the same fields as above.
+    # clusters:
+    #   - clusterID: prod
+    #     displayName: Production
+    #     endpoint: https://example.eks.amazonaws.com
+    #     existingSecret: heobot-cluster-prod   # keys: token, ca_data
+    #     auth: {mode: token}
     endpoint: ""
     caFile: ""
     caData: ""
