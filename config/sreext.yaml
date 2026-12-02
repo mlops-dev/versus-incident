@@ -41,11 +41,17 @@ sreext:
     # needs, the tools are withdrawn and the model answers with what it has
     # gathered. 0 uses the default (128), max 1024.
     max_model_calls: 0
+    # Size, in bytes, of the conversation one answer may send to the model.
+    # Past it the oldest tool results are replaced by a short notice. 0 uses
+    # the default (1 MiB), min 65536, max 16777216.
+    max_context_bytes: 0
   # Bounds of one analyze run, with the same rule as chat. 0 uses the default
   # (64), max 1024. Tools are also withdrawn once less than ai.timeout is left
   # of ai.analyze.run_timeout, so raise run_timeout for deeper analyses.
   analyze:
     max_model_calls: 0
+    # Same as chat.max_context_bytes, for one analyze run.
+    max_context_bytes: 0
 
   # Per-user sign-in from an OIDC ID token forwarded by an authenticating proxy
   # (for example oauth2-proxy with --pass-authorization-header). The token is

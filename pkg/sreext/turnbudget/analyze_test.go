@@ -30,6 +30,7 @@ type eagerRecord struct {
 	calls       int
 	offered     []bool
 	instruction string
+	answerNow   []bool
 }
 
 func (m *eagerAnalyzeModel) reply(messages []*schema.Message, opts []model.Option) *schema.Message {
@@ -42,6 +43,7 @@ func (m *eagerAnalyzeModel) reply(messages []*schema.Message, opts []model.Optio
 	if len(messages) > 0 && messages[0].Role == schema.System {
 		r.instruction = messages[0].Content
 	}
+	r.answerNow = append(r.answerNow, strings.Contains(r.instruction, "# Answer now"))
 	if len(tools) == 0 {
 		return schema.AssistantMessage(finding, nil)
 	}
@@ -126,6 +128,9 @@ func TestAnalyzeLastCallAnswersInsteadOfFailing(t *testing.T) {
 			}
 			if got := record.offered; len(got) != 3 || !got[0] || !got[1] || got[2] {
 				t.Fatalf("tools offered per call = %v, want [true true false]", got)
+			}
+			if got := record.answerNow; len(got) != 3 || got[0] || got[1] || !got[2] {
+				t.Fatalf("answer-now note per call = %v, want [false false true]", got)
 			}
 			if !strings.Contains(record.instruction, "at most 3 model calls") {
 				t.Fatalf("system prompt does not name the cap:\n%s", record.instruction)

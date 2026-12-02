@@ -488,6 +488,28 @@ func TestValidate_Auth(t *testing.T) {
 	}
 }
 
+func TestContextBytesDefaultAndBounds(t *testing.T) {
+	if got := (ChatConfig{}).ContextBytes(); got != DefaultMaxContextBytes {
+		t.Fatalf("chat unset = %d, want %d", got, DefaultMaxContextBytes)
+	}
+	if got := (AnalyzeConfig{MaxContextBytes: 512 << 10}).ContextBytes(); got != 512<<10 {
+		t.Fatalf("analyze set = %d, want %d", got, 512<<10)
+	}
+	for _, bad := range []int{-1, minContextBytes - 1, maxContextBytes + 1} {
+		if err := (Root{Chat: ChatConfig{MaxContextBytes: bad}}).Validate(); err == nil {
+			t.Fatalf("chat max_context_bytes %d passed validation", bad)
+		}
+		if err := (Root{Analyze: AnalyzeConfig{MaxContextBytes: bad}}).Validate(); err == nil {
+			t.Fatalf("analyze max_context_bytes %d passed validation", bad)
+		}
+	}
+	for _, good := range []int{0, minContextBytes, maxContextBytes} {
+		if err := (Root{Chat: ChatConfig{MaxContextBytes: good}, Analyze: AnalyzeConfig{MaxContextBytes: good}}).Validate(); err != nil {
+			t.Fatalf("max_context_bytes %d rejected: %v", good, err)
+		}
+	}
+}
+
 func TestAnalyzeModelCallsDefaultAndBounds(t *testing.T) {
 	if got := (AnalyzeConfig{}).ModelCalls(); got != DefaultAnalyzeMaxModelCalls {
 		t.Fatalf("unset = %d, want %d", got, DefaultAnalyzeMaxModelCalls)

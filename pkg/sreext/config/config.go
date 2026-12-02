@@ -54,6 +54,21 @@ const DefaultAnalyzeMaxModelCalls = 64
 // call and an unbounded cap would only end at the model's context limit.
 const maxModelCallsLimit = 1024
 
+// DefaultMaxContextBytes is the size, in bytes, above which the oldest tool
+// results of a turn or run are replaced by a short notice. Within one turn
+// every model call resends the turn's earlier tool results, and nothing else
+// bounds that. 1 MiB of tool output, mostly JSON, is roughly 350k to 500k
+// tokens, well inside a 1M-token model while leaving room for the prompt,
+// the tool definitions and the reply.
+const DefaultMaxContextBytes = 1 << 20
+
+// Bounds of max_context_bytes. Below the minimum a few tool results would
+// already be trimmed; above the maximum no current model can take the input.
+const (
+	minContextBytes = 64 << 10
+	maxContextBytes = 16 << 20
+)
+
 // maxPersonaBytes bounds the persona text, inline or from a file. The text is
 // added to the system prompt of every chat turn, so its size is paid for on
 // every request.
@@ -93,6 +108,23 @@ type AnalyzeConfig struct {
 	// MaxModelCalls caps the model calls one run may make. 0 uses
 	// DefaultAnalyzeMaxModelCalls.
 	MaxModelCalls int `mapstructure:"max_model_calls"`
+	// MaxContextBytes bounds the conversation sent to the model in one run.
+	// 0 uses DefaultMaxContextBytes.
+	MaxContextBytes int `mapstructure:"max_context_bytes"`
+}
+
+// ContextBytes returns the configured bound, or the default when it is unset.
+func (c AnalyzeConfig) ContextBytes() int { return contextBytes(c.MaxContextBytes) }
+
+func contextBytes(configured int) int {
+	if configured <= 0 {
+		return DefaultMaxContextBytes
+	}
+	return configured
+}
+
+func validContextBytes(n int) bool {
+	return n == 0 || (n >= minContextBytes && n <= maxContextBytes)
 }
 
 // ModelCalls returns the configured cap, or the default when it is unset.
@@ -108,7 +140,13 @@ type ChatConfig struct {
 	// MaxModelCalls caps the model calls one turn may make. 0 uses
 	// DefaultMaxModelCalls.
 	MaxModelCalls int `mapstructure:"max_model_calls"`
+	// MaxContextBytes bounds the conversation sent to the model in one turn.
+	// 0 uses DefaultMaxContextBytes.
+	MaxContextBytes int `mapstructure:"max_context_bytes"`
 }
+
+// ContextBytes returns the configured bound, or the default when it is unset.
+func (c ChatConfig) ContextBytes() int { return contextBytes(c.MaxContextBytes) }
 
 // ModelCalls returns the configured cap, or the default when it is unset.
 func (c ChatConfig) ModelCalls() int {
@@ -340,6 +378,12 @@ func (r Root) Validate() error {
 	}
 	if n := r.Analyze.MaxModelCalls; n < 0 || n > maxModelCallsLimit {
 		problems = append(problems, fmt.Errorf("sreext.analyze.max_model_calls %d must be between 0 and %d", n, maxModelCallsLimit))
+	}
+	if n := r.Chat.MaxContextBytes; !validContextBytes(n) {
+		problems = append(problems, fmt.Errorf("sreext.chat.max_context_bytes %d must be 0 or between %d and %d", n, minContextBytes, maxContextBytes))
+	}
+	if n := r.Analyze.MaxContextBytes; !validContextBytes(n) {
+		problems = append(problems, fmt.Errorf("sreext.analyze.max_context_bytes %d must be 0 or between %d and %d", n, minContextBytes, maxContextBytes))
 	}
 	problems = append(problems, r.Auth.withDefaults().validate()...)
 	if a := r.Argo; a.Enable {

@@ -31,8 +31,10 @@ sreext:
       비용 $5, 쉘은 $HOME, 백슬래시 \n 도 그대로.
   chat:
     maxModelCalls: 40
+    maxContextBytes: 2097152
   analyze:
     maxModelCalls: 24
+    maxContextBytes: 524288
   auth:
     enable: true
     issuerUrl: "https://sso.example.com/realms/main"

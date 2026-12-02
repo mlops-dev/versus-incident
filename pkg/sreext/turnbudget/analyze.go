@@ -21,17 +21,20 @@ func WrapAnalyzeModel(inner model.ToolCallingChatModel, limits analyze.RunLimits
 		return nil
 	}
 	return &analyzeModel{inner: inner, state: &analyzeState{
-		note:   budgetNote("This analysis", limits.MaxModelCalls),
-		budget: budget{scope: "analyze", maxCalls: limits.MaxModelCalls, modelTimeout: limits.ModelTimeout, now: time.Now},
+		note:         budgetNote("This analysis", limits.MaxModelCalls),
+		contextBytes: analyzeContextBytes,
+		budget:       budget{scope: "analyze", maxCalls: limits.MaxModelCalls, modelTimeout: limits.ModelTimeout, now: time.Now},
 	}}
 }
 
 // analyzeState is shared by the wrapper and the copies WithTools returns, so a
 // run counts every call whichever bound model makes it.
 type analyzeState struct {
-	mu     sync.Mutex
-	note   string
-	budget budget
+	mu           sync.Mutex
+	note         string
+	contextBytes int
+	budget       budget
+	trimmed      bool
 }
 
 type analyzeModel struct {
@@ -39,10 +42,29 @@ type analyzeModel struct {
 	state *analyzeState
 }
 
+// guard routes one call through the answer guard. The analyze graph binds the
+// tools to the model rather than passing them per call, so only the budget
+// takes them away.
+func (m *analyzeModel) guard() *answerGuard {
+	return &answerGuard{inner: m.inner, scope: "analyze", toolsOff: func([]model.Option) bool {
+		m.state.mu.Lock()
+		defer m.state.mu.Unlock()
+		return m.state.budget.withdrawn
+	}}
+}
+
 func (m *analyzeModel) prepare(ctx context.Context, messages []*schema.Message, opts []model.Option) ([]*schema.Message, []model.Option) {
 	m.state.mu.Lock()
 	withdraw := m.state.budget.next(ctx)
+	// The graph keeps the full conversation and passes it on every call, so
+	// the trim is applied to a copy each time.
+	trimmed, removed := trimToolResults(messages, m.state.contextBytes)
+	if removed > 0 && !m.state.trimmed {
+		m.state.trimmed = true
+		logTrim("analyze", removed, m.state.contextBytes)
+	}
 	m.state.mu.Unlock()
+	messages = trimmed
 	if withdraw {
 		opts = append(append([]model.Option(nil), opts...), model.WithTools(nil))
 	}
@@ -51,12 +73,12 @@ func (m *analyzeModel) prepare(ctx context.Context, messages []*schema.Message, 
 
 func (m *analyzeModel) Generate(ctx context.Context, messages []*schema.Message, opts ...model.Option) (*schema.Message, error) {
 	messages, opts = m.prepare(ctx, messages, opts)
-	return m.inner.Generate(ctx, messages, opts...)
+	return m.guard().Generate(ctx, messages, opts...)
 }
 
 func (m *analyzeModel) Stream(ctx context.Context, messages []*schema.Message, opts ...model.Option) (*schema.StreamReader[*schema.Message], error) {
 	messages, opts = m.prepare(ctx, messages, opts)
-	return m.inner.Stream(ctx, messages, opts...)
+	return m.guard().Stream(ctx, messages, opts...)
 }
 
 func (m *analyzeModel) WithTools(tools []*schema.ToolInfo) (model.ToolCallingChatModel, error) {

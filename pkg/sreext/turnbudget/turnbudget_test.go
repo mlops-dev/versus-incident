@@ -24,6 +24,7 @@ type eagerModel struct {
 	calls        int
 	toolsOffered []bool
 	instruction  string
+	answerNow    []bool
 }
 
 func (m *eagerModel) reply(messages []*schema.Message, opts []model.Option) *schema.Message {
@@ -35,6 +36,7 @@ func (m *eagerModel) reply(messages []*schema.Message, opts []model.Option) *sch
 	if len(messages) > 0 && messages[0].Role == schema.System {
 		m.instruction = messages[0].Content
 	}
+	m.answerNow = append(m.answerNow, strings.Contains(m.instruction, "# Answer now"))
 	if len(tools) == 0 {
 		return schema.AssistantMessage("answer from the evidence so far", nil)
 	}
@@ -123,6 +125,10 @@ func TestLastCallAnswersInsteadOfFailing(t *testing.T) {
 	}
 	if got := chatModel.toolsOffered; len(got) != 3 || !got[0] || !got[1] || got[2] {
 		t.Fatalf("tools offered per call = %v, want [true true false]", got)
+	}
+	// Only the call made without tools is told to answer now.
+	if got := chatModel.answerNow; len(got) != 3 || got[0] || got[1] || !got[2] {
+		t.Fatalf("answer-now note per call = %v, want [false false true]", got)
 	}
 }
 

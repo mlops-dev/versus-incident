@@ -29,11 +29,24 @@ func init() {
 	chatCalls, analyzeCalls := sreextconfig.DefaultMaxModelCalls, sreextconfig.DefaultAnalyzeMaxModelCalls
 	if root, err := sreextconfig.Load(); err == nil {
 		chatCalls, analyzeCalls = root.Chat.ModelCalls(), root.Analyze.ModelCalls()
+		chatContextBytes, analyzeContextBytes = root.Chat.ContextBytes(), root.Analyze.ContextBytes()
 	}
 	chat.SetMaxModelCalls(chatCalls)
 	chat.SetTurnMiddleware(New)
 	analyze.SetMaxModelCalls(analyzeCalls)
 	analyze.SetModelWrapper(WrapAnalyzeModel)
+}
+
+// The context bounds, in bytes, for chat turns and analyze runs. They are read
+// once at startup; tests set them directly.
+var (
+	chatContextBytes    = sreextconfig.DefaultMaxContextBytes
+	analyzeContextBytes = sreextconfig.DefaultMaxContextBytes
+)
+
+// logTrim reports the first trim of a turn or run.
+func logTrim(scope string, removed, limit int) {
+	log.Printf("sreext turn budget: %s conversation passed %d bytes; replaced %d earlier tool results with a notice", scope, limit, removed)
 }
 
 // budget counts the model calls of one turn or run and decides when the tools
