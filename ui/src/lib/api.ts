@@ -237,9 +237,24 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
       (body && typeof body === "object" && "error" in body
         ? String((body as { error: unknown }).error)
         : null) || `HTTP ${res.status}`;
-    throw new ApiError(res.status, msg, body);
+    const failure = new ApiError(res.status, msg, body);
+    const retryAfter = retryAfterMilliseconds(res.headers?.get("Retry-After") ?? null);
+    if (retryAfter !== undefined) failure.retryAfterMs = retryAfter;
+    throw failure;
   }
   return body as T;
+}
+
+/**
+ * A Retry-After header in milliseconds from now: either delta seconds or an
+ * HTTP date. Anything else, or a time already past, is no hint.
+ */
+export function retryAfterMilliseconds(value: string | null, now = Date.now()): number | undefined {
+  if (!value) return undefined;
+  const text = value.trim();
+  if (/^\d+$/.test(text)) return Number(text) * 1000;
+  const at = Date.parse(text);
+  return Number.isFinite(at) && at > now ? at - now : undefined;
 }
 
 // ---------- Types matching pkg/agent shapes ----------
@@ -525,11 +540,14 @@ export interface ShadowEvent {
   last_seen: string;
 }
 
+// ShadowStats mirrors the flat map the shadow log returns: per-verdict counts
+// are top-level `verdict_<name>` keys, not a nested object.
 export interface ShadowStats {
   events: number;
   total_signals: number;
-  verdicts: Record<string, number>;
-  occurrences: number;
+  total_occurrences: number;
+  verdict_spike: number;
+  verdict_unknown: number;
 }
 
 export interface ServiceInfo {
@@ -667,7 +685,7 @@ export interface DetectEvent {
   occurrence_delta?: number;
   occurrence_count?: number;
   episode_action?: "opened" | "coalesced" | "escalated" | "reopened" | "episode_error" | string;
-  notification_outcome?: "sent" | "partial" | "failed" | "suppressed" | "grouped" | "diverted" | "not_applicable" | string;
+  notification_outcome?: "sent" | "partial" | "failed" | "none" | "suppressed" | "grouped" | "diverted" | "not_applicable" | string;
   episode_error?: string;
   outcome: string; // emitted | cached | dry | quota | ai_error | send_error
   error?: string;
@@ -691,10 +709,32 @@ export interface IncidentSummary {
   origin?: string;
   service?: string;
   resolved: boolean;
+  // channels_enabled lists every channel the fan-out tried; channels_notified
+  // lists the ones that succeeded, so failed = enabled minus notified. Older
+  // servers omit channels_enabled.
+  channels_enabled?: string[];
   channels_notified?: string[];
   oncall_triggered?: boolean;
-  notify_status?: "pending" | "sent" | "failed" | string;
+  // oncall_error is the reason an attempted on-call escalation failed; empty
+  // when escalation was not attempted or succeeded.
+  oncall_error?: string;
+  // notify_status "none" means no channel was enabled, so nothing was sent.
+  notify_status?:
+    | "pending"
+    | "sent"
+    | "partial"
+    | "failed"
+    | "none"
+    | "suppressed"
+    | "grouped"
+    | "diverted"
+    | string;
+  // notify_error joins one "<channel>: <reason>" line per failed channel.
   notify_error?: string;
+  // severity is the raw alert severity the server read from the alert body
+  // (top level, then label maps, then the first alert's labels); "" when the
+  // body carries none. List rows carry it because they omit the content.
+  severity?: string;
   created_at: string;
   acked_at?: string | null;
   resolved_at?: string | null;
@@ -736,8 +776,16 @@ export interface IncidentStatusCounts {
 // IncidentCountBreakdown is the numeric counts object nested in list/search
 // responses: the back-compat top-level unresolved per-origin tally plus the
 // authoritative per-origin × per-status breakdown.
+// The server serves counts from a short-lived cache, so the object also says
+// how trustworthy its numbers are. When count_unknown is true there is no
+// count at all: the number fields are omitted or null and must not be read
+// (read them through countsUnavailable in lib/incidentCounts). stale marks a
+// count older than two minutes; counted_at is when it was taken.
 export interface IncidentCountBreakdown extends OriginCounts {
   by_status?: IncidentStatusCounts;
+  counted_at?: string;
+  count_unknown?: boolean;
+  stale?: boolean;
 }
 
 // IncidentCounts is the standalone /counts response. Its count_window is the
@@ -757,7 +805,8 @@ export interface IncidentIndex {
   incidents: IncidentSummary[];
   counts: IncidentCountBreakdown;
   count_window: CountWindow;
-  total: number;
+  // null when the server has no count (counts.count_unknown).
+  total: number | null;
   offset?: number;
   next_offset?: number | null;
   page?: number;
@@ -1455,7 +1504,37 @@ export interface SSODeployment {
 // Plain GET, no gateway secret — the endpoint exposes only the
 // non-secret org id. THROWS ApiError on a non-2xx response (notably 403 in
 // community mode), so the caller can fall back to the non-SSO path.
-export async function getSSODeployment(): Promise<SSODeployment> {
+//
+// The answer cannot change without a restart, so one request per page load is
+// enough: a licensed org and an authoritative community answer (403/404) are
+// kept; a transient failure is not, so the next caller asks again.
+let deploymentProbe: Promise<SSODeployment> | null = null;
+let communityDeploymentStatus: number | null = null;
+
+export function getSSODeployment(): Promise<SSODeployment> {
+  if (!deploymentProbe) {
+    const probe = fetchSSODeployment().catch((error: unknown) => {
+      if (isCommunityDeploymentError(error)) {
+        communityDeploymentStatus = (error as ApiError).status;
+      } else if (deploymentProbe === probe) {
+        deploymentProbe = null;
+      }
+      throw error;
+    });
+    deploymentProbe = probe;
+  }
+  return deploymentProbe;
+}
+
+// knownCommunityDeploymentStatus is the 403/404 the deployment probe already
+// answered on this page load, or null when the deployment is licensed or not
+// yet known. Callers use it to skip Enterprise-only routes the server would
+// refuse, without issuing a request of its own.
+export function knownCommunityDeploymentStatus(): number | null {
+  return communityDeploymentStatus;
+}
+
+async function fetchSSODeployment(): Promise<SSODeployment> {
   const res = await fetch(`${API_BASE}/enterprise/api/sso/deployment`);
   if (!res.ok) {
     throw new ApiError(res.status, `HTTP ${res.status}`, null);
@@ -1649,7 +1728,7 @@ export interface KubernetesClusterSummary {
   /** Same freshness envelope as every other Kubernetes view, including first-sync progress. */
   sync: KubernetesSync;
   observed_at: string;
-  error?: { code: string; message: string };
+  error?: { code: string; message: string; action?: string };
 }
 
 export interface KubernetesClusters {
@@ -2174,7 +2253,12 @@ export interface KubernetesOverview {
   metrics_fresh: boolean;
   truncated: boolean;
   omitted_categories?: string[] | null;
-  partial_failures?: { resource_id?: string; scope?: string; group_version?: string; class: string }[] | null;
+  /** Each entry names its subject (`kind`) and says what happened in a plain sentence (`message`), in a stable server order. */
+  partial_failures?: { resource_id?: string; scope?: string; group_version?: string; class: string; kind?: string; message?: string }[] | null;
+  /** False when the connector identity reads namespaced kinds only inside some namespaces. */
+  cluster_wide?: boolean;
+  /** The namespaces a namespace-only identity reads, sorted. */
+  readable_namespaces?: string[] | null;
 }
 
 export interface KubernetesResource {
@@ -2220,6 +2304,8 @@ export interface KubernetesMetricsSourceStatus {
 
 export interface KubernetesUsage {
   observed_at: string;
+  /** The Metrics API: "not_installed" (no metrics-server), "forbidden", "unavailable", "syncing" or "available". */
+  metrics?: "not_installed" | "forbidden" | "unavailable" | "syncing" | "available";
   availability: "available" | "stale" | "unavailable";
   fresh: boolean;
   pod_metrics: KubernetesMetricsSourceStatus;
@@ -2322,6 +2408,11 @@ export interface KubernetesIssue {
 export interface KubernetesHistoryCounts {
   count_capped?: boolean;
   total?: number;
+  /**
+   * The server did not count this window. Every page after the first says so
+   * and leaves its count fields out; the first page owns the window's count.
+   */
+  count_unknown?: boolean;
   /** Page size; a positive limit means `total` sizes the pager. */
   limit?: number;
 }
@@ -2342,8 +2433,14 @@ export function retainKubernetesHistoryCounts<T>(first: unknown, page: T): T {
   const incoming = page as { authority?: string; partial_failures?: Array<{ class?: string }> } | undefined;
   if (incoming?.authority === "denied" || incoming?.authority === "unknown"
     || incoming?.partial_failures?.some(failure => ["forbidden", "unauthorized", "namespace_scope", "credential_unavailable"].includes(failure.class ?? ""))) return page;
+  // Later pages answer `count_unknown` because they count nothing; whether the
+  // window's count is known is the first page's to say, so its state is
+  // carried either way.
   const fields = ["total", "counts", "totals", "crash_count", "broken", "count_capped"];
-  return { ...page, ...Object.fromEntries(fields.filter(field => field in prior).map(field => [field, prior[field]])) };
+  const carried: Record<string, unknown> = { ...page, ...Object.fromEntries(fields.filter(field => field in prior).map(field => [field, prior[field]])) };
+  if (prior.count_unknown === true) carried.count_unknown = true;
+  else delete carried.count_unknown;
+  return carried as T;
 }
 
 export interface KubernetesIssuePage extends KubernetesHistoryCounts {
@@ -2353,7 +2450,8 @@ export interface KubernetesIssuePage extends KubernetesHistoryCounts {
   /** Persisted UID identity, independent of the selected history window and its totals. */
   root_context?: { root: KubernetesObjectRef; occurrence: KubernetesIssue; retained: true };
   items: KubernetesIssue[];
-  totals: Record<string, number>;
+  /** Absent on pages after the first, which carry no counts. */
+  totals?: Record<string, number>;
   broken?: { total: number; by_severity: Record<string, number> };
   truncated: boolean;
   next?: string;
@@ -2443,6 +2541,8 @@ export interface KubernetesCaptureStatus {
 
 export interface KubernetesCrashPage extends KubernetesHistoryCounts {
   authority?: "current" | "stale" | "denied" | "unknown";
+  /** "off_namespace_access": no history is kept for a namespace-only identity, so the page is empty by design. */
+  history?: "off_namespace_access" | (string & {});
   crash_count?: number;
   items: KubernetesCrashEvent[];
   next?: string;
@@ -2461,6 +2561,8 @@ export interface KubernetesCrashPage extends KubernetesHistoryCounts {
 
 export interface KubernetesChangesPage extends KubernetesHistoryCounts {
   authority?: "current" | "stale" | "denied" | "unknown";
+  /** "off_namespace_access": no history is kept for a namespace-only identity, so the page is empty by design. */
+  history?: "off_namespace_access" | (string & {});
   items: KubernetesChange[];
   next?: string;
   truncated?: boolean;
@@ -2478,14 +2580,23 @@ export type KubernetesTimelineEntry =
 
 export interface KubernetesTimelinePage extends KubernetesHistoryCounts {
   authority?: "current" | "stale" | "denied" | "unknown";
+  /** "off_namespace_access": no history is kept for a namespace-only identity, so the page is empty by design. */
+  history?: "off_namespace_access" | (string & {});
   items: KubernetesTimelineEntry[];
   next?: string;
   sync: KubernetesSync;
   partial_failures?: Array<{ resource_id?: string; class: string }>;
   gaps: Array<{ from: string; to: string }>;
-  crash_count: number;
-  total: number;
-  counts: { change: number; crash: number; break: number };
+  /** Counts are absent on pages after the first, which carry no counts. */
+  crash_count?: number;
+  total?: number;
+  counts?: { change: number; crash: number; break: number };
+  /**
+   * The history store could not count this range, or this is a page after the
+   * first: `total`, `crash_count` and `counts` are absent or zero placeholders,
+   * not counts. The rows are still real.
+   */
+  count_unknown?: boolean;
   /** Echoed when the server filtered to breaks only. */
   breaks_only?: boolean;
   since: string;
@@ -2607,6 +2718,8 @@ export interface KubernetesFailingKind {
   /** When the failure began; the same time until the kind's state changes. */
   since?: string;
   observed_at?: string;
+  /** Set when the kind fails in this one namespace while others read fine. */
+  namespace?: string;
 }
 
 /**
@@ -2643,6 +2756,29 @@ export interface KubernetesSyncHealthReport {
    * the UI can tell a first boot from a background resync.
    */
   first_ready_at?: string;
+  /**
+   * False when the connector identity reads namespaced kinds only inside some
+   * namespaces; missing or true means cluster-wide.
+   */
+  cluster_wide?: boolean;
+  /** The namespaces a namespace-only identity reads, sorted. */
+  readable_namespaces?: string[] | null;
+  /**
+   * Kinds excluded by configuration (`connectors.kubernetes.exclude_resources`),
+   * sorted. Never part of `unreadable` or `failing`: nothing went wrong.
+   */
+  not_collected?: string[] | null;
+  /**
+   * Kinds the connector identity reads only inside some namespaces, same row
+   * shape as `unreadable`. A permission gap, never a failure.
+   */
+  namespace_scoped?: KubernetesUnreadableKind[] | null;
+  namespace_scoped_kinds?: number;
+  /**
+   * Seconds, from when this report was produced, until the first collected
+   * kind goes stale. Absent when no kind has been collected yet.
+   */
+  stale_in_s?: number;
 }
 
 /**
@@ -2674,6 +2810,8 @@ export interface KubernetesTopPage {
   items_available?: boolean;
   total: number;
   truncated: boolean;
+  /** The Metrics API: "not_installed" (no metrics-server), "forbidden", "unavailable", "syncing" or "available". */
+  metrics?: "not_installed" | "forbidden" | "unavailable" | "syncing" | "available";
   availability: "available" | "stale" | "unavailable";
   fresh: boolean;
   partial_failures?: Array<{ resource_id?: string; class: string }>;
@@ -2738,6 +2876,18 @@ export interface KubernetesHelmRelease {
   health: string;
 }
 
+export interface KubernetesHelmReleasePage extends KubernetesPageTotals {
+  items: KubernetesHelmRelease[];
+  next?: string;
+  truncated: boolean;
+  partial_failures?: Array<{ resource_id?: string; class: string }>;
+  /** "needs_secret_list" when releases could not be read at all, so an empty list is never "no releases". */
+  access?: "needs_secret_list" | (string & {});
+  /** One sentence saying why releases could not be read. */
+  access_message?: string;
+  docs_url?: string;
+}
+
 export interface KubernetesGitOpsApp {
   tool: string;
   kind: string;
@@ -2756,6 +2906,9 @@ export interface KubernetesGitOpsPage extends KubernetesPageTotals {
   items: KubernetesGitOpsApp[];
   available: boolean;
   reason?: string;
+  /** "not_readable" when the kinds are installed but this identity may not list them. */
+  access?: "not_readable" | (string & {});
+  access_message?: string;
   next?: string;
   partial_failures?: Array<{ resource_id?: string; class: string }>;
   truncated: boolean;
@@ -2765,6 +2918,9 @@ export interface KubernetesRolloutPage {
   items: KubernetesRollout[];
   available: boolean;
   reason?: string;
+  /** "not_readable" when Rollouts are installed but this identity may not list them. */
+  access?: "not_readable" | (string & {});
+  access_message?: string;
   next?: string;
   truncated: boolean;
   partial_failures?: Array<{ resource_id?: string; class: string }>;
@@ -3007,6 +3163,17 @@ export interface KubernetesBreakLogPage {
   containers?: Array<{ name: string; init?: boolean; main?: boolean }>;
 }
 
+/**
+ * The server refused a history page link because the list it pointed into
+ * was replaced. Other 400s are request faults and are never retried as page 1.
+ */
+function historyCursorExpired(error: unknown): boolean {
+  if (!(error instanceof ApiError) || error.status !== 400) return false;
+  const body = error.body !== null && typeof error.body === "object" ? error.body as Record<string, unknown> : undefined;
+  const payload = body?.error !== null && typeof body?.error === "object" ? body.error as Record<string, unknown> : body;
+  return payload?.code === "cursor_expired";
+}
+
 export function createKubernetesApi(cluster?: string) {
   const request: typeof unscopedRequest = (path, options) => unscopedRequest(kubernetesClusterPath(path, cluster), options);
   async function historyPage<T extends { items: unknown[]; next?: string; gaps?: unknown[] }>(path: string, original: URLSearchParams, signal?: AbortSignal, pageMode?: "single"): Promise<T> {
@@ -3018,13 +3185,18 @@ export function createKubernetesApi(cluster?: string) {
     const gaps: unknown[] = [];
     let firstPage: T | undefined;
     let restarted = false;
+    // A page the caller asked for by link stays the caller's to restart: the
+    // pager must learn the link expired, or it would label page 1 as a later
+    // page. Only a link this read followed past empty pages from the first
+    // page is restarted here, since the caller is on page 1 either way.
+    const fromFirstPage = !original.has("cursor");
     for (let page = 0; ; page++) {
       signal?.throwIfAborted();
       let result: T;
       try {
         result = await request<T>(`${path}?${query}`, { signal });
       } catch (error) {
-        if (!(error instanceof ApiError) || error.status !== 400 || !query.has("cursor") || restarted) throw error;
+        if (!fromFirstPage || !historyCursorExpired(error) || !query.has("cursor") || restarted) throw error;
         // File pruning expires a query position, never the retained store.
         query.delete("cursor");
         seen.clear();
@@ -3259,7 +3431,7 @@ export function createKubernetesApi(cluster?: string) {
     for (const [key, value] of Object.entries(options)) {
       if (value !== undefined && value !== "") query.set(key, String(value));
     }
-    return request<{ items: KubernetesHelmRelease[]; next?: string; truncated: boolean; partial_failures?: Array<{ resource_id?: string; class: string }> } & KubernetesPageTotals>(`/api/admin/kubernetes/releases?${query}`);
+    return request<KubernetesHelmReleasePage>(`/api/admin/kubernetes/releases?${query}`);
   },
   kubernetesRelease: (namespace: string, name: string) =>
     request<KubernetesHelmRelease>(`/api/admin/kubernetes/releases/${encodeURIComponent(namespace)}/${encodeURIComponent(name)}`),
@@ -3405,6 +3577,12 @@ export const api = {
     if (params?.type) qs.set("type", params.type);
     if (params?.confident) qs.set("confident", "true");
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    // A community binary has no baselines route; once the deployment probe
+    // has said so, answer with the same status instead of a request that 404s.
+    const community = knownCommunityDeploymentStatus();
+    if (community !== null) {
+      return Promise.reject(new ApiError(community, "Enterprise feature not available", null));
+    }
     return request<BaselinesResponse>(`/api/agent/baselines${suffix}`);
   },
 

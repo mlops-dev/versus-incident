@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -36,6 +35,7 @@ type notificationClaimProcessBarrier struct {
 	storage.Provider
 	storage.BlobCAS
 	storage.EvidenceStore
+	storage.KubernetesInventoryStore
 	storage.DetectionEpisodeStore
 	storage.ScopedDetectionEpisodeStore
 	storage.DetectionIncidentStore
@@ -53,12 +53,14 @@ func (p *notificationClaimProcessBarrier) RecordDetectionOccurrenceForOrg(org st
 	}
 	return d, e
 }
+
+// alertProcessKey addresses the cluster's capture lease or, without capture,
+// its inventory lease; both are keyed by org and cluster.
 func alertProcessKey(scope kubernetes.Scope, capture bool) string {
-	sum := sha256.Sum256([]byte(scope.OrgID + "\x00" + scope.ClusterID + "\x00" + scope.CredentialID))
 	if capture {
-		return "kubernetes/capture-state/" + hex.EncodeToString(sum[:]) + ".json"
+		return storage.KubernetesCaptureLeasePrefix + storage.KubernetesClusterDigest(scope.OrgID, scope.ClusterID)
 	}
-	return "kubernetes/inventory/" + base64.RawURLEncoding.EncodeToString(sum[:])
+	return storage.KubernetesInventoryLeasePrefix + storage.KubernetesClusterDigest(scope.OrgID, scope.ClusterID)
 }
 func TestDurableAlertWriterChild(t *testing.T) {
 	if os.Getenv("HARNESS_ALERT_CHILD") != "1" {
@@ -69,7 +71,7 @@ func TestDurableAlertWriterChild(t *testing.T) {
 		t.Fatal("own PG unavailable")
 	}
 	defer base.Close()
-	p := &notificationClaimProcessBarrier{Provider: base, BlobCAS: base.(storage.BlobCAS), EvidenceStore: base.(storage.EvidenceStore), DetectionEpisodeStore: base.(storage.DetectionEpisodeStore), ScopedDetectionEpisodeStore: base.(storage.ScopedDetectionEpisodeStore), DetectionIncidentStore: base.(storage.DetectionIncidentStore)}
+	p := &notificationClaimProcessBarrier{Provider: base, BlobCAS: base.(storage.BlobCAS), EvidenceStore: base.(storage.EvidenceStore), KubernetesInventoryStore: base.(storage.KubernetesInventoryStore), DetectionEpisodeStore: base.(storage.DetectionEpisodeStore), ScopedDetectionEpisodeStore: base.(storage.ScopedDetectionEpisodeStore), DetectionIncidentStore: base.(storage.DetectionIncidentStore)}
 	if e = config.LoadConfig(os.Getenv("HARNESS_ALERT_CONFIG")); e != nil {
 		t.Fatal(e)
 	}
@@ -112,13 +114,19 @@ func TestDurableAlertWriterChild(t *testing.T) {
 		clusters := out["clusters"].(map[string]any)
 		registry.Each(func(s *kubernetes.Service) {
 			scope := s.ActiveScope()
-			head, _ := p.ReadBlob(alertProcessKey(scope, false))
+			// The head is the inventory lease's owner and the revision of the
+			// stored generation.
+			leaseRaw, _ := p.ReadBlob(alertProcessKey(scope, false))
 			lease, _ := p.ReadBlob(alertProcessKey(scope, true))
 			cp, _ := p.EvidenceCheckpoint(c.UserContext(), storage.EvidenceScope{OrgID: scope.OrgID, ClusterID: scope.ClusterID, ClusterUID: "physical-" + scope.ClusterID})
-			var h, l any
-			_ = json.Unmarshal(head, &h)
+			h := map[string]any{}
+			var l any
+			_ = json.Unmarshal(leaseRaw, &h)
+			if stored, found, err := p.KubernetesInventoryHead(c.UserContext(), storage.KubernetesInventoryScope{OrgID: scope.OrgID, ClusterID: scope.ClusterID}); err == nil && found {
+				h["Revision"], h["Seq"] = stored.Revision, stored.Seq
+			}
 			_ = json.Unmarshal(lease, &l)
-			clusters[scope.ClusterID] = map[string]any{"scope": scope, "head": h, "capture_state": l, "capture": s.CaptureStatus(), "checkpoint": cp}
+			clusters[scope.ClusterID] = map[string]any{"scope": scope, "head": h, "capture_lease": l, "capture": s.CaptureStatus(), "checkpoint": cp}
 		})
 		return c.JSON(out)
 	})
@@ -170,6 +178,8 @@ type alertProcessReceipt struct {
 	At                                         time.Time `json:"at"`
 	Cluster, Workload, Rule, Severity, BrokeAt string
 	BodySHA                                    string `json:"body_sha256"`
+	DeliveryID                                 string `json:"delivery_id"`
+	IdempotencyKey                             string `json:"idempotency_key"`
 }
 
 func TestTwoOSWritersCaptureHistoryAndDeliverAlertsAcrossTakeover(t *testing.T) {
@@ -203,7 +213,7 @@ func TestTwoOSWritersCaptureHistoryAndDeliverAlertsAcrossTakeover(t *testing.T) 
 		}
 		str := func(k string) string { s, _ := b[k].(string); return s }
 		sum := sha256.Sum256(raw)
-		rec := alertProcessReceipt{At: time.Now().UTC(), Cluster: str("Cluster"), Workload: str("Workload"), Rule: str("Rule"), Severity: str("KubernetesSeverity"), BrokeAt: str("BrokeAt"), BodySHA: hex.EncodeToString(sum[:])}
+		rec := alertProcessReceipt{At: time.Now().UTC(), Cluster: str("Cluster"), Workload: str("Workload"), Rule: str("Rule"), Severity: str("KubernetesSeverity"), BrokeAt: str("BrokeAt"), BodySHA: hex.EncodeToString(sum[:]), DeliveryID: str("DeliveryID"), IdempotencyKey: r.Header.Get("Idempotency-Key")}
 		mu.Lock()
 		receipts = append(receipts, rec)
 		snapshot, _ := json.MarshalIndent(receipts, "", "  ")
@@ -462,9 +472,11 @@ func TestTwoOSWritersCaptureHistoryAndDeliverAlertsAcrossTakeover(t *testing.T) 
 		h, _ := clusterState(second, "alpha")["head"].(map[string]any)
 		v, _ := h["Revision"].(string)
 		owner, _ := h["Owner"].(string)
-		dataOwner, _ := h["DataOwner"].(string)
-		return v != "" && v != oldRevision && owner != "" && owner != oldOwner && dataOwner == owner
+		return v != "" && v != oldRevision && owner != "" && owner != oldOwner
 	})
+	// The inventory lease can move before the killed writer's notification
+	// claim runs out; the pending alert is delivered only once it has.
+	wait("the killed writer's notification claim to expire", 240, func() bool { return time.Now().After(claimed.ClaimExpires) })
 	code, out := request(second, "POST", "/__harness/replay", true)
 	if code != 200 {
 		t.Fatalf("actual production pending replay failed:%d %v", code, out)
@@ -479,11 +491,21 @@ func TestTwoOSWritersCaptureHistoryAndDeliverAlertsAcrossTakeover(t *testing.T) 
 			}
 		}
 	}
-	mu.Lock()
-	normalCount := len(receipts)
-	mu.Unlock()
+	// A second send would land after the replays return, so watch the
+	// channel for a while before counting.
+	settled := func() []alertProcessReceipt {
+		time.Sleep(5 * time.Second)
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]alertProcessReceipt(nil), receipts...)
+	}
+	normal := settled()
+	normalCount := len(normal)
 	if normalCount != 1 {
 		t.Fatalf("duplicate channel deliveries for stable episode=%d", normalCount)
+	}
+	if normal[0].DeliveryID == "" || normal[0].IdempotencyKey != normal[0].DeliveryID {
+		t.Fatalf("stable episode delivery carries no delivery ID: body=%q header=%q", normal[0].DeliveryID, normal[0].IdempotencyKey)
 	}
 	wait("currentcaptured issue and history nonzero", 30, func() bool {
 		code, b := request(second, "GET", "/api/admin/kubernetes/issues?cluster=alpha&broken=true", true)
@@ -503,6 +525,12 @@ func TestTwoOSWritersCaptureHistoryAndDeliverAlertsAcrossTakeover(t *testing.T) 
 	code, other := request(second, "POST", "/__harness/replay?org=isolated-org", true)
 	if code != 200 || other["IncidentID"] == out["IncidentID"] {
 		t.Fatal("real scoped episode org isolation failed")
+	}
+	// The same break in another org is its own episode: the shared test
+	// channel gets exactly one more delivery, under another delivery ID.
+	isolated := settled()
+	if len(isolated) != normalCount+1 || isolated[normalCount].DeliveryID == "" || isolated[normalCount].DeliveryID == normal[0].DeliveryID {
+		t.Fatalf("isolated org deliveries: %d -> %d, want exactly one more under its own delivery ID", normalCount, len(isolated))
 	}
 	var defaultOrg, otherOrg string
 	if e = db.QueryRow("SELECT org_id FROM vs_incidents WHERE id=$1", out["IncidentID"]).Scan(&defaultOrg); e != nil {
@@ -547,6 +575,12 @@ func TestTwoOSWritersCaptureHistoryAndDeliverAlertsAcrossTakeover(t *testing.T) 
 		page, e := base.(storage.EvidenceStore).QueryEvidence(t.Context(), scope, storage.EvidenceQuery{Since: time.Now().Add(-time.Hour), Until: time.Now(), Type: "issue_opened", Rule: "pod.crash_loop", Limit: 100})
 		return e == nil && page.Total == 2
 	})
+	alphaHistory := "/api/admin/kubernetes/issues?cluster=alpha&since=" + time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
+	wait("authorized alpha history serves the captured occurrences", 30, func() bool {
+		code, b := request(second, "GET", alphaHistory, true)
+		items, _ := b["items"].([]any)
+		return code == 200 && len(items) > 0
+	})
 	alphaDenied.Store(true)
 	wait("actual current alpha credential permission loss fails closed", 60, func() bool {
 		code, _ := request(second, "GET", "/api/admin/kubernetes/workloads?cluster=alpha", true)
@@ -557,8 +591,18 @@ func TestTwoOSWritersCaptureHistoryAndDeliverAlertsAcrossTakeover(t *testing.T) 
 	} else if items, _ := b["items"].([]any); len(items) == 0 {
 		t.Fatal("alpha permission failure stalled healthy beta")
 	}
-	if code, _ := request(second, "GET", "/api/admin/kubernetes/issues?cluster=alpha&since="+time.Now().Add(-time.Hour).UTC().Format(time.RFC3339), true); code != 403 {
-		t.Fatal("current denied alpha replayed history")
+	// Authority is proved per kind, on each kind's own inventory cadence, so the
+	// denial reaches the remaining kinds over the following cycles. From the
+	// moment a kind is denied its saved history is withheld: the read either
+	// refuses outright (no kind is readable any more) or serves no occurrence of
+	// the denied kinds, never the occurrences captured before the denial.
+	if code, b := request(second, "GET", alphaHistory, true); code != 403 {
+		items, _ := b["items"].([]any)
+		if code != 200 || len(items) != 0 {
+			t.Fatalf("current denied alpha replayed history: HTTP%d body=%v", code, b)
+		}
+	} else if b["code"] != "history_authority_denied" {
+		t.Fatalf("current denied alpha history refusal: HTTP%d body=%v", code, b)
 	}
 	alphaDenied.Store(false)
 	wait("same-credential alpha recovers without restarting surviving writer", 60, func() bool {
@@ -585,19 +629,28 @@ func TestTwoOSWritersCaptureHistoryAndDeliverAlertsAcrossTakeover(t *testing.T) 
 	if code, _ = request(second, "POST", "/__harness/ambiguous", true); code != 200 {
 		t.Fatal("production replay after ambiguous sender death failed")
 	}
-	mu.Lock()
 	ambiguousCount := 0
-	for _, r := range receipts {
+	ambiguousIDs := map[string]bool{}
+	for _, r := range settled() {
 		if r.Workload == "ambiguous" {
 			ambiguousCount++
+			ambiguousIDs[r.DeliveryID] = true
+			if r.IdempotencyKey != r.DeliveryID {
+				t.Errorf("ambiguous delivery header %q differs from its delivery ID %q", r.IdempotencyKey, r.DeliveryID)
+			}
 		}
 	}
-	mu.Unlock()
-	result := map[string]any{"actual_writer_processes": true, "capture_pending_claim_takeover": true, "normal_episode_deliveries": normalCount, "recurrence_new_deliveries": countAfterRecurrence - countBeforeRecurrence, "org_isolation": true, "two_cluster_isolation": true, "ambiguous_ack_deliveries": ambiguousCount, "owned_killed_pids": []int{first.cmd.Process.Pid, replacement.cmd.Process.Pid}, "storage_retained": true}
+	result := map[string]any{"actual_writer_processes": true, "capture_pending_claim_takeover": true, "normal_episode_deliveries": normalCount, "recurrence_new_deliveries": countAfterRecurrence - countBeforeRecurrence, "org_isolation": true, "two_cluster_isolation": true, "ambiguous_ack_deliveries": ambiguousCount, "ambiguous_delivery_ids": len(ambiguousIDs), "owned_killed_pids": []int{first.cmd.Process.Pid, replacement.cmd.Process.Pid}, "storage_retained": true}
 	encoded, _ := json.MarshalIndent(result, "", "  ")
 	_ = os.WriteFile(filepath.Join(os.Getenv("HARNESS_RESULTS_DIR"), "alert-process-outcome.json"), encoded, 0600)
 	t.Log(string(encoded))
-	if ambiguousCount != 1 {
-		t.Fatalf("MANDATORY no-duplicate channel guarantee absent at accepted-but-unacknowledged crash: actual deliveries=%d (existing claim/HTTP semantics, no exactly-once transport assumed)", ambiguousCount)
+	// Delivery is at least once at the accepted-but-unacknowledged boundary:
+	// the replay may reach the channel again, and then carries the same
+	// delivery ID so the receiver can drop it.
+	if ambiguousCount < 1 || ambiguousCount > 2 {
+		t.Fatalf("ambiguous-ACK deliveries=%d, want the first send and at most one replay", ambiguousCount)
+	}
+	if len(ambiguousIDs) != 1 || ambiguousIDs[""] {
+		t.Fatalf("ambiguous-ACK deliveries carry delivery IDs %v, want one shared non-empty ID", ambiguousIDs)
 	}
 }

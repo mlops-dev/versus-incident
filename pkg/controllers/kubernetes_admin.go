@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"strconv"
 	"strings"
 	"time"
@@ -15,6 +14,7 @@ import (
 	"github.com/VersusControl/versus-incident/pkg/kubernetes"
 	kuberneteschanges "github.com/VersusControl/versus-incident/pkg/kubernetes/changes"
 	kubernetesindex "github.com/VersusControl/versus-incident/pkg/kubernetes/index"
+	"github.com/VersusControl/versus-incident/pkg/logging"
 	"github.com/VersusControl/versus-incident/pkg/middleware"
 
 	"github.com/gofiber/fiber/v2"
@@ -128,7 +128,9 @@ func (controller *KubernetesAdminController) requireClusterView(ctx *fiber.Ctx, 
 		service, err = controller.resolve(middleware.OrgFromContext(ctx), clusterID)
 	}
 	if err != nil {
-		credentialFault := errors.Is(err, kubernetes.ErrCredentialUnavailable) || errors.Is(err, kubernetes.ErrUnauthorized)
+		// A connector that is reconnecting, or whose rebuild waits on the
+		// history store, still has local state to report from.
+		credentialFault := errors.Is(err, kubernetes.ErrCredentialUnavailable) || errors.Is(err, kubernetes.ErrUnauthorized) || kubernetes.ConnectorRecovering(err)
 		if !reportable || !credentialFault {
 			return writeKubernetes(ctx, nil, connectorResolutionError(err))
 		}
@@ -172,7 +174,7 @@ func (controller *KubernetesAdminController) requirePermission(ctx *fiber.Ctx) e
 }
 
 func persistedHistoryRequest(ctx *fiber.Ctx) bool {
-	path := ctx.Path()
+	path := routingPath(ctx)
 	return strings.HasSuffix(path, "/timeline") || strings.HasSuffix(path, "/changes") ||
 		strings.HasSuffix(path, "/crashes") || strings.HasSuffix(path, "/commits/stream") ||
 		strings.HasSuffix(path, "/break-logs") || strings.HasSuffix(path, "/issues") &&
@@ -209,6 +211,7 @@ func (controller *KubernetesAdminController) commitStream(ctx *fiber.Ctx) error 
 			return writer.Flush() == nil
 		}
 		last := initial
+		pacer := &kubernetes.StreamSyncPacer{}
 		if !write("committed", initial, initial.Revision) {
 			return
 		}
@@ -229,12 +232,13 @@ func (controller *KubernetesAdminController) commitStream(ctx *fiber.Ctx) error 
 				}
 				last = current
 			}
-			age := max(0, time.Since(current.At).Seconds())
-			state, reason := "ready", ""
-			if age > 120 {
-				state, reason = "refreshing", "collection_stale"
+			syncCtx, cancelSync := context.WithTimeout(streamContext, 2*time.Second)
+			event, send := service.NextStreamSync(syncCtx, current, pacer)
+			cancelSync()
+			if !send {
+				return true
 			}
-			return write("sync", fiber.Map{"state": state, "age": age, "reason": reason, "cluster_id": current.ClusterID}, current.Revision)
+			return write("sync", event, current.Revision)
 		}
 		for {
 			select {
@@ -282,6 +286,12 @@ func connectorResolutionError(err error) error {
 	if !errors.Is(err, kubernetes.ErrCredentialUnavailable) && !errors.Is(err, kubernetes.ErrUnauthorized) {
 		return err
 	}
+	if kubernetes.IsCredentialHostFailure(err) {
+		// The credential can be valid while its renewal's proof host or the
+		// cloud token host does not answer: that failure keeps its own code
+		// and remedy.
+		return err
+	}
 	// The cause stays attached for classification and logging; the answer a client
 	// gets is rendered from the closed vocabulary, never from this text.
 	return fmt.Errorf("%w: %w", kubernetes.ErrConnectorCredentialUnresolved, err)
@@ -306,7 +316,7 @@ func callerCanViewInfrastructure(ctx *fiber.Ctx) bool {
 // refuseCallerInfrastructureView is the one refusal every gated route gives a
 // caller without the permission: it names the permission, not the deployment.
 func refuseCallerInfrastructureView(ctx *fiber.Ctx) error {
-	return ctx.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "infrastructure:view permission is required"})
+	return refusePermission(ctx, core.PermissionInfrastructureView)
 }
 
 func (controller *KubernetesAdminController) clusters(ctx *fiber.Ctx) error {
@@ -736,7 +746,9 @@ func writeKubernetes(ctx *fiber.Ctx, value any, err error) error {
 		clusterID = service.Scope().ClusterID
 	}
 	detail := kubernetes.DiagnoseClusterError(err, multiple, clusterID)
-	log.Printf("kubernetes admin failure: code=%s retryable=%t", detail.Code, detail.Retryable)
+	// Per request, so debug: a failure the operator must act on is logged once
+	// by the component that detected it, not again for every request.
+	logging.Debugf("kubernetes admin failure: code=%s retryable=%t", detail.Code, detail.Retryable)
 	// A connector fault can still have a report to give. The cluster's durable
 	// first ready moment is local state, so it survives the credential that wrote
 	// it, and a surface needs it exactly when every cluster read is failing. The
@@ -794,8 +806,14 @@ func writeKubernetes(ctx *fiber.Ctx, value any, err error) error {
 		status = fiber.StatusGatewayTimeout
 	}
 	switch detail.Code {
-	case "history_store_timeout", "history_store_unavailable", "history_not_established", "history_upgrading":
+	case "history_store_timeout", "history_store_unavailable", "server_timeout":
 		status = fiber.StatusServiceUnavailable
+		ctx.Set(fiber.HeaderRetryAfter, "5")
+	case "history_not_established", "history_upgrading":
+		status = fiber.StatusServiceUnavailable
+	case "connector_reconnecting":
+		status = fiber.StatusServiceUnavailable
+		ctx.Set(fiber.HeaderRetryAfter, "5")
 	case "history_authority_denied", "authority_mismatch":
 		status = fiber.StatusForbidden
 	}

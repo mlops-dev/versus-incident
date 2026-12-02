@@ -26,6 +26,15 @@ type memoryProvider struct {
 	episodes          map[string]*memoryDetectionEpisode
 	activeEpisodes    map[string]string
 	maxClosedEpisodes int
+	// inventories holds each cluster's Kubernetes inventory. It is guarded
+	// by mu, the lock the inventory lease blob is written under.
+	inventories map[KubernetesInventoryScope]*kubernetesInventoryImage
+	// breakLogs holds each cluster's Kubernetes break logs. It is guarded by
+	// mu, the lock the capture lease blob is written under.
+	breakLogs map[KubernetesBreakLogScope]*kubernetesBreakLogImage
+	// kubernetesPruneClock is the time a removed-cluster prune judges
+	// against; nil means the wall clock.
+	kubernetesPruneClock func() time.Time
 }
 
 type memoryDetectionEpisode struct {
@@ -47,6 +56,8 @@ type memoryDetectionEpisode struct {
 	PendingExpiresAt        time.Time
 	LastCompletedToken      string
 	LastNotificationOutcome string
+	// HandledNotifications counts the notifications that came to an end.
+	HandledNotifications int64 `json:",omitempty"`
 }
 
 // NewMemory returns a Provider that keeps all state in memory. Intended
@@ -59,6 +70,16 @@ func NewMemory() Provider {
 		activeEpisodes:    make(map[string]string),
 		maxClosedEpisodes: MaxClosedDetectionEpisodesDefault,
 	}
+}
+
+// NewMemoryWithKubernetesPruneClock returns a memory Provider whose
+// removed-cluster prune judges how long a cluster has been idle against
+// clock instead of the wall clock, so a test can make stored state old
+// without waiting.
+func NewMemoryWithKubernetesPruneClock(clock func() time.Time) Provider {
+	provider := NewMemory().(*memoryProvider)
+	provider.kubernetesPruneClock = clock
+	return provider
 }
 
 func (m *memoryProvider) RecordDetectionOccurrence(occurrence DetectionOccurrence) (DetectionEpisodeDecision, error) {
@@ -211,6 +232,9 @@ func (m *memoryProvider) claimDetectionNotification(episode *memoryDetectionEpis
 	if owner == "" {
 		owner = uuid.NewString()
 	}
+	if supersededBySeverity(episode.PendingSeverity, episode.HighestObservedSeverity) {
+		episode.HandledNotifications = nextNotificationSequence(episode.HandledNotifications, episode.HighestHandledSeverity)
+	}
 	episode.PendingKind = kind
 	episode.PendingSeverity = episode.HighestObservedSeverity
 	episode.PendingToken = uuid.NewString()
@@ -221,6 +245,7 @@ func (m *memoryProvider) claimDetectionNotification(episode *memoryDetectionEpis
 	decision.NotificationKind = kind
 	decision.ClaimToken = episode.PendingToken
 	decision.ClaimExpiresAt = episode.PendingExpiresAt
+	decision.NotificationSequence = nextNotificationSequence(episode.HandledNotifications, episode.HighestHandledSeverity)
 	return decision
 }
 
@@ -273,6 +298,7 @@ func (m *memoryProvider) CompleteDetectionNotification(completion DetectionNotif
 		return ErrDetectionClaimLost
 	}
 	if detectionNotificationTerminal(completion.Outcome) {
+		episode.HandledNotifications = nextNotificationSequence(episode.HandledNotifications, episode.HighestHandledSeverity)
 		episode.HighestHandledSeverity = episode.PendingSeverity
 		if detectionNotificationDelivered(completion.Outcome) {
 			episode.HighestNotifiedSeverity = episode.PendingSeverity
@@ -281,7 +307,11 @@ func (m *memoryProvider) CompleteDetectionNotification(completion DetectionNotif
 	episode.LastCompletedToken = completion.ClaimToken
 	episode.LastNotificationOutcome = completion.Outcome
 	episode.PendingKind = ""
-	episode.PendingSeverity = ""
+	if detectionNotificationTerminal(completion.Outcome) {
+		// An unfinished notification keeps the severity it was attempted
+		// with, so a retry at a higher severity is numbered anew.
+		episode.PendingSeverity = ""
+	}
 	episode.PendingToken = ""
 	episode.PendingOwner = ""
 	episode.PendingExpiresAt = time.Time{}

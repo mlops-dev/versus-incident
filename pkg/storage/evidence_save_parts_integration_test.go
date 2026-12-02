@@ -142,9 +142,10 @@ func TestPostgresLargeCaptureSavesInBoundedParts(t *testing.T) {
 	worstJournalConsistent(t, p, scope)
 }
 
-// Every part is bounded by records and by payload bytes, the final one too:
-// lifecycle records derived from issues are saved in parts like any other
-// record, and heavy payloads end a part early.
+// Every part is bounded by records and by payload bytes and holds only the
+// producer's records; heavy payloads end a part early. The issue records a
+// save derives are named after the capture, so only the final transaction
+// that commits it writes them, never more than the batch's change limit.
 func TestPostgresEveryPartIsBoundedByRecordsAndBytes(t *testing.T) {
 	p := worstCaseProvider(t, worstCaseDatabase(t), PostgresOptions{})
 	p.evidenceSaveChunk = 100
@@ -152,7 +153,12 @@ func TestPostgresEveryPartIsBoundedByRecordsAndBytes(t *testing.T) {
 
 	t.Run("issues", func(t *testing.T) {
 		scope := EvidenceScope{OrgID: "default", ClusterID: "parts-issues", ClusterUID: "physical"}
-		batch := savePartsBatch(t, p, scope, "issues", at, 50)
+		// The producer's own records do not fit one part, so they are
+		// written in parts; the issue records the save derives go to the
+		// final transaction.
+		const producer, limit = 150, 120
+		batch := savePartsBatch(t, p, scope, "issues", at, producer)
+		batch.ChangeLimit = limit
 		for i := 0; i < 300; i++ {
 			raw, _ := json.Marshal(map[string]any{"rule": "pod.crash_loop", "severity": "warning", "index": i})
 			batch.Issues = append(batch.Issues, EvidenceIssue{Key: fmt.Sprintf("issue-%03d", i), Namespace: "shop", Kind: "Pod", UID: fmt.Sprintf("pod-%03d", i), Rule: "pod.crash_loop", AuthorizationKind: "Pod", LastSeen: at, Payload: raw})
@@ -167,16 +173,54 @@ func TestPostgresEveryPartIsBoundedByRecordsAndBytes(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Logf("transaction sizes %v", log.sizes)
-		if len(log.sizes) < 4 || log.sizes[len(log.sizes)-1] != 0 {
-			t.Fatalf("transaction sizes %v: want the issue lifecycle records saved in parts and a final transaction without journal records", log.sizes)
+		if len(log.sizes) < 2 {
+			t.Fatalf("transaction sizes %v: want parts and a final transaction", log.sizes)
 		}
-		for _, size := range log.sizes {
+		parts, final := log.sizes[:len(log.sizes)-1], log.sizes[len(log.sizes)-1]
+		inParts := 0
+		for _, size := range parts {
 			if size > 100 {
 				t.Fatalf("transaction sizes %v: a part exceeded the chunk", log.sizes)
 			}
+			inParts += size
+		}
+		if inParts != producer {
+			t.Fatalf("transaction sizes %v: the parts wrote %d records, want only the producer's %d", log.sizes, inParts, producer)
+		}
+		if final != limit {
+			t.Fatalf("transaction sizes %v: the final wrote %d issue records, want the change limit %d of the 300 openings", log.sizes, final, limit)
 		}
 		if latest, _ := p.EvidenceCheckpoint(t.Context(), scope); latest.ID != batch.ID {
 			t.Fatalf("checkpoint %q after the save", latest.ID)
+		}
+		if counts := worstCounts(t, p, scope); counts.rows != producer+limit {
+			t.Fatalf("journal after the save: %+v, want the %d producer records and %d openings", counts, producer, limit)
+		}
+		worstJournalConsistent(t, p, scope)
+	})
+
+	t.Run("derived records alone", func(t *testing.T) {
+		// The producer's own records fit one part: the capture is saved in
+		// one transaction however many issue records it derives.
+		scope := EvidenceScope{OrgID: "default", ClusterID: "parts-derived", ClusterUID: "physical"}
+		const producer, limit = 50, 120
+		batch := savePartsBatch(t, p, scope, "derived", at, producer)
+		batch.ChangeLimit = limit
+		for i := 0; i < 300; i++ {
+			raw, _ := json.Marshal(map[string]any{"rule": "pod.crash_loop", "severity": "warning", "index": i})
+			batch.Issues = append(batch.Issues, EvidenceIssue{Key: fmt.Sprintf("issue-%03d", i), Namespace: "shop", Kind: "Pod", UID: fmt.Sprintf("pod-%03d", i), Rule: "pod.crash_loop", AuthorizationKind: "Pod", LastSeen: at, Payload: raw})
+		}
+		log := &savePartsLog{}
+		p.evidenceChunkFault = func(ctx context.Context, tx *sql.Tx, part, size int) error {
+			log.add(size)
+			return nil
+		}
+		defer func() { p.evidenceChunkFault = nil }()
+		if err := p.CommitEvidence(t.Context(), scope, batch); err != nil {
+			t.Fatal(err)
+		}
+		if fmt.Sprint(log.sizes) != fmt.Sprint([]int{producer + limit}) {
+			t.Fatalf("transaction sizes %v, want one transaction of the %d producer records and %d openings", log.sizes, producer, limit)
 		}
 		worstJournalConsistent(t, p, scope)
 	})
@@ -210,9 +254,11 @@ func TestPostgresEveryPartIsBoundedByRecordsAndBytes(t *testing.T) {
 }
 
 // A capture that fits one transaction and times out there, by a real server
-// statement timeout, is saved again in parts of half the size; parts after it
-// stay small, and every row lands once.
-func TestPostgresTimedOutSingleTransactionSaveIsSplit(t *testing.T) {
+// statement timeout, saves its journal records in parts of half the size and
+// answers the timeout without running its final transaction again, so the
+// caller backs off. The next attempt's final transaction adopts the parts,
+// and every row lands once.
+func TestPostgresTimedOutSingleTransactionSaveKeepsItsPartsAndAnswersTheTimeout(t *testing.T) {
 	p := worstCaseProvider(t, worstCaseDatabase(t), PostgresOptions{})
 	scope := EvidenceScope{OrgID: "default", ClusterID: "single-timeout", ClusterUID: "physical"}
 	at := time.Now().UTC().Add(-time.Hour).Truncate(time.Microsecond)
@@ -229,19 +275,29 @@ func TestPostgresTimedOutSingleTransactionSaveIsSplit(t *testing.T) {
 		}
 		return nil
 	}
-	if err := p.CommitEvidence(t.Context(), scope, batch); err != nil {
-		t.Fatal(err)
-	}
+	err := p.CommitEvidence(t.Context(), scope, batch)
 	var pgErr *pgconn.PgError
 	if !errors.As(answer, &pgErr) || pgErr.Code != "57014" {
 		t.Fatalf("the injected timeout answered %v, want SQLSTATE 57014", answer)
 	}
+	if !evidenceSaveTimedOut(err) {
+		t.Fatalf("the save answered %v, want the final transaction's timeout", err)
+	}
+	if !errors.Is(err, ErrEvidenceSavedInParts) {
+		t.Fatalf("the save answered %v, want it marked as saved in parts for the next capture to adopt", err)
+	}
 	t.Logf("transaction sizes %v", log.sizes)
-	if len(log.sizes) < 3 || log.sizes[0] != 400 || log.sizes[1] != defaultEvidenceSaveChunk/2 || log.sizes[len(log.sizes)-1] != 0 {
-		t.Fatalf("transaction sizes %v: the timed-out transaction was not saved again in parts of half the size", log.sizes)
+	if len(log.sizes) != 3 || log.sizes[0] != 400 || log.sizes[1] != defaultEvidenceSaveChunk/2 || log.sizes[2] != 400-defaultEvidenceSaveChunk/2 {
+		t.Fatalf("transaction sizes %v: want the timed-out final, then the journal in parts of half the save chunk, and no second final", log.sizes)
 	}
 	if counts := worstCounts(t, p, scope); counts.rows != 400 || counts.distinct != 400 {
-		t.Fatalf("journal after the split save: %+v", counts)
+		t.Fatalf("journal after the timed-out save: %+v", counts)
+	}
+	if err = p.CommitEvidence(t.Context(), scope, batch); err != nil {
+		t.Fatal(err)
+	}
+	if counts := worstCounts(t, p, scope); counts.rows != 400 || counts.distinct != 400 {
+		t.Fatalf("journal after the next attempt: %+v", counts)
 	}
 	worstJournalConsistent(t, p, scope)
 }
@@ -345,8 +401,8 @@ func TestPostgresTimedOutSavePartResumesWithoutDuplicates(t *testing.T) {
 			}
 			return nil
 		}
-		if err := p.CommitEvidence(t.Context(), scope, batch); !errors.Is(err, broken) {
-			t.Fatalf("a failed final transaction answered %v", err)
+		if err := p.CommitEvidence(t.Context(), scope, batch); !errors.Is(err, broken) || !errors.Is(err, ErrEvidenceSavedInParts) {
+			t.Fatalf("a failed final transaction after every part was saved answered %v, want its failure marked as saved in parts", err)
 		}
 		if visible := savePartsVisible(t, p, scope, at); visible != 0 {
 			t.Fatalf("readers saw %d rows before the checkpoint landed", visible)
@@ -381,8 +437,8 @@ func TestPostgresTimedOutSavePartResumesWithoutDuplicates(t *testing.T) {
 			return nil
 		}
 		defer func() { p.evidenceChunkFault = nil }()
-		if err := p.CommitEvidence(ctx, scope, batch); err == nil {
-			t.Fatal("a save past its deadline reported success")
+		if err := p.CommitEvidence(ctx, scope, batch); err == nil || errors.Is(err, ErrEvidenceSavedInParts) {
+			t.Fatalf("a save that stopped before its last part answered %v, want a failure not marked as saved in parts", err)
 		}
 		if len(log.sizes) != 2 {
 			t.Fatalf("transaction sizes %v: a save past its deadline kept retrying smaller", log.sizes)
@@ -478,4 +534,156 @@ func TestPostgresLeaseTakeoverBetweenSavePartsFencesTheOldOwner(t *testing.T) {
 	if latest, _ := old.EvidenceCheckpoint(t.Context(), scope); latest.ID != "successor" {
 		t.Fatalf("checkpoint moved back to %q", latest.ID)
 	}
+}
+
+// savePartsHistory reads a scope's whole change history page by page, as an
+// unfiltered list does. It answers the first page's total and every item, by
+// ID, with its stored value.
+func savePartsHistory(t *testing.T, store EvidenceStore, scope EvidenceScope, since time.Time) (int, map[string]string) {
+	t.Helper()
+	query := EvidenceQuery{Type: "change", Since: since, Until: time.Now().UTC(), Limit: 500}
+	total, items := -1, map[string]string{}
+	for {
+		page, err := store.QueryEvidence(t.Context(), scope, query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if total < 0 {
+			total = page.Total
+		}
+		for _, item := range page.Items {
+			var payload struct{ Value string }
+			if err = json.Unmarshal(item.Payload, &payload); err != nil {
+				t.Fatal(err)
+			}
+			if _, seen := items[item.ID]; seen {
+				t.Fatalf("change %s listed twice", item.ID)
+			}
+			items[item.ID] = payload.Value
+		}
+		if page.Next == "" {
+			return total, items
+		}
+		query.Cursor = page.Next
+	}
+}
+
+// A save abandoned after some of its parts leaves their journal rows and its
+// in-progress marker behind. Until the next save lands, readers see none of
+// those rows, and the unfiltered total is counted from what they do see, not
+// from the scope's counters, which the parts already moved. The next save
+// adopts the parts: its checkpoint covers them, so they read as history, each
+// once, beside the new capture, and the exact total from the counters matches
+// what a reader lists.
+func TestPostgresNextSaveAdoptsTheRowsOfAnAbandonedSave(t *testing.T) {
+	p := worstCaseProvider(t, worstCaseDatabase(t), PostgresOptions{EvidenceRetention: "0"})
+	p.evidenceSaveChunk = 100
+	scope := EvidenceScope{OrgID: "default", ClusterID: "save-adopted", ClusterUID: "physical"}
+	key, err := evidenceScopeKey(scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origin := time.Now().UTC().Add(-time.Hour).Truncate(time.Microsecond)
+	since := origin.Add(-time.Hour)
+
+	// The cluster's first capture: 50 changes, saved in one transaction.
+	steady := savePartsBatch(t, p, scope, "steady", origin, 50)
+	if err = p.CommitEvidence(t.Context(), scope, steady); err != nil {
+		t.Fatal(err)
+	}
+
+	// The next capture carries new versions of those 50 changes and 950 new
+	// ones. It is abandoned when its fourth part is rejected.
+	at := origin.Add(time.Minute)
+	abandoned := savePartsBatch(t, p, scope, "abandoned", at, 1000)
+	for i := range steady.Records {
+		abandoned.Records[i] = worstChange(steady.Records[i].ID, "revised", at, at, 0)
+	}
+	rejected := errors.New("part rejected")
+	p.evidenceChunkFault = func(ctx context.Context, tx *sql.Tx, part, size int) error {
+		if part == 4 {
+			return rejected
+		}
+		return nil
+	}
+	if err = p.CommitEvidence(t.Context(), scope, abandoned); !errors.Is(err, rejected) {
+		t.Fatalf("the abandoned save answered %v", err)
+	}
+	if errors.Is(err, ErrEvidenceSavedInParts) {
+		t.Fatalf("a save abandoned before its last part answered %v, marked as fully saved in parts", err)
+	}
+	p.evidenceChunkFault = nil
+	var orphans int
+	var orphanHigh int64
+	if err = p.db.QueryRow(`SELECT COUNT(*),COALESCE(MAX(e.sequence),0) FROM kubernetes_evidence_events e JOIN kubernetes_evidence_scopes s ON s.scope_key=e.scope_key WHERE e.scope_key=$1 AND e.sequence>s.high_sequence`, key).Scan(&orphans, &orphanHigh); err != nil {
+		t.Fatal(err)
+	}
+	if orphans != 300 {
+		t.Fatalf("the abandoned save left %d rows past the checkpoint, want its three parts of 100", orphans)
+	}
+	checkpoint, err := p.EvidenceCheckpoint(t.Context(), scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if checkpoint.ID != steady.ID || checkpoint.Saving != abandoned.ID || checkpoint.SavingHigh != uint64(orphanHigh) {
+		t.Fatalf("checkpoint after the abandoned save: id %q saving %q up to %d, want %q saving %q up to %d", checkpoint.ID, checkpoint.Saving, checkpoint.SavingHigh, steady.ID, abandoned.ID, orphanHigh)
+	}
+	var counted int
+	if err = p.db.QueryRow(`SELECT COALESCE(SUM(value::bigint),0) FROM kubernetes_evidence_scopes s,jsonb_each_text(s.event_counts) WHERE s.scope_key=$1`, key).Scan(&counted); err != nil {
+		t.Fatal(err)
+	}
+	total, items := savePartsHistory(t, p, scope, since)
+	if total != len(steady.Records) || len(items) != len(steady.Records) {
+		t.Fatalf("readers see %d changes with a total of %d while the save is abandoned, want the first capture's %d", len(items), total, len(steady.Records))
+	}
+	for id, value := range items {
+		if value != "created" {
+			t.Fatalf("change %s reads %q before the next save, want the first capture's version", id, value)
+		}
+	}
+	if counted <= total {
+		t.Fatalf("the scope's counters hold %d changes, want more than the %d readers see: the parts moved them", counted, total)
+	}
+
+	// The next capture brings 200 other changes and does not re-offer the
+	// abandoned ones.
+	pinned := checkpoint.HighSequence
+	next := savePartsBatch(t, p, scope, "next", at.Add(time.Minute), 200)
+	if err = p.CommitEvidence(t.Context(), scope, next); err != nil {
+		t.Fatal(err)
+	}
+	checkpoint, err = p.EvidenceCheckpoint(t.Context(), scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if checkpoint.ID != next.ID || checkpoint.Saving != "" || checkpoint.SavingHigh != 0 || checkpoint.HighSequence < uint64(orphanHigh) {
+		t.Fatalf("checkpoint after the next save: id %q saving %q up to %d, pinned to %d; want %q pinned past %d", checkpoint.ID, checkpoint.Saving, checkpoint.SavingHigh, checkpoint.HighSequence, next.ID, orphanHigh)
+	}
+	revised, adoptedNew := 0, 0
+	if err = p.db.QueryRow(`SELECT COUNT(*) FILTER (WHERE payload->>'value'='revised'),COUNT(*) FILTER (WHERE payload->>'value'='created') FROM kubernetes_evidence_events WHERE scope_key=$1 AND sequence>$2 AND sequence<=$3`, key, int64(pinned), orphanHigh).Scan(&revised, &adoptedNew); err != nil {
+		t.Fatal(err)
+	}
+	if revised+adoptedNew != orphans {
+		t.Fatalf("the abandoned parts hold %d revised and %d new changes, want %d rows", revised, adoptedNew, orphans)
+	}
+	total, items = savePartsHistory(t, p, scope, since)
+	want := len(steady.Records) + adoptedNew + len(next.Records)
+	if len(items) != want || total != want {
+		t.Fatalf("after the next save readers list %d changes with an exact total of %d, want %d: %d first, %d adopted new, %d next", len(items), total, want, len(steady.Records), adoptedNew, len(next.Records))
+	}
+	versions := 0
+	for _, record := range steady.Records {
+		if items[record.ID] == "revised" {
+			versions++
+		}
+	}
+	if versions != revised {
+		t.Fatalf("%d of the first capture's changes read the abandoned save's version, want the %d it wrote", versions, revised)
+	}
+	for _, record := range next.Records {
+		if _, ok := items[record.ID]; !ok {
+			t.Fatalf("the next capture's change %s is missing", record.ID)
+		}
+	}
+	worstJournalConsistent(t, p, scope)
 }

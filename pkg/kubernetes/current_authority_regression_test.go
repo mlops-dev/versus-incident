@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -78,7 +79,7 @@ func TestPublishedInventoryReportsCurrentAuthorityLossWithoutDiscardingLastGood(
 			registry := NewServiceRegistry(service)
 			defer registry.Close()
 			registry.StartCapture(t.Context())
-			waitUntil(t, 8*time.Second, "complete initial publication", func() bool {
+			eventually(t, "complete initial publication", func() bool {
 				report, err := service.SyncHealth(t.Context())
 				return err == nil && report.State == "ready" && report.PendingKinds == 0 && !report.FirstReadyAt.IsZero()
 			})
@@ -160,7 +161,7 @@ func TestPublishedInventoryReportsCurrentAuthorityLossWithoutDiscardingLastGood(
 				t.Fatal(err)
 			}
 			close(firstGate)
-			waitUntil(t, 8*time.Second, "failed attempt or its candidate publication", func() bool {
+			eventually(t, "failed attempt or its candidate publication", func() bool {
 				cache.mu.RLock()
 				defer cache.mu.RUnlock()
 				return cache.failed || cache.generation.Revision != record.Revision
@@ -220,7 +221,7 @@ func TestPublishedInventoryReportsCurrentAuthorityLossWithoutDiscardingLastGood(
 			mode.Store(0)
 			close(secondGate)
 			forceCycle(short)
-			waitUntil(t, 8*time.Second, "current authorized recovery publication", func() bool {
+			eventually(t, "current authorized recovery publication", func() bool {
 				report, err := service.SyncHealth(t.Context())
 				if err != nil || report.State != "ready" || report.FailingKinds != 0 {
 					return false
@@ -247,9 +248,15 @@ func TestPublishedInventoryReportsCurrentAuthorityLossWithoutDiscardingLastGood(
 			}
 			mode.Store(2)
 			forceCycle(map[string]bool{"Secret": true})
-			waitUntil(t, 8*time.Second, "published isolated Secret capability gap", func() bool {
+			// Readers see the new denial while its proof runs, before the
+			// collection that carries it is published, so wait for both.
+			eventually(t, "published isolated Secret capability gap", func() bool {
 				report, err := service.SyncHealth(t.Context())
-				return err == nil && report.Kinds["Secret"].Error == "forbidden"
+				if err != nil || report.Kinds["Secret"].Error != "forbidden" {
+					return false
+				}
+				_, published, err := readInventoryGeneration(provider, originalScope, "")
+				return err == nil && published.Revision != priorSecret.Revision
 			})
 			limited, err := service.SyncHealth(t.Context())
 			if err != nil || limited.State != "ready" || limited.FailingKinds != 0 || limited.UnreadableKinds != 1 || limited.Kinds["Secret"].CycleFailure {
@@ -314,7 +321,7 @@ func TestQualifiedMetadataNullFallbackPublishesCurrentAuthorityToPublicViews(t *
 	registry := NewServiceRegistry(service)
 	defer registry.Close()
 	registry.StartCapture(t.Context())
-	waitUntil(t, 10*time.Second, "initial publication before material denial", func() bool {
+	eventually(t, "initial publication before material denial", func() bool {
 		report, err := service.SyncHealth(t.Context())
 		return err == nil && report.State == "ready" && report.PendingKinds == 0 && !report.FirstReadyAt.IsZero()
 	})
@@ -342,7 +349,7 @@ func TestQualifiedMetadataNullFallbackPublishesCurrentAuthorityToPublicViews(t *
 	case cache.wake <- struct{}{}:
 	default:
 	}
-	waitUntil(t, 10*time.Second, "qualified empty metadata fallback publication", func() bool {
+	eventually(t, "qualified empty metadata fallback publication", func() bool {
 		report, err := service.SyncHealth(t.Context())
 		return err == nil && proofs.Load() > 0 && report.Kinds["Pod"].Error == "forbidden" && report.Kinds["Secret"].Error == "forbidden"
 	})
@@ -430,13 +437,24 @@ func (harness *restartFixture) mutate(body string) {
 // production intervals.
 func (harness *restartFixture) boot(org string, read []string, divisor int) (*Service, *ServiceRegistry) {
 	harness.t.Helper()
-	client, err := NewClient(Config{Endpoint: harness.upstream.URL, AllowLoopbackHTTP: true, Credentials: staticCredential(harness.t, "unchanged-synthetic")})
+	return harness.bootWith(org, read, divisor, Config{}, nil)
+}
+
+// bootWith is boot with the client's config and the service adjusted before
+// the process starts collecting.
+func (harness *restartFixture) bootWith(org string, read []string, divisor int, config Config, adjust func(*Service)) (*Service, *ServiceRegistry) {
+	harness.t.Helper()
+	config.Endpoint, config.AllowLoopbackHTTP, config.Credentials = harness.upstream.URL, true, staticCredential(harness.t, "unchanged-synthetic")
+	client, err := NewClient(config)
 	if err != nil {
 		harness.t.Fatal(err)
 	}
 	client.indexLimiter = nil
 	service := NewService(client, Scope{OrgID: org, ClusterID: "restarted", CredentialID: "configured"}, time.Hour)
 	service.cadenceDivisor = divisor
+	if adjust != nil {
+		adjust(service)
+	}
 	service.SetChangeStorage(harness.provider)
 	registry := NewClusterRegistryWithScope(false, []ClusterEntry{{Info: ClusterInfo{ID: "restarted", Provider: "generic"}, Service: service}}, tenancy.NewOrgScope(org, read...))
 	registry.StartCapture(harness.t.Context())
@@ -449,7 +467,7 @@ func (harness *restartFixture) boot(org string, read []string, divisor int) (*Se
 func (harness *restartFixture) storeFirstGeneration() inventoryGeneration {
 	harness.t.Helper()
 	first, registry := harness.boot("default", nil, 0)
-	waitUntil(harness.t, 10*time.Second, "the first process to publish a complete generation", func() bool {
+	eventually(harness.t, "the first process to publish a complete generation", func() bool {
 		report, err := first.SyncHealth(harness.t.Context())
 		return err == nil && report.State == "ready" && report.PendingKinds == 0 && !report.FirstReadyAt.IsZero()
 	})
@@ -461,15 +479,28 @@ func (harness *restartFixture) storeFirstGeneration() inventoryGeneration {
 	return stored
 }
 
+// inventory reads the stored inventory of the cluster for every org the
+// restart tests run under: each published head (sequence, revision and
+// header) and each present row, named by org and row.
 func (harness *restartFixture) inventory() map[string][]byte {
 	harness.t.Helper()
-	blobs, err := harness.provider.ListBlobs("kubernetes/inventory/")
-	if err != nil {
-		harness.t.Fatal(err)
+	store, ok := harness.provider.(storage.KubernetesInventoryStore)
+	if !ok {
+		harness.t.Fatalf("%T keeps no Kubernetes inventory", harness.provider)
 	}
-	result := make(map[string][]byte, len(blobs))
-	for _, blob := range blobs {
-		result[blob.Name] = append([]byte(nil), blob.Data...)
+	result := map[string][]byte{}
+	for _, org := range []string{"default", "licensed"} {
+		read, found, err := store.ReadKubernetesInventory(harness.t.Context(), storage.KubernetesInventoryScope{OrgID: org, ClusterID: "restarted"}, 0)
+		if err != nil {
+			harness.t.Fatal(err)
+		}
+		if !found {
+			continue
+		}
+		result[org+"/head"] = []byte(fmt.Sprintf("%d %s %s", read.Head.Seq, read.Head.Revision, read.Head.Header))
+		for _, row := range read.Rows {
+			result[fmt.Sprintf("%s/row/%d/%s/%s", org, row.Part, row.Scope, row.Key)] = row.Data
+		}
 	}
 	return result
 }
@@ -531,11 +562,14 @@ func TestRestartDuringClusterOutageKeepsStoredInventoryAndRestoresIt(t *testing.
 			harness := newRestartFixture(t)
 			storedGeneration := harness.storeFirstGeneration()
 			stored := harness.inventory()
+			if len(stored["default/head"]) == 0 || len(stored) < 2 {
+				t.Fatalf("the first process stored no inventory to compare: %d entries", len(stored))
+			}
 
 			outage := restart.outage(harness)
 			harness.fail.Store(&outage)
 			restarted, _ := harness.boot(restart.org, restart.read, 30)
-			waitUntil(t, 30*time.Second, "the restarted process to retry the unanswered restore proof", func() bool {
+			eventually(t, "the restarted process to retry the unanswered restore proof", func() bool {
 				restarted.inventoryRestore.mu.Lock()
 				remembered := restarted.inventoryRestore.unanswered != nil
 				restarted.inventoryRestore.mu.Unlock()
@@ -543,6 +577,17 @@ func TestRestartDuringClusterOutageKeepsStoredInventoryAndRestoresIt(t *testing.
 			})
 			if lists := harness.lists.Load(); lists != 0 {
 				t.Fatalf("the restarted process listed the cluster %d times while it could not prove the stored generation", lists)
+			}
+			// A restore check the cluster failed to answer is a cluster fault,
+			// not a check still running: the sync report names the fault (a
+			// cluster that never answers spends the check's budget) and never
+			// says pending.
+			health, healthErr := restarted.SyncHealth(t.Context())
+			if report, failed := SyncHealthReport(healthErr); failed {
+				health = report
+			}
+			if !slices.Contains([]string{"unavailable", "throttled", "timeout", "budget_exhausted"}, health.Class) || health.State == "pending" {
+				t.Fatalf("sync health after an unanswered restore check = state %q class %q (err %v), want the cluster fault", health.State, health.Class, healthErr)
 			}
 			// Reads during the outage fail quickly, and many of them do not
 			// each ask the cluster again.
@@ -552,6 +597,9 @@ func TestRestartDuringClusterOutageKeepsStoredInventoryAndRestoresIt(t *testing.
 				names, err := restartedPods(t, restarted)
 				if err == nil || len(names) != 0 {
 					t.Fatalf("an unproven stored generation read as %v (err %v)", names, err)
+				}
+				if errors.Is(err, ErrInventoryNotReady) || isRestoreCheckPending(err) {
+					t.Fatalf("read %d after an unanswered restore check failed as warming: %v", read+1, err)
 				}
 				if elapsed := time.Since(started); elapsed > 4*time.Second {
 					t.Fatalf("read %d during the outage took %s", read+1, elapsed)
@@ -563,18 +611,18 @@ func TestRestartDuringClusterOutageKeepsStoredInventoryAndRestoresIt(t *testing.
 			}
 			after := harness.inventory()
 			if len(after) != len(stored) {
-				t.Fatalf("the outage changed the stored inventory from %d to %d blobs", len(stored), len(after))
+				t.Fatalf("the outage changed the stored inventory from %d to %d entries", len(stored), len(after))
 			}
 			for name, want := range stored {
 				if !bytes.Equal(after[name], want) {
-					t.Fatalf("the outage rewrote stored inventory blob %q", name)
+					t.Fatalf("the outage rewrote stored inventory entry %q", name)
 				}
 			}
 
 			harness.mutate(`{"operation":"upsert","resource":"pods","namespace":"batch","name":"created-during-outage","object":{"apiVersion":"v1","kind":"Pod","metadata":{"name":"created-during-outage","namespace":"batch","uid":"created-during-outage"},"status":{"phase":"Running"}}}`)
 			harness.fail.Store(nil)
 			harness.release()
-			waitUntil(t, 30*time.Second, "the restarted process to publish and read its own generation with the new pod", func() bool {
+			eventually(t, "the restarted process to publish and read its own generation with the new pod", func() bool {
 				generation, published := publishedGeneration(harness.provider, restarted.ActiveScope())
 				names, err := restartedPods(t, restarted)
 				return published && slices.Contains(podNames(generation), "created-during-outage") && err == nil && slices.Contains(names, "created-during-outage")
@@ -589,7 +637,7 @@ func TestRestartDuringClusterOutageKeepsStoredInventoryAndRestoresIt(t *testing.
 				}
 			}
 			var created []string
-			waitUntil(t, 30*time.Second, "the new pod recorded as created", func() bool {
+			eventually(t, "the new pod recorded as created", func() bool {
 				history, err := restarted.Changes(t.Context(), ChangeQuery{Kind: "Pod", Type: kubechanges.Created, Limit: 500})
 				if err != nil {
 					return false
@@ -606,6 +654,62 @@ func TestRestartDuringClusterOutageKeepsStoredInventoryAndRestoresIt(t *testing.
 				}
 			}
 		})
+	}
+}
+
+// While a stored generation's restore check has not finished, the cluster is
+// warming on every replica that restarts over the store: two processes start,
+// and the cluster holds both of their restore checks. Each one's sync report
+// says pending with the recorded first ready moment, never error, and its
+// workloads page fails as inventory not ready, retryable, without reading the
+// cluster and without serving a stored row. The checks are held by the cluster
+// until the test ends, so the pending window is an event, not a timer.
+func TestRestoreCheckPendingIsWarmingOnEveryReplica(t *testing.T) {
+	t.Parallel()
+	harness := newRestartFixture(t)
+	harness.storeFirstGeneration()
+	firstReady, err := readFirstPublication(harness.provider, Scope{OrgID: "default", ClusterID: "restarted"})
+	if err != nil || firstReady.IsZero() {
+		t.Fatalf("first ready moment = %v (err %v), want the first process's", firstReady, err)
+	}
+	held := func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-harness.released:
+			http.Error(w, "released", http.StatusServiceUnavailable)
+		}
+	}
+	harness.fail.Store(&held)
+	// The checks run until the cluster answers; a read waits for them only
+	// briefly, and a wait that ends is the warming answer.
+	adjust := func(service *Service) {
+		service.restoreProofTime, service.readerProofTime = time.Hour, 20*time.Millisecond
+	}
+	replicas := []*Service{}
+	for range 2 {
+		service, _ := harness.bootWith("default", nil, 0, Config{Timeout: time.Hour}, adjust)
+		replicas = append(replicas, service)
+	}
+	eventually(t, "both processes' restore checks held by the cluster", func() bool { return harness.proofs.Load() >= 2 })
+	for index, service := range replicas {
+		health, err := service.SyncHealth(t.Context())
+		if err != nil || health.State == "error" || health.PendingKinds == 0 || !health.FirstReadyAt.Equal(firstReady) {
+			t.Fatalf("replica %d: sync health while the restore check is pending = %+v (err %v), want pending with first ready %s", index+1, health, err, firstReady)
+		}
+		other := harness.requests.Load() - harness.proofs.Load()
+		page, err := service.Workloads(t.Context(), WorkloadListOptions{})
+		if !isRestoreCheckPending(err) || !errors.Is(err, ErrInventoryNotReady) || len(page.Items) != 0 {
+			t.Fatalf("replica %d: workloads while the restore check is pending = %d items (err %v), want inventory not ready", index+1, len(page.Items), err)
+		}
+		if detail := DiagnoseClusterError(err, false, "restarted"); detail.Code != "inventory_not_ready" || !detail.Retryable || InventoryRetryAfter(err) <= 0 {
+			t.Fatalf("replica %d: warming answer = %+v retry after %s, want a retryable inventory_not_ready", index+1, detail, InventoryRetryAfter(err))
+		}
+		if sent := harness.requests.Load() - harness.proofs.Load() - other; sent != 0 {
+			t.Fatalf("replica %d: the workloads page read the cluster %d times while warming", index+1, sent)
+		}
+	}
+	if lists := harness.lists.Load(); lists != 0 {
+		t.Fatalf("a process listed the cluster %d times before its restore check finished", lists)
 	}
 }
 
@@ -627,16 +731,16 @@ func TestRestartWithOneFailingKindServesTheRestOfTheCluster(t *testing.T) {
 	}
 	harness.fail.Store(&broken)
 	restarted, _ := harness.boot("default", nil, 0)
-	waitUntil(t, 10*time.Second, "pods readable after the restart", func() bool {
+	eventually(t, "pods readable after the restart", func() bool {
 		names, err := restartedPods(t, restarted)
 		return err == nil && len(names) > 0
 	})
-	waitUntil(t, 10*time.Second, "the failing kind reported as an error", func() bool {
+	eventually(t, "the failing kind reported as an error", func() bool {
 		generation, published := publishedGeneration(harness.provider, restarted.ActiveScope())
 		state := generation.View.Kinds["ControllerRevision"]
 		return published && state.State == "error" && state.Error == "unavailable" && generation.View.Kinds["Pod"].State == "ready"
 	})
-	waitUntil(t, 10*time.Second, "the failing kind read as partial", func() bool {
+	eventually(t, "the failing kind read as partial", func() bool {
 		page, err := restarted.CachedResources(t.Context(), ListOptions{ResourceID: indexedResourceIDs["ControllerRevision"]})
 		reported := false
 		for _, partial := range page.Partial {
@@ -661,7 +765,7 @@ func (harness *restartFixture) storeNamespaceSecret() {
 	}
 	harness.fail.Store(&clusterWideDenied)
 	first, registry := harness.boot("default", nil, 0)
-	waitUntil(harness.t, 20*time.Second, "the shop Secret stored for its namespace", func() bool {
+	eventually(harness.t, "the shop Secret stored for its namespace", func() bool {
 		names, _ := shopSecrets(harness.t, first)
 		generation, published := publishedGeneration(harness.provider, first.ActiveScope())
 		stored := false
@@ -730,7 +834,7 @@ func TestOutageThenLostNamespaceGrantNeverServesStoredNamespaceRecords(t *testin
 	}
 	harness.fail.Store(&outage)
 	restarted, _ := harness.boot("default", nil, 30)
-	waitUntil(t, 10*time.Second, "the restarted process to keep the stored generation", func() bool {
+	eventually(t, "the restarted process to keep the stored generation", func() bool {
 		restarted.inventoryRestore.mu.Lock()
 		defer restarted.inventoryRestore.mu.Unlock()
 		return restarted.inventoryRestore.unanswered != nil
@@ -817,7 +921,7 @@ func TestSlowRecoveryUnderContinuousReadsRestoresAsFastAsWithoutReads(t *testing
 		time.Sleep(8 * time.Second)
 		harness.fail.Store(&slow)
 		started := time.Now()
-		waitUntil(t, 60*time.Second, "the worker to restore the stored generation", func() bool {
+		eventually(t, "the worker to restore the stored generation", func() bool {
 			restarted.changes.mu.Lock()
 			cache := restarted.changes.inventories[restarted.indexScope()]
 			restarted.changes.mu.Unlock()

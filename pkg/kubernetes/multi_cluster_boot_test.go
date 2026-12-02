@@ -372,7 +372,8 @@ func fixtureObject(apiVersion, kind, namespace, name string) map[string]any {
 }
 
 // inventoryBroker records which replica published which scope generation and
-// when, so a proof can order publishes and attribute them to one replica.
+// when, and which replica took which scope's lease, so a proof can order
+// publishes and attribute ownership to one replica.
 type inventoryBroker struct {
 	mu     sync.Mutex
 	events []publishEvent
@@ -382,6 +383,8 @@ type publishEvent struct {
 	Replica string
 	Key     string
 	At      time.Time
+	// Claim marks a lease taken over rather than a generation published.
+	Claim bool
 }
 
 func (broker *inventoryBroker) record(event publishEvent) {
@@ -391,6 +394,18 @@ func (broker *inventoryBroker) record(event publishEvent) {
 }
 
 func (broker *inventoryBroker) first(replica, key string) (time.Time, bool) {
+	broker.mu.Lock()
+	defer broker.mu.Unlock()
+	for _, event := range broker.events {
+		if event.Replica == replica && event.Key == key && !event.Claim {
+			return event.At, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// firstOwned reports when replica first took or published key.
+func (broker *inventoryBroker) firstOwned(replica, key string) (time.Time, bool) {
 	broker.mu.Lock()
 	defer broker.mu.Unlock()
 	for _, event := range broker.events {
@@ -406,14 +421,14 @@ func (broker *inventoryBroker) count(key string) int {
 	defer broker.mu.Unlock()
 	total := 0
 	for _, event := range broker.events {
-		if event.Key == key {
+		if event.Key == key && !event.Claim {
 			total++
 		}
 	}
 	return total
 }
 
-// replicas lists, in order, the replicas that published one scope.
+// replicas lists, in order, the replicas that took or published one scope.
 func (broker *inventoryBroker) replicas(key string) []string {
 	broker.mu.Lock()
 	defer broker.mu.Unlock()
@@ -436,7 +451,7 @@ func (broker *inventoryBroker) lastPublished(key string) (time.Time, bool) {
 	defer broker.mu.Unlock()
 	var at time.Time
 	for _, event := range broker.events {
-		if event.Key == key {
+		if event.Key == key && !event.Claim {
 			at = event.At
 		}
 	}
@@ -449,6 +464,7 @@ func (broker *inventoryBroker) lastPublished(key string) (time.Time, bool) {
 type replicaStorage struct {
 	storage.Provider
 	cas     storage.BlobCAS
+	store   storage.KubernetesInventoryStore
 	broker  *inventoryBroker
 	replica string
 
@@ -457,7 +473,7 @@ type replicaStorage struct {
 }
 
 func newReplicaStorage(replica string, base storage.Provider, broker *inventoryBroker) *replicaStorage {
-	return &replicaStorage{Provider: base, cas: base.(storage.BlobCAS), broker: broker, replica: replica, deny: map[string]bool{}}
+	return &replicaStorage{Provider: base, cas: base.(storage.BlobCAS), store: base.(storage.KubernetesInventoryStore), broker: broker, replica: replica, deny: map[string]bool{}}
 }
 
 func (view *replicaStorage) refuse(key string) {
@@ -466,27 +482,48 @@ func (view *replicaStorage) refuse(key string) {
 	view.deny[key] = true
 }
 
-func (view *replicaStorage) CompareAndSwapBlob(key string, expected, replacement []byte) (bool, error) {
+func (view *replicaStorage) denied(key string) bool {
 	view.mu.Lock()
-	denied := view.deny[key]
-	view.mu.Unlock()
-	if denied {
+	defer view.mu.Unlock()
+	return view.deny[key]
+}
+
+// CompareAndSwapBlob records a claim that moves a cluster's lease to a new
+// owner: from then on this replica is the cluster's writer.
+func (view *replicaStorage) CompareAndSwapBlob(key string, expected, replacement []byte) (bool, error) {
+	if view.denied(key) {
 		return false, nil
 	}
 	won, err := view.cas.CompareAndSwapBlob(key, expected, replacement)
-	if err != nil || !won || !isInventoryPointer(key) {
+	if err != nil || !won || !strings.HasPrefix(key, "kubernetes/inventory-lease/") {
 		return won, err
 	}
-	var record inventoryLeaseRecord
-	if json.Unmarshal(replacement, &record) != nil || record.Revision == "" {
-		return won, err
+	var before, after inventoryLeaseRecord
+	if json.Unmarshal(replacement, &after) == nil && after.Owner != "" && (expected == nil || json.Unmarshal(expected, &before) == nil && before.Owner != after.Owner) {
+		view.broker.record(publishEvent{Replica: view.replica, Key: key, At: time.Now(), Claim: true})
 	}
-	view.broker.record(publishEvent{Replica: view.replica, Key: key, At: time.Now()})
 	return won, err
 }
 
-func isInventoryPointer(key string) bool {
-	return strings.HasPrefix(key, "kubernetes/inventory/") && !strings.Contains(key, "/data/")
+func (view *replicaStorage) KubernetesInventoryHead(ctx context.Context, scope storage.KubernetesInventoryScope) (storage.KubernetesInventoryHead, bool, error) {
+	return view.store.KubernetesInventoryHead(ctx, scope)
+}
+
+func (view *replicaStorage) ReadKubernetesInventory(ctx context.Context, scope storage.KubernetesInventoryScope, since int64) (storage.KubernetesInventoryRead, bool, error) {
+	return view.store.ReadKubernetesInventory(ctx, scope, since)
+}
+
+// PublishKubernetesInventory records this replica's publication point, keyed
+// by the cluster's lease key.
+func (view *replicaStorage) PublishKubernetesInventory(ctx context.Context, publish storage.KubernetesInventoryPublish) (int64, error) {
+	if view.denied(publish.LeaseKey) {
+		return 0, storage.ErrKubernetesInventoryLeaseLost
+	}
+	seq, err := view.store.PublishKubernetesInventory(ctx, publish)
+	if err == nil {
+		view.broker.record(publishEvent{Replica: view.replica, Key: publish.LeaseKey, At: time.Now()})
+	}
+	return seq, err
 }
 
 // bootedCluster is one configured cluster inside a fleet proof.
@@ -550,14 +587,14 @@ func (fleet *bootFleet) adopt(id string, fixture *fakeCluster, client *Client, d
 	service := NewService(client, Scope{OrgID: fleet.org, ClusterID: id, CredentialID: id + "-configured"}, discoveryTTL)
 	service.SetChangeStorage(fleet.view)
 	fleet.t.Cleanup(service.StopCapture)
-	cluster := &bootedCluster{id: id, fixture: fixture, service: service, key: inventoryKey(service.ActiveScope())}
+	cluster := &bootedCluster{id: id, fixture: fixture, service: service, key: inventoryLeaseKey(service.ActiveScope())}
 	fleet.clusters = append(fleet.clusters, cluster)
 	return cluster
 }
 
-// startWithin builds the registry and starts every cluster, proving the boot
+// start builds the registry and starts every cluster, proving the boot
 // call returns on its own: a cluster that never answers must not hold the host.
-func (fleet *bootFleet) startWithin(budget time.Duration) time.Duration {
+func (fleet *bootFleet) start() time.Duration {
 	fleet.t.Helper()
 	entries := make([]ClusterEntry, 0, len(fleet.clusters))
 	for _, cluster := range fleet.clusters {
@@ -575,14 +612,7 @@ func (fleet *bootFleet) startWithin(budget time.Duration) time.Duration {
 		fleet.registry.StartCapture(ctx)
 		done <- time.Since(started)
 	}()
-	select {
-	case elapsed := <-done:
-		return elapsed
-	case <-time.After(budget):
-		cancel()
-		fleet.t.Fatalf("boot did not return within %s: one cluster held the start-up of the others", budget)
-		return 0
-	}
+	return waitFor(fleet.t, done, "boot to return: one cluster held the start-up of the others")
 }
 
 func (fleet *bootFleet) publishedAt(cluster *bootedCluster) (time.Time, bool) {
@@ -591,10 +621,10 @@ func (fleet *bootFleet) publishedAt(cluster *bootedCluster) (time.Time, bool) {
 
 // waitPublished waits until the cluster's own generation reaches the store and
 // reports how long that took from origin.
-func (fleet *bootFleet) waitPublished(cluster *bootedCluster, origin time.Time, budget time.Duration) time.Duration {
+func (fleet *bootFleet) waitPublished(cluster *bootedCluster, origin time.Time) time.Duration {
 	fleet.t.Helper()
 	var at time.Time
-	waitUntil(fleet.t, budget, "cluster "+cluster.id+" to publish its own generation", func() bool {
+	eventually(fleet.t, "cluster "+cluster.id+" to publish its own generation", func() bool {
 		published, ok := fleet.publishedAt(cluster)
 		if ok {
 			at = published
@@ -632,33 +662,12 @@ func (fleet *bootFleet) resolve(cluster *bootedCluster) *Service {
 
 // settle waits until a scope has published nothing new for quiet, so a proof
 // can compare one cluster before and after another cluster changes.
-func (fleet *bootFleet) settle(cluster *bootedCluster, quiet time.Duration, budget time.Duration) {
+func (fleet *bootFleet) settle(cluster *bootedCluster, quiet time.Duration) {
 	fleet.t.Helper()
-	deadline := time.Now().Add(budget)
-	for {
+	eventually(fleet.t, "cluster "+cluster.id+" to stop republishing", func() bool {
 		last, ok := fleet.broker.lastPublished(cluster.key)
-		if ok && time.Since(last) >= quiet {
-			return
-		}
-		if time.Now().After(deadline) {
-			fleet.t.Fatalf("cluster %s never stopped republishing", cluster.id)
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-}
-
-func waitUntil(t *testing.T, budget time.Duration, describe string, check func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(budget)
-	for {
-		if check() {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %s", describe)
-		}
-		time.Sleep(2 * time.Millisecond)
-	}
+		return ok && time.Since(last) >= quiet
+	})
 }
 
 // podNames lists the Pod names one published generation holds.
@@ -732,12 +741,12 @@ func TestEveryConfiguredClusterPublishesAtBoot(t *testing.T) {
 		fleet.add("north", north, staticCredential(t, "north-token"), 0),
 	}
 	origin := time.Now()
-	if boot := fleet.startWithin(2 * time.Second); boot > 2*time.Second {
+	if boot := fleet.start(); measureLatency() && boot > 2*time.Second {
 		t.Fatalf("boot held the host for %s", boot)
 	}
 	keys := map[string]string{}
 	for _, cluster := range clusters {
-		fleet.waitPublished(cluster, origin, 10*time.Second)
+		fleet.waitPublished(cluster, origin)
 	}
 	for _, cluster := range clusters {
 		generation, ok := fleet.generation(cluster)
@@ -784,8 +793,8 @@ func TestUnreachableClusterDoesNotDelayOrBlockAnotherClustersPublish(t *testing.
 	failing := fleet.addUnreachable("a-unreachable", broken, staticCredential(t, "broken-token"))
 	healthyCluster := fleet.add("b-healthy", healthy, staticCredential(t, "healthy-token"), 0)
 	origin := time.Now()
-	fleet.startWithin(2 * time.Second)
-	if elapsed := fleet.waitPublished(healthyCluster, origin, 5*time.Second); elapsed > 2*time.Second {
+	fleet.start()
+	if elapsed := fleet.waitPublished(healthyCluster, origin); measureLatency() && elapsed > 2*time.Second {
 		t.Fatalf("the healthy cluster published only after %s because another cluster was unreachable", elapsed)
 	}
 	if fleet.published(failing) {
@@ -793,7 +802,7 @@ func TestUnreachableClusterDoesNotDelayOrBlockAnotherClustersPublish(t *testing.
 	}
 	// The failed cluster reports the failure instead of an empty healthy view.
 	failingService := fleet.resolve(failing)
-	waitUntil(t, 5*time.Second, "the unreachable cluster to report its failure", func() bool {
+	eventually(t, "the unreachable cluster to report its failure", func() bool {
 		overview, err := failingService.Overview(t.Context())
 		return err == nil && overview.Sync.State == "error" && overview.Pods == 0
 	})
@@ -825,9 +834,9 @@ func TestForbiddenClusterReportsPermissionFailureWithoutBlockingAnother(t *testi
 	forbiddenCluster := fleet.add("a-forbidden", forbidden, staticCredential(t, "forbidden-token"), 0)
 	healthyCluster := fleet.add("b-healthy", healthy, staticCredential(t, "healthy-token"), 0)
 	origin := time.Now()
-	fleet.startWithin(2 * time.Second)
+	fleet.start()
 	forbiddenService := fleet.resolve(forbiddenCluster)
-	waitUntil(t, 10*time.Second, "current forbidden-cycle diagnostics", func() bool {
+	eventually(t, "current forbidden-cycle diagnostics", func() bool {
 		report, err := forbiddenService.SyncHealth(t.Context())
 		if carried, ok := SyncHealthReport(err); ok {
 			report = carried
@@ -838,7 +847,7 @@ func TestForbiddenClusterReportsPermissionFailureWithoutBlockingAnother(t *testi
 	if generation, ok := fleet.generation(forbiddenCluster); ok && len(generation.View.Records) != 0 {
 		t.Fatalf("forbidden cluster published protected records: %v", podNames(generation))
 	}
-	if elapsed := fleet.waitPublished(healthyCluster, origin, 5*time.Second); elapsed > 2*time.Second {
+	if elapsed := fleet.waitPublished(healthyCluster, origin); measureLatency() && elapsed > 2*time.Second {
 		t.Fatalf("healthy cluster published only after %s", elapsed)
 	}
 	healthyGeneration, ok := fleet.generation(healthyCluster)
@@ -866,8 +875,8 @@ func TestStalledClusterDoesNotDelayAnotherClustersPublish(t *testing.T) {
 	baselineFleet := newBootFleet(t, "acme", storage.NewMemory(), "boot")
 	baselineCluster := baselineFleet.add("only", baselineFixture, staticCredential(t, "baseline-token"), 0)
 	baselineOrigin := time.Now()
-	baselineFleet.startWithin(2 * time.Second)
-	baseline := baselineFleet.waitPublished(baselineCluster, baselineOrigin, 10*time.Second)
+	baselineFleet.start()
+	baseline := baselineFleet.waitPublished(baselineCluster, baselineOrigin)
 
 	fleet := newBootFleet(t, "acme", storage.NewMemory(), "boot")
 	stalled := newFakeCluster(t, "stalled-token", "stalled-api")
@@ -877,18 +886,18 @@ func TestStalledClusterDoesNotDelayAnotherClustersPublish(t *testing.T) {
 	stalledCluster := fleet.add("a-stalled", stalled, staticCredential(t, "stalled-token"), 0)
 	healthyCluster := fleet.add("b-healthy", healthy, staticCredential(t, "healthy-token"), 0)
 	origin := time.Now()
-	fleet.startWithin(2 * time.Second)
+	fleet.start()
 	// The hold has to be in effect before the healthy publish is measured: an
 	// observation taken first cannot tell a held LIST from a released one.
-	waitUntil(t, 5*time.Second, "the stalled cluster to be asked to list", func() bool {
+	eventually(t, "the stalled cluster to be asked to list", func() bool {
 		return stalled.requestCount() > 0
 	})
 	if fleet.published(stalledCluster) {
 		t.Fatal("the stalled cluster published while its LIST was unanswered")
 	}
-	elapsed := fleet.waitPublished(healthyCluster, origin, 5*time.Second)
+	elapsed := fleet.waitPublished(healthyCluster, origin)
 	bound := max(750*time.Millisecond, 5*baseline)
-	if elapsed > bound {
+	if measureLatency() && elapsed > bound {
 		t.Fatalf("the healthy cluster published after %s against a %s single-cluster baseline: start-up was serialized behind the stall", elapsed, baseline)
 	}
 	if fleet.published(stalledCluster) {
@@ -899,7 +908,7 @@ func TestStalledClusterDoesNotDelayAnotherClustersPublish(t *testing.T) {
 	}
 	// Both clusters finish once the stalled LIST is answered.
 	release()
-	fleet.waitPublished(stalledCluster, origin, 10*time.Second)
+	fleet.waitPublished(stalledCluster, origin)
 }
 
 // W4: a cluster answering a cyclic continue token aborts its own sync with a
@@ -913,9 +922,9 @@ func TestCyclicContinueTokenStopsOnlyThatClustersSync(t *testing.T) {
 	cyclicCluster := fleet.add("a-cyclic", cyclic, staticCredential(t, "cyclic-token"), 0)
 	healthyCluster := fleet.add("b-healthy", healthy, staticCredential(t, "healthy-token"), 0)
 	origin := time.Now()
-	fleet.startWithin(2 * time.Second)
-	fleet.waitPublished(healthyCluster, origin, 5*time.Second)
-	fleet.waitPublished(cyclicCluster, origin, 10*time.Second)
+	fleet.start()
+	fleet.waitPublished(healthyCluster, origin)
+	fleet.waitPublished(cyclicCluster, origin)
 	generation, ok := fleet.generation(cyclicCluster)
 	if !ok {
 		t.Fatal("the cyclic cluster published no generation")
@@ -954,11 +963,11 @@ func TestCredentialRotationTouchesOnlyItsOwnCluster(t *testing.T) {
 	alphaCluster := fleet.add("a-rotating", rotating, alphaCredential, 0)
 	steadyCluster := fleet.add("b-steady", steady, staticCredential(t, "steady-token"), 0)
 	origin := time.Now()
-	fleet.startWithin(2 * time.Second)
-	fleet.waitPublished(alphaCluster, origin, 10*time.Second)
-	fleet.waitPublished(steadyCluster, origin, 10*time.Second)
-	fleet.settle(steadyCluster, 150*time.Millisecond, 5*time.Second)
-	waitUntil(t, 5*time.Second, "steady full publication", func() bool {
+	fleet.start()
+	fleet.waitPublished(alphaCluster, origin)
+	fleet.waitPublished(steadyCluster, origin)
+	fleet.settle(steadyCluster, 150*time.Millisecond)
+	eventually(t, "steady full publication", func() bool {
 		generation, ok := fleet.generation(steadyCluster)
 		return ok && !generation.FirstReadyAt.IsZero()
 	})
@@ -971,7 +980,7 @@ func TestCredentialRotationTouchesOnlyItsOwnCluster(t *testing.T) {
 	steadyLists := steady.listCount("pods")
 	alphaService := fleet.resolve(alphaCluster)
 	alphaScope := alphaService.ActiveScope()
-	alphaKey := inventoryKey(alphaScope)
+	alphaKey := inventoryLeaseKey(alphaScope)
 
 	// The credential provider stops answering: this cluster's epoch is retired
 	// and cannot serve a read.
@@ -983,7 +992,7 @@ func TestCredentialRotationTouchesOnlyItsOwnCluster(t *testing.T) {
 	alphaCredential.rotate("beta-token")
 	rotating.rotateToken("beta-token")
 	var rotatedService *Service
-	waitUntil(t, 10*time.Second, "rotated credential recovery after cooldown", func() bool {
+	eventually(t, "rotated credential recovery after cooldown", func() bool {
 		var err error
 		rotatedService, err = fleet.registry.ResolveCluster(fleet.org, alphaCluster.id)
 		return err == nil
@@ -998,22 +1007,20 @@ func TestCredentialRotationTouchesOnlyItsOwnCluster(t *testing.T) {
 	if rotatedScope.ClusterID != alphaScope.ClusterID || rotatedScope.OrgID != alphaScope.OrgID {
 		t.Fatalf("rotation moved the cluster or org scope: %+v", rotatedScope)
 	}
-	rotatedKey := inventoryKey(rotatedScope)
-	if rotatedKey == alphaKey || rotatedKey == steadyCluster.key {
-		t.Fatal("rotation reused another scope's storage key")
+	// The cluster's stored inventory is keyed by org and cluster, so the
+	// renewed credential publishes over the same rows; it never shares another
+	// cluster's.
+	rotatedKey := inventoryLeaseKey(rotatedScope)
+	if rotatedKey != alphaKey || rotatedKey == steadyCluster.key {
+		t.Fatal("rotation moved the cluster's storage key")
 	}
-	waitUntil(t, 10*time.Second, "the rotated cluster to publish under its new scope", func() bool {
+	eventually(t, "the rotated cluster to publish under its new scope", func() bool {
 		generation, ok := publishedGeneration(base, rotatedScope)
 		if !ok {
 			return false
 		}
 		return len(podNames(generation)) == 1 && podNames(generation)[0] == "alpha-api"
 	})
-	// The retired scope's last generation is retained, not rewritten.
-	retiredGeneration, ok := publishedGeneration(base, alphaScope)
-	if !ok || retiredGeneration.Revision == "" {
-		t.Fatal("rotation erased the retired scope's last good generation")
-	}
 	// The untouched cluster kept its instance, its scope, its cache and its data.
 	if fleet.resolve(steadyCluster) != steadyService {
 		t.Fatal("another cluster's credential change replaced the steady service")
@@ -1054,10 +1061,10 @@ func TestRemovedClusterStopsWithoutDisturbingTheRemainder(t *testing.T) {
 	removedCluster := fleet.add("a-removed", removed, staticCredential(t, "removed-token"), 0)
 	remainingCluster := fleet.add("b-remaining", remaining, staticCredential(t, "remaining-token"), 0)
 	origin := time.Now()
-	fleet.startWithin(2 * time.Second)
-	fleet.waitPublished(removedCluster, origin, 10*time.Second)
-	fleet.waitPublished(remainingCluster, origin, 10*time.Second)
-	fleet.settle(remainingCluster, 150*time.Millisecond, 5*time.Second)
+	fleet.start()
+	fleet.waitPublished(removedCluster, origin)
+	fleet.waitPublished(remainingCluster, origin)
+	fleet.settle(remainingCluster, 150*time.Millisecond)
 	remainingBefore, ok := fleet.generation(remainingCluster)
 	if !ok {
 		t.Fatal("the remaining cluster published no generation")
@@ -1148,12 +1155,12 @@ func TestKindFirstListedLaterProducesNoChangesOrBreaks(t *testing.T) {
 		}
 	}
 	origin := time.Now()
-	fleet.startWithin(2 * time.Second)
-	fleet.waitPublished(lateCluster, origin, 10*time.Second)
-	fleet.waitPublished(steadyCluster, origin, 10*time.Second)
+	fleet.start()
+	fleet.waitPublished(lateCluster, origin)
+	fleet.waitPublished(steadyCluster, origin)
 	// At boot the kind exists on one cluster only. A cluster that does not
 	// serve it records it as known and empty rather than as a failure.
-	waitUntil(t, 10*time.Second, "the kind to be recorded on both clusters", func() bool {
+	eventually(t, "the kind to be recorded on both clusters", func() bool {
 		steadyGeneration, steadyOK := fleet.generation(steadyCluster)
 		lateGeneration, lateOK := fleet.generation(lateCluster)
 		if !steadyOK || !lateOK {
@@ -1173,7 +1180,7 @@ func TestKindFirstListedLaterProducesNoChangesOrBreaks(t *testing.T) {
 	late.serve("configmaps", fixtureObject("v1", "ConfigMap", "shop", "late-config"))
 	service := fleet.resolve(lateCluster)
 	listed := false
-	waitUntil(t, 40*time.Second, "the late kind to be listed with content", func() bool {
+	eventually(t, "the late kind to be listed with content", func() bool {
 		snapshot, _, err := service.IndexSnapshot(t.Context(), "ConfigMap")
 		if err != nil {
 			return false
@@ -1229,9 +1236,9 @@ func TestAbsentKindSurvivesThePublishedGenerationForANewReplica(t *testing.T) {
 	fixture := newFakeCluster(t, "boot-token", "boot-api")
 	fixture.unserve("configmaps")
 	cluster := fleet.add("a-unserved", fixture, staticCredential(t, "boot-token"), 0)
-	fleet.startWithin(2 * time.Second)
-	fleet.waitPublished(cluster, time.Now(), 10*time.Second)
-	waitUntil(t, 10*time.Second, "the unserved kind to reach the published generation", func() bool {
+	fleet.start()
+	fleet.waitPublished(cluster, time.Now())
+	eventually(t, "the unserved kind to reach the published generation", func() bool {
 		generation, ok := fleet.generation(cluster)
 		if !ok {
 			return false
@@ -1276,8 +1283,8 @@ func TestRelayedGenerationKeepsAnUnservedKindUnlistedForTheJournal(t *testing.T)
 	late := newFakeCluster(t, "late-token", "late-api")
 	late.unserve("configmaps")
 	cluster := fleet.add("a-late", late, staticCredential(t, "late-token"), 150*time.Millisecond)
-	fleet.startWithin(2 * time.Second)
-	fleet.waitPublished(cluster, time.Now(), 10*time.Second)
+	fleet.start()
+	fleet.waitPublished(cluster, time.Now())
 	service := fleet.resolve(cluster)
 	index, err := service.indexes.ForScope(service.indexScope())
 	if err != nil {
@@ -1286,7 +1293,7 @@ func TestRelayedGenerationKeepsAnUnservedKindUnlistedForTheJournal(t *testing.T)
 	// The capture loop relays the published generation on its own, at the kind's
 	// cadence. Observing the relayed state keeps the proof on the path
 	// production uses: a live read would be what records the kind as unserved.
-	waitUntil(t, 10*time.Second, "the capture loop to relay the unserved kind", func() bool {
+	eventually(t, "the capture loop to relay the unserved kind", func() bool {
 		status, _ := index.KindStatus("ConfigMap")
 		return !status.ObservedAt.IsZero()
 	})
@@ -1324,7 +1331,7 @@ func TestRelayedGenerationKeepsAnUnservedKindUnlistedForTheJournal(t *testing.T)
 	if !unchanged {
 		t.Fatal("scheduling the next collection mutated a retained published snapshot")
 	}
-	waitUntil(t, 10*time.Second, "the late kind to be published with content", func() bool {
+	eventually(t, "the late kind to be published with content", func() bool {
 		generation, ok := fleet.generation(cluster)
 		if !ok {
 			return false

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
+	"sort"
 	"time"
 )
 
@@ -12,7 +13,7 @@ import (
 // writes and deletions. The final short lock only swaps names after both prefixes
 // are caught up. Retired originals remain available for operator rollback.
 func (p *postgresProvider) partitionEvidenceBatch(ctx context.Context) (bool, error) {
-	tx, err := p.db.BeginTx(ctx, nil)
+	tx, err := p.evidenceSaveDB().BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
 	}
@@ -162,16 +163,17 @@ func (p *postgresProvider) compactEvidenceBatch(ctx context.Context) (bool, erro
 	if p.evidenceRetention <= 0 {
 		return false, nil
 	}
-	tx, err := p.db.BeginTx(ctx, nil)
+	tx, err := p.evidenceSaveDB().BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback()
-	if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(6216456209771226)`); err != nil {
-		return false, err
-	}
+	// The timeouts come first so that no lock request below waits past them.
 	if _, err = tx.ExecContext(ctx, `SET LOCAL statement_timeout='2s'; SET LOCAL lock_timeout='100ms'; `+evidenceHeadsWriter); err != nil {
 		return false, err
+	}
+	if locked, lockErr := p.lockEvidenceForCompaction(ctx, tx); lockErr != nil || !locked {
+		return false, lockErr
 	}
 	var complete bool
 	if err = tx.QueryRowContext(ctx, `SELECT complete FROM kubernetes_evidence_partition_migration WHERE singleton FOR UPDATE`).Scan(&complete); err != nil {
@@ -257,45 +259,18 @@ func (p *postgresProvider) compactEvidenceBatch(ctx context.Context) (bool, erro
 	}
 	// Preserve the opening observation of every payload version and one actual
 	// observation per hour. Historical reads report the retained sample itself,
-	// never a synthetic interpolated freshness value. The opening observation's
-	// revision is read from the version's read model, so a candidate never
-	// searches every monthly partition for an older sample. The later sample
-	// of the same hour is looked up once per candidate (OFFSET 0 keeps it from
-	// becoming a join), so only the candidate hour's month is searched rather
-	// than every sample the occurrence has in every month. Every statement
-	// names the expiry bound itself, so it is planned for the old months only.
+	// never a synthetic interpolated freshness value.
 	expired := time.Now().UTC().Add(-p.evidenceRetention)
 	if sevenDays := time.Now().UTC().Add(-7 * 24 * time.Hour); expired.After(sevenDays) {
 		expired = sevenDays
 	}
-	result, err := tx.QueryContext(ctx, `WITH candidates AS (
-		 SELECT o.tableoid AS relation,o.ctid AS tuple FROM kubernetes_evidence_occurrence_observations o
-		 WHERE o.observed_at < $1
-		 AND EXISTS(SELECT 1 FROM kubernetes_evidence_occurrence_observations n WHERE n.scope_key=o.scope_key AND n.occurrence_id=o.occurrence_id AND n.payload_version=o.payload_version AND n.observed_at>=date_trunc('hour',o.observed_at) AND n.observed_at<date_trunc('hour',o.observed_at)+INTERVAL '1 hour' AND n.observed_at<$2 AND n.revision>o.revision OFFSET 0)
-		 AND EXISTS(SELECT 1 FROM kubernetes_evidence_occurrence_read_versions opening WHERE opening.scope_key=o.scope_key AND opening.payload_version=o.payload_version AND opening.occurrence_id=o.occurrence_id AND opening.revision<o.revision)
-		 LIMIT 256 FOR UPDATE OF o SKIP LOCKED)
-		 DELETE FROM kubernetes_evidence_occurrence_observations o USING candidates c WHERE o.tableoid=c.relation AND o.ctid=c.tuple AND o.observed_at<$1
-		 RETURNING o.scope_key`, expired, expired.Add(time.Hour))
-	if err != nil {
-		return false, err
-	}
 	// Thinning removes samples only. It is counted apart from pruning, so lists
 	// that never read samples keep their page links, and an issue list ends
 	// its links only when its read reaches the thinned samples.
-	compacted := map[string]bool{}
-	for result.Next() {
-		var scope string
-		if err = result.Scan(&scope); err != nil {
-			result.Close()
-			return false, err
-		}
-		compacted[scope] = true
-	}
-	if err = result.Err(); err != nil {
-		result.Close()
+	compacted, walking, err := p.thinObservations(ctx, tx, expired)
+	if err != nil {
 		return false, err
 	}
-	result.Close()
 	if len(compacted) > 0 {
 		scopes := make([]string, 0, len(compacted))
 		for scope := range compacted {
@@ -305,7 +280,12 @@ func (p *postgresProvider) compactEvidenceBatch(ctx context.Context) (bool, erro
 			return false, err
 		}
 	}
-	return len(compacted) > 0, tx.Commit()
+	if err = tx.Commit(); err != nil {
+		return false, err
+	}
+	// No month was past the cutoff, so retention has caught up.
+	p.noteRetentionLag(0)
+	return len(compacted) > 0 || walking, nil
 }
 
 // evidenceScopesIn lists the scopes holding rows in one month partition. A
@@ -348,14 +328,18 @@ func evidenceScopesProbe(partition string) string {
 	return "SELECT s.scope_key FROM kubernetes_evidence_scopes s WHERE EXISTS(SELECT 1 FROM " + partition + " p WHERE p.scope_key=s.scope_key)"
 }
 
-// prepareEvidencePartitions ensures the month partitions a save writes into.
-// A journal month that ends at or before the retention cutoff is never
-// created: retention has dropped or will drop it, and its records are not
-// written.
-func prepareEvidencePartitions(ctx context.Context, tx *sql.Tx, batch EvidenceBatch, cutoff time.Time) error {
-	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(6216456209771226)`); err != nil {
-		return err
-	}
+// evidencePartition is one month partition a save writes into.
+type evidencePartition struct {
+	parent string
+	at     time.Time
+}
+
+// evidencePartitionsFor lists the month partitions a save writes into, one per
+// table and month, in a fixed order. A journal month that ends at or before
+// the retention cutoff is left out: retention has dropped or will drop it, and
+// its records are not written. It reads nothing from the database, so a save
+// computes it before its transaction opens.
+func evidencePartitionsFor(batch EvidenceBatch, cutoff time.Time) []evidencePartition {
 	eventTimes, observationTimes := map[string]time.Time{}, map[string]time.Time{}
 	for _, record := range batch.Records {
 		eventTimes[record.At.UTC().Format("2006-01")] = record.At
@@ -372,18 +356,38 @@ func prepareEvidencePartitions(ctx context.Context, tx *sql.Tx, batch EvidenceBa
 		eventTimes[batch.CoveredThrough.UTC().Format("2006-01")] = batch.CoveredThrough
 		observationTimes[batch.CoveredThrough.UTC().Format("2006-01")] = batch.CoveredThrough
 	}
+	partitions := make([]evidencePartition, 0)
 	for _, entry := range []struct {
 		parent string
 		times  map[string]time.Time
 	}{{"kubernetes_evidence_events", eventTimes}, {"kubernetes_evidence_occurrence_observations", observationTimes}} {
-		for _, at := range entry.times {
+		months := make([]string, 0, len(entry.times))
+		for month := range entry.times {
+			months = append(months, month)
+		}
+		sort.Strings(months)
+		for _, name := range months {
+			at := entry.times[name]
 			month := time.Date(at.UTC().Year(), at.UTC().Month(), 1, 0, 0, 0, 0, time.UTC)
 			if entry.parent == "kubernetes_evidence_events" && !cutoff.IsZero() && !month.AddDate(0, 1, 0).After(cutoff) {
 				continue
 			}
-			if _, err := tx.ExecContext(ctx, `SELECT versus_ensure_evidence_partition(to_regclass($1::text),$2)`, entry.parent, at); err != nil {
-				return fmt.Errorf("storage: prepare evidence partition: %w", err)
-			}
+			partitions = append(partitions, evidencePartition{parent: entry.parent, at: at})
+		}
+	}
+	return partitions
+}
+
+// prepareEvidencePartitions takes the partition lock shared and ensures the
+// month partitions a save writes into, listed by evidencePartitionsFor. The
+// transaction's timeouts are set before it is called.
+func prepareEvidencePartitions(ctx context.Context, tx *sql.Tx, partitions []evidencePartition) error {
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(6216456209771226)`); err != nil {
+		return err
+	}
+	for _, partition := range partitions {
+		if _, err := tx.ExecContext(ctx, `SELECT versus_ensure_evidence_partition(to_regclass($1::text),$2)`, partition.parent, partition.at); err != nil {
+			return fmt.Errorf("storage: prepare evidence partition: %w", err)
 		}
 	}
 	return nil

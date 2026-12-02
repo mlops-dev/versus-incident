@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	kubechanges "github.com/VersusControl/versus-incident/pkg/kubernetes/changes"
@@ -15,8 +16,9 @@ import (
 	"github.com/VersusControl/versus-incident/pkg/storage"
 )
 
-// Projected data is published by the revision in a separate small scoped lease.
-// Readers retain this immutable generation until a newer revision is available.
+// inventoryGeneration is one published inventory, named by its revision. It is
+// stored as rows (inventory_rows.go) and read back whole; readers retain this
+// immutable generation until a newer revision is available.
 type inventoryGeneration struct {
 	liveAuthorityOnly bool
 	Discovery         *Discovery
@@ -44,6 +46,23 @@ type inventoryGeneration struct {
 	// back after a restart, so a later syncing report is never mistaken for a
 	// first boot.
 	FirstReadyAt time.Time `json:",omitempty"`
+	// PublishedUnder names, as a one-way digest, the credential whose
+	// collection published this generation. The store is keyed by org and
+	// cluster, so a generation another credential published is served only
+	// after this credential's own restore proof (mayRestoreStored).
+	PublishedUnder string `json:",omitempty"`
+	// CaptureID names the newest capture prepared for saving to history, up
+	// to this generation. The capture itself lives only in memory until its
+	// save ends and is never stored with the generation; this small marker is.
+	// A process that starts from a stored generation compares it with the
+	// capture the history store saved last: when they differ, a prepared
+	// capture never saved, and the next capture records the stretch as a gap.
+	CaptureID string `json:",omitempty"`
+	// CaptureRevision is the revision of the generation CaptureID was
+	// prepared from. A generation published while that capture's save ran
+	// holds changes no capture covers; a process that starts from such a
+	// generation records that stretch as a gap even when the capture saved.
+	CaptureRevision string `json:",omitempty"`
 }
 
 func cloneInventoryGeneration(generation inventoryGeneration) (inventoryGeneration, error) {
@@ -69,29 +88,68 @@ type inventoryCache struct {
 	failed           bool
 	failedClass      string
 	authorityFailure error
+	// authorityBinding is the binding the committed generation was collected
+	// or restored under; it decides whether that generation is the baseline
+	// for telling a new denial from a steady capability gap.
+	authorityBinding string
+	// authorityQuestioned holds the kinds whose new denial waits for the
+	// authority proof. Readers keep the committed generation with only these
+	// kinds withheld; the next publication clears it.
+	authorityQuestioned inventoryQuestionedKinds
 	// keptStoredLogged is when the worker last logged keeping the stored
 	// generation because the cluster could not answer its restore proof.
 	keptStoredLogged time.Time
 	authorityProof   inventoryAuthorityProofState
-	started          bool
-	namespaces       map[string]bool
-	wake             chan struct{}
-	scopePending     bool
-	candidates       namespaceCandidateManifest
-	progress         inventoryProgress
+	// authorityChecks counts the authority checks collection has run, so a
+	// steady permission gap can be shown never to trigger one.
+	authorityChecks atomic.Int64
+	// startedAt is when this process started collecting the scope, and
+	// publishedSinceStart is set once a generation published after that
+	// start is served, whoever published it. Until then a kind's
+	// pre-restart observation time does not make the view stale; see
+	// inventoryFreshFloor.
+	startedAt           time.Time
+	publishedSinceStart bool
+	// proofStreaks counts, per kind, the reads in a row that ran the
+	// authority proof, for the warning about a kind whose access keeps
+	// changing.
+	proofStreaks authorityProofStreaks
+	started      bool
+	namespaces   map[string]bool
+	// namespacesSeeded is set once this process has probed the namespaces it
+	// remembers, after the identity was found unable to list namespaces.
+	namespacesSeeded bool
+	// relist holds denied discovered APIs a live list has since read in full,
+	// so the next cycle lists them again instead of waiting out their retry.
+	relist map[string]bool
+	// rechecked holds, per kind, the credential generation under which a
+	// cluster-wide denial was asked again after a namespace read succeeded,
+	// so a stable role is asked once rather than on every cycle.
+	rechecked map[string]uint64
+	// exclusionsChecked is set once configured exclusions were compared with
+	// what the cluster serves.
+	exclusionsChecked bool
+	wake              chan struct{}
+	scopePending      bool
+	candidates        namespaceCandidateManifest
+	progress          inventoryProgress
 	// abandonedSave is the published capture whose history save the store
 	// rejected for good. It is not retried; the next capture records the gap.
 	abandonedSave string
+	// historySave is the one capture whose history save failed and waits for
+	// its retry. Collection never waits on it.
+	historySave pendingHistorySave
 	// refusal is the last capture refusal logged for this scope, so a lasting
 	// condition is logged once rather than on every publish.
 	refusal struct {
 		mu     sync.Mutex
 		logged string
 	}
-}
-
-func inventoryKey(scope Scope) string {
-	return "kubernetes/inventory/" + logIdentity(scope.OrgID+"\x00"+scope.ClusterID+"\x00"+scope.CredentialID)
+	// stored is what this replica knows of the stored copy of the scope: the
+	// publish a new one is diffed against, and the generation a follower
+	// applies the next changes to. Nil when nothing is known, as after a
+	// publish that failed.
+	stored *inventoryStoredState
 }
 
 func (service *Service) startInventory(parent context.Context) {
@@ -115,6 +173,9 @@ func (service *Service) startInventory(parent context.Context) {
 		cache = &inventoryCache{}
 	}
 	cache.done, cache.cancel, cache.started = make(chan struct{}), func() { stop(); cancel() }, true
+	cache.mu.Lock()
+	cache.startedAt, cache.publishedSinceStart = time.Now().UTC(), false
+	cache.mu.Unlock()
 	if cache.namespaces == nil {
 		cache.namespaces = make(map[string]bool)
 	}
@@ -126,9 +187,55 @@ func (service *Service) startInventory(parent context.Context) {
 		namespace = "default"
 	}
 	cache.namespaces[namespace] = true
+	// Configured namespaces are read from the first sync on, so an identity
+	// that may read only inside them never waits for a view to ask.
+	for _, configured := range service.namespaces {
+		cache.namespaces[configured] = true
+	}
 	service.changes.inventories[scope] = cache
 	service.changes.mu.Unlock()
 	go service.runInventory(ctx, cache)
+}
+
+// inheritInventory hands a successor epoch the committed inventory of the
+// epoch it replaces; the caller checks first that the successor reads as the
+// same identity (inheritsInventoryFrom). The successor shows what its
+// predecessor showed at once and goes on collecting from it, instead of
+// reporting a first sync. A history save the predecessor still
+// had pending belongs to that epoch's writer and is not carried.
+func (service *Service) inheritInventory(previous *Service) {
+	if service == nil || previous == nil || service.changes == nil || previous.changes == nil {
+		return
+	}
+	previous.changes.mu.Lock()
+	caches := map[kubeindex.Scope]*inventoryCache{}
+	for scope, cache := range previous.changes.inventories {
+		if cache != nil && scope.ClusterID == previous.scope.ClusterID && scope.CredentialID == previous.scope.CredentialID {
+			caches[scope] = cache
+		}
+	}
+	previous.changes.mu.Unlock()
+	for scope, cache := range caches {
+		cache.mu.RLock()
+		generation, failed := cache.generation, cache.failed
+		authorityFailure, questioned := cache.authorityFailure, cache.authorityQuestioned
+		cache.mu.RUnlock()
+		// Only a generation the predecessor would serve as healthy is handed
+		// over. A failed cycle, an unverified inventory authority or kinds
+		// held back for an authority proof stay with that epoch; the
+		// successor collects its own inventory instead of serving rows its
+		// predecessor withheld.
+		if len(generation.View.Kinds) == 0 || failed || authorityFailure != nil || !questioned.empty() {
+			continue
+		}
+		generation.EvidenceBatch, generation.EvidenceScope, generation.EvidenceFailure = nil, storage.EvidenceScope{}, ""
+		scope.CredentialID = service.scope.CredentialID
+		service.changes.mu.Lock()
+		if service.changes.inventories[scope] == nil {
+			service.changes.inventories[scope] = &inventoryCache{generation: generation}
+		}
+		service.changes.mu.Unlock()
+	}
 }
 
 func (service *Service) readInventory(ctx context.Context) (inventoryGeneration, error) {
@@ -157,10 +264,12 @@ func (service *Service) readInventory(ctx context.Context) (inventoryGeneration,
 		}
 		cache.mu.RLock()
 		generation, failed, failedClass, authorityFailure := cache.generation, cache.failed, cache.failedClass, cache.authorityFailure
+		questioned := cache.authorityQuestioned
 		cache.mu.RUnlock()
 		if authorityFailure != nil {
 			return inventoryGeneration{}, true, authorityFailure
 		}
+		generation = questionInventoryKinds(generation, questioned)
 		if len(generation.View.Kinds) > 0 {
 			if failed {
 				generation.View.Kinds = failedInventoryKinds(generation.View.Kinds, failedClass)
@@ -195,16 +304,26 @@ func (service *Service) readInventory(ctx context.Context) (inventoryGeneration,
 		for _, org := range orgs {
 			scope := service.scope
 			scope.OrgID = org
-			generation, record, err := readInventoryGeneration(provider, scope, "")
+			// A page's read uses the store's history read pool, never the
+			// connections saves and publications use, and overlapping page
+			// reads of one cluster share one read.
+			generation, _, err := readInventoryGenerationContext(storage.EvidenceReadContext(ctx), provider, scope, "")
 			if err != nil {
-				return inventoryGeneration{}, err
+				// The worker may have loaded its generation while the store
+				// held this read; that one answers without the store.
+				if current, answered, cacheErr := fromCache(); answered {
+					return current, cacheErr
+				}
+				return inventoryGeneration{}, inventoryReadAnswer(err)
 			}
-			generation = withFirstReady(generation, record)
+			if !service.mayRestoreStored(generation) {
+				continue
+			}
 			if len(generation.View.Kinds) > 0 {
 				if err := service.validateCredential(ctx); err != nil {
 					return inventoryGeneration{}, err
 				}
-				proofCtx, cancel := context.WithTimeout(ctx, readerProofWait)
+				proofCtx, cancel := context.WithTimeout(ctx, service.readerProofWait())
 				var err error
 				if caller == restoreByCoveredOnly && service.inventoryRestore != nil && service.evidenceStore() != nil {
 					err = service.inventoryRestore.awaitWorkerProof(proofCtx, generation.Revision, func() bool {
@@ -220,7 +339,18 @@ func (service *Service) readInventory(ctx context.Context) (inventoryGeneration,
 					if current, answered, err := fromCache(); answered {
 						return current, err
 					}
-					return inventoryGeneration{}, restoreProofUnanswered{ErrInventoryNotReady}
+					return inventoryGeneration{}, restoreCheckPending{restoreProofUnanswered{ErrInventoryNotReady}}
+				}
+				if err != nil && caller == restoreByCoveredOnly && storedGenerationSuperseded(err) {
+					// The stored generation is never served to this identity,
+					// and the worker is collecting the cluster afresh: until
+					// its first cycle ends the answer is the cache's own,
+					// which says syncing, not a refusal of data nobody asked
+					// to serve.
+					break
+				}
+				if restoreCheckUnfinished(err) {
+					return inventoryGeneration{}, restoreCheckPending{err}
 				}
 				if err != nil {
 					return inventoryGeneration{}, err
@@ -243,14 +373,20 @@ func (service *Service) readInventory(ctx context.Context) (inventoryGeneration,
 		cache.mu.RUnlock()
 		return generation, nil
 	}
+	return service.collectingGeneration(cache), nil
+}
+
+// collectingGeneration is the generation this process is collecting: the
+// worker's own, or the index's while the worker holds no kinds yet.
+func (service *Service) collectingGeneration(cache *inventoryCache) inventoryGeneration {
 	if cache == nil {
 		if service.indexes != nil {
 			index, err := service.indexes.ForScope(service.indexScope())
 			if err == nil {
-				return inventoryGeneration{View: index.Snapshot()}, nil
+				return inventoryGeneration{View: index.Snapshot()}
 			}
 		}
-		return inventoryGeneration{}, nil
+		return inventoryGeneration{}
 	}
 	cache.mu.RLock()
 	defer cache.mu.RUnlock()
@@ -261,13 +397,29 @@ func (service *Service) readInventory(ctx context.Context) (inventoryGeneration,
 			generation.View = index.Snapshot()
 		}
 	}
-	return generation, nil
+	return generation
+}
+
+// storedGenerationSuperseded reports a stored generation the worker refused
+// to restore for a reason that makes it collect the cluster again: the current
+// identity may not read the cluster's identity, or the generation carries no
+// cluster identity to prove at all.
+func storedGenerationSuperseded(err error) bool {
+	var payload inventoryPayloadError
+	return errors.As(err, &payload) && (errors.Is(err, ErrForbidden) || errors.Is(err, errStoredGenerationUnbound))
 }
 
 // readerProofWait bounds a read's own proof of a stored generation, which runs
 // only for a scope without a worker, so a cluster that does not answer fails
 // the read within seconds instead of holding it for a whole proof budget.
 const readerProofWait = 3 * time.Second
+
+func (service *Service) readerProofWait() time.Duration {
+	if service.readerProofTime > 0 {
+		return service.readerProofTime
+	}
+	return readerProofWait
+}
 
 // failedInventoryKinds reports that a cycle failed before these kinds could be
 // relisted. The class comes from the cycle's own failure, so the answer is as
@@ -303,7 +455,10 @@ func inventoryCycleClass(class string) string {
 	switch class {
 	case "":
 		return "unavailable"
-	case "record_rejected", "record_limit", "incomplete_pages", "commit_conflict", "forbidden", "unauthorized", "timeout", "throttled", "unavailable", "budget_exhausted", "unsupported", "syncing", "namespace_scope":
+	case "record_rejected", "record_limit", "incomplete_pages", "commit_conflict", "forbidden", "unauthorized", "timeout", "throttled", "unavailable", "budget_exhausted", "unsupported", "syncing", "namespace_scope", "proof_unreachable", "proof_unavailable", "proof_host_not_allowed", "token_endpoint_unreachable",
+		// A cycle that read the cluster but could not save or load its
+		// snapshot names the store, never a failed cluster read.
+		"storage_unavailable", "storage_rejected":
 		return class
 	default:
 		return "unavailable"
@@ -388,7 +543,16 @@ func (service *Service) CachedNamespaceSnapshot(ctx context.Context, namespace s
 	if cycleForbidden {
 		return kubeindex.Snapshot{}, kubeindex.Status{}, ErrForbidden
 	}
-	if !observed && !service.recordedFirstReadyAt().IsZero() {
+	firstReady, firstReadyErr := time.Time{}, error(nil)
+	if !observed {
+		firstReady, firstReadyErr = service.recordedFirstReadyAtContext(ctx)
+	}
+	if firstReadyErr != nil {
+		// Whether this cluster was ever ready decides the answer below, and
+		// the store did not say: the read fails for the store.
+		return kubeindex.Snapshot{}, kubeindex.Status{}, firstReadyErr
+	}
+	if !observed && !firstReady.IsZero() {
 		if unauthorized {
 			return kubeindex.Snapshot{}, kubeindex.Status{}, ErrUnauthorized
 		}
@@ -427,8 +591,9 @@ func (service *Service) CachedNamespaceSnapshot(ctx context.Context, namespace s
 		}
 	}
 	if status.State == "ready" || status.State == "partial" && onlyPending {
+		floor := service.inventoryFreshFloor()
 		for kind, state := range status.Kinds {
-			if state.State == "ready" && !state.ObservedAt.IsZero() && time.Since(state.ObservedAt) > max(3*time.Minute, 2*inventoryCadence(kind)) {
+			if state.State == "ready" && !state.ObservedAt.IsZero() && syncKindStale(kind, state, floor) {
 				status.State, status.Partial = "stale", true
 			}
 		}
@@ -487,6 +652,35 @@ func (generation inventoryGeneration) pendingResources(kinds []string) []string 
 		}
 	}
 	return pending
+}
+
+// inventoryFreshFloor is the earliest observation time the stale rule uses
+// for this scope. After a restart the served generation is the stored one,
+// whose observation times predate the restart. Until a generation published
+// after this process started is served (its own, or the lease holder's),
+// ages are counted from when it started, so a restart alone, or waiting out
+// a crashed process's lease, does not read as stale. An observation already
+// stale when the process started is not covered (see restartAge). A failing cycle is
+// reported as a failure meanwhile. The grace is bounded: the start time ages
+// like any observation, and the stale limit is longer than the worst-case
+// lease takeover (inventoryTakeoverBound). It is zero once a new generation
+// is served, and for a scope this process does not collect.
+func (service *Service) inventoryFreshFloor() time.Time {
+	if service == nil || service.changes == nil {
+		return time.Time{}
+	}
+	service.changes.mu.Lock()
+	cache := service.changes.inventories[service.indexScope()]
+	service.changes.mu.Unlock()
+	if cache == nil {
+		return time.Time{}
+	}
+	cache.mu.RLock()
+	defer cache.mu.RUnlock()
+	if cache.publishedSinceStart {
+		return time.Time{}
+	}
+	return cache.startedAt
 }
 
 func (service *Service) runInventory(ctx context.Context, cache *inventoryCache) {
@@ -652,6 +846,12 @@ func (service *Service) inventoryRead(ctx context.Context, path string, value an
 		select {
 		case <-ctx.Done():
 			timer.Stop()
+			// This pause is Versus's own retry pacing, not a wait the API
+			// server asked for: a deadline here is not a Kubernetes timeout,
+			// unless the attempt before it already was one.
+			if isKubernetesTimeout(err) {
+				return err
+			}
 			return ctx.Err()
 		case <-timer.C:
 		}
@@ -766,4 +966,52 @@ func (service *Service) cachedList(ctx context.Context, options ListOptions) (Re
 		return result.Items[i].Name < result.Items[j].Name
 	})
 	return result, nil
+}
+
+// relistRequested reports whether a live list asked for id to be listed again.
+func (cache *inventoryCache) relistRequested(id string) bool {
+	cache.mu.RLock()
+	defer cache.mu.RUnlock()
+	return cache.relist[id]
+}
+
+// takeRelist reports and clears a live list's request to list id again.
+func (cache *inventoryCache) takeRelist(id string) bool {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	requested := cache.relist[id]
+	delete(cache.relist, id)
+	return requested
+}
+
+// noteLiveListRead records that a cluster-wide live list of a discovered API
+// succeeded. When the published inventory still calls that API denied, the
+// grant has changed: the worker is woken to list it again now rather than
+// after its retry, so the coverage report agrees with the page that listed it.
+func (service *Service) noteLiveListRead(id string) {
+	if service == nil || service.changes == nil || indexedKind(id) != "" {
+		return
+	}
+	service.changes.mu.Lock()
+	cache := service.changes.inventories[service.indexScope()]
+	service.changes.mu.Unlock()
+	if cache == nil {
+		return
+	}
+	cache.mu.Lock()
+	state, known := cache.generation.ResourceStatus[id]
+	denied := known && state.Error == "forbidden"
+	if denied && len(cache.relist) < 256 {
+		if cache.relist == nil {
+			cache.relist = map[string]bool{}
+		}
+		cache.relist[id] = true
+	}
+	cache.mu.Unlock()
+	if denied {
+		select {
+		case cache.wake <- struct{}{}:
+		default:
+		}
+	}
 }

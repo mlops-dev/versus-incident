@@ -25,9 +25,8 @@ For any issues with the upgrade, please
 GitHub.
 
 > **Coming from OSS to Enterprise?** If you are also switching the community
-> binary for the Enterprise one, read
-> [Migrating OSS data to Enterprise](./migration-oss-to-enterprise.md) — your
-> existing data stays filed under the org `default` until you move it.
+> binary for the Enterprise one, your existing data stays filed under the org
+> `default` until you move it.
 
 ## Must Act
 
@@ -52,7 +51,7 @@ server-side request forgery.
 | `POST /api/incidents` (the generic webhook) | **Unaffected.** This is where hand-crafted and test payloads belong. |
 
 If you had scripts or synthetic checks poking `/sns`, point them at
-[`/api/incidents`](../webhook/getting-started.md) instead.
+[`/api/incidents`](../webhook/send-alerts.md) instead.
 
 ### 2. `queue.sns.topic_arn` is now required when SNS is enabled
 

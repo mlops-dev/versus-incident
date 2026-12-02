@@ -19,7 +19,8 @@ EINO_PATTERNS.md
 runbook-
 # ui/tests/
 testdata
-runbook-ingest
+# The runbook-ingest binary built at the module root, not its source in cmd/.
+/runbook-ingest
 _drafts
 !helm/versus-incident/tests
 
@@ -28,3 +29,4 @@ _drafts
 .env.*
 !.env.example
 .kiro
+.DS_Store

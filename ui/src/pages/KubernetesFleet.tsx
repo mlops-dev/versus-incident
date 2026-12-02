@@ -5,6 +5,7 @@ import { type KubernetesClusterSummary, type KubernetesSyncHealthReport, type Ku
 import { firstSyncProgress, firstSyncProgressText } from "@/lib/kubernetesFirstSync";
 import { isZeroTime, reportSyncHealth, type KubernetesSyncHealthState } from "@/lib/kubernetesSyncHealth";
 import { TopBar } from "@/components/TopBar";
+import { clockLabel } from "@/lib/kubernetesClock";
 
 // One classification drives the row pill, the row order and the header counts.
 // It is the cluster's complete sync report, the same source the explorer gates
@@ -93,9 +94,12 @@ export function KubernetesFleet({ clusters, reports = {}, notice, retry, retryin
             const open = `Open cluster ${cluster.display_name || cluster.id}`;
             return <article key={cluster.id} aria-label={`Cluster ${cluster.id}`} className="card relative min-w-0 px-4 py-4">
               {/* The whole row is one link; its name carries the live progress
-                  the narrow line can only truncate. */}
+                  the narrow line can only truncate. Everything drawn over it
+                  lets clicks fall through to the link, except the row's own
+                  action controls, so empty space anywhere in the card opens
+                  the cluster. */}
               <Link to={`?cluster=${encodeURIComponent(cluster.id)}`} aria-label={preparing ? `${open}: Preparing first data, ${firstSyncProgressText(cluster.sync?.progress)}` : open} className="absolute inset-0 rounded-card focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent" />
-              <div className={`relative ${rowColumns}`}>
+              <div data-row-grid className={`pointer-events-none relative ${rowColumns}`}>
                 <div className="pointer-events-none relative min-w-0 space-y-1">
                   <h2 className="break-words text-sm font-semibold text-ink-50">{cluster.display_name || cluster.id}</h2>
                   <p className="break-all font-mono text-2xs text-ink-300">{cluster.id}</p>
@@ -103,7 +107,9 @@ export function KubernetesFleet({ clusters, reports = {}, notice, retry, retryin
                 </div>
                 <div data-health-cell className="pointer-events-none relative min-w-0 space-y-2">
                   <span data-sync-state-label className={stateInfo.pill}>{stateInfo.label}</span>
-                  {cluster.health === "unreachable" && <p className="text-2xs text-sev-warning">The cluster did not respond.</p>}
+                  {cluster.health === "unreachable" && (connectorExplained(cluster.error)
+                    ? <div data-connector-detail={cluster.error.code} className="space-y-0.5 text-2xs"><p className="text-sev-warning">{cluster.error.message}</p>{cluster.error.action && <p className="text-ink-300">{cluster.error.action}</p>}</div>
+                    : <p className="text-2xs text-sev-warning">The cluster did not respond.</p>)}
                 </div>
                 <div className="pointer-events-none relative"><FleetRatio label="Ready nodes" part={cluster.ready_nodes} total={cluster.nodes} state={ratioState} /></div>
                 <div className="pointer-events-none relative"><FleetRatio label="Running pods" part={cluster.running_pods} total={cluster.pods} state={ratioState} /></div>
@@ -111,10 +117,10 @@ export function KubernetesFleet({ clusters, reports = {}, notice, retry, retryin
                   {cluster.health === "unreachable" && !report ? <span>Unavailable</span> : preparing ? <span>Waiting for first data</span> : ready ? <><p className={cluster.warnings > 0 ? "text-sev-warning" : undefined}>{cluster.warnings} warnings</p>{typeof cluster.broken === "number" && cluster.broken > 0 && <p className="text-sev-critical">{cluster.broken} broken</p>}{cluster.last_change_at && Number.isFinite(Date.parse(cluster.last_change_at)) && <p>Last change {Math.max(0, Math.floor((Date.now() - Date.parse(cluster.last_change_at)) / 60_000))} min ago</p>}</> : <span>{notReadyLabel}</span>}
                 </div>
                 <div className="pointer-events-none relative min-w-0 space-y-1 text-2xs text-ink-300">
-                  {preparing ? <p>Preparing first data</p> : <p>{isZeroTime(cluster.observed_at) ? "Snapshot unavailable" : new Date(cluster.observed_at).toLocaleTimeString()}</p>}
+                  {preparing ? <p>Preparing first data</p> : <p>{isZeroTime(cluster.observed_at) ? "Snapshot unavailable" : clockLabel(cluster.observed_at, {})}</p>}
                 </div>
-                <div className="relative flex items-center justify-end gap-2">
-                  {cluster.health === "unreachable" ? <button type="button" className="btn" disabled={retrying} onClick={retry}><RefreshCw size={12} aria-hidden="true" />Retry</button> : <Link className="btn whitespace-nowrap" to={`?cluster=${encodeURIComponent(cluster.id)}&view=issues`}><AlertTriangle size={12} aria-hidden="true" />Review issues</Link>}
+                <div data-actions-cell className="pointer-events-none relative flex items-center justify-end gap-2">
+                  {cluster.health === "unreachable" ? <button type="button" className="btn pointer-events-auto" disabled={retrying} onClick={retry}><RefreshCw size={12} aria-hidden="true" />Retry</button> : <Link className="btn pointer-events-auto whitespace-nowrap" to={`?cluster=${encodeURIComponent(cluster.id)}&view=issues`}><AlertTriangle size={12} aria-hidden="true" />Review issues</Link>}
                   <ChevronRight size={16} aria-hidden="true" className="pointer-events-none shrink-0 text-ink-300" />
                 </div>
               </div>
@@ -142,6 +148,15 @@ function FirstSyncLine({ progress }: { progress?: KubernetesSyncProgress }) {
     {parts?.counts.map((count) => <span key={count} aria-hidden="true" data-first-sync-count className="shrink-0">{count}</span>)}
     <span id={labelID} className="sr-only">{readable}</span>
   </div>;
+}
+
+/**
+ * A connector that could not be built, or whose address was refused, is
+ * explained by the server in words an operator can act on; every other fault
+ * keeps the generic line.
+ */
+function connectorExplained(error: KubernetesClusterSummary["error"]): error is { code: string; message: string; action?: string } {
+  return Boolean(error?.message) && ["connector_configuration_invalid", "connector_endpoint_refused"].includes(error?.code ?? "");
 }
 
 type FleetRatioState = "measured" | "loading" | "unavailable" | "not-ready";

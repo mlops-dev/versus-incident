@@ -151,12 +151,7 @@ func nativeResourceService(t *testing.T, backend *nativeResourceBackend) *Servic
 
 func waitNativeCount(t *testing.T, value *atomic.Int32, want int32) {
 	t.Helper()
-	deadline := time.Now().Add(4 * time.Second)
-	for value.Load() != want {
-		if time.Now().After(deadline) {
-			t.Fatalf("native counter=%d want=%d", value.Load(), want)
-		}
-		time.Sleep(5 * time.Millisecond)
+	for wait := polling(t, "the native read counter to reach its expected value"); value.Load() != want; wait.next() {
 	}
 }
 
@@ -167,12 +162,19 @@ func TestNativeReadAdmissionHoldsTwoHundredHTTPBodies(t *testing.T) {
 	defer cancel()
 	var workers sync.WaitGroup
 	errs := make(chan error, MaxProcessLogReads)
+	// Each reader starts once the one before it holds its body open. Dialing
+	// all 200 at once overflows the test listener's accept queue, which the
+	// operating system caps (128 on macOS), and the extra connections are
+	// reset before the server sees them; that measures the host, not the
+	// admission limit. Opening them one after another still ends with 200
+	// bodies held at the same time.
 	for i := 0; i < MaxProcessLogReads; i++ {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
 			errs <- service.streamPodLogs(ctx, PodLogStreamOptions{Namespace: "shop", Pod: "api", Container: "app"}, func(PodLogStreamEvent) error { return nil }, time.Minute, time.Minute, time.Minute, MaxLogStreamBytes)
 		}()
+		waitNativeCount(t, &backend.active, int32(i+1))
 	}
 	waitNativeCount(t, &backend.active, 200)
 	before := backend.opened.Load()
@@ -309,8 +311,7 @@ func TestNativeWorkloadWindowBoundsAndTimestampResume(t *testing.T) {
 
 func awaitNativeHistory(t *testing.T, service *Service, samples int) UsageHistory {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for {
+	for wait := polling(t, "the expected number of usage history samples"); ; wait.next() {
 		history, err := service.UsageHistory(logStreamTestContext(), "shop", "api-00")
 		if err != nil {
 			t.Fatal(err)
@@ -318,10 +319,6 @@ func awaitNativeHistory(t *testing.T, service *Service, samples int) UsageHistor
 		if len(history.Samples) == samples {
 			return history
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("eventual history samples=%d want%d", len(history.Samples), samples)
-		}
-		time.Sleep(20 * time.Millisecond)
 	}
 }
 
@@ -344,8 +341,7 @@ func TestNativeHistoryReplicaInterestAndRetention(t *testing.T) {
 	if _, err := viewer.UsageHistory(logStreamTestContext(), "shop", "api-00"); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(3 * time.Second)
-	for {
+	for wait := polling(t, "off-request drawer interest was not persisted"); ; wait.next() {
 		manifest, _, err := readUsageManifest(owner.usageProvider(), usageBridgePrefix(owner.cacheKey())+"interest")
 		if err != nil {
 			t.Fatal(err)
@@ -353,10 +349,6 @@ func TestNativeHistoryReplicaInterestAndRetention(t *testing.T) {
 		if len(manifest) == 1 {
 			break
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("off-request drawer interest was not persisted")
-		}
-		time.Sleep(10 * time.Millisecond)
 	}
 	owner.sampleUsageHistory(logStreamTestContext(), now)
 	owner.sampleUsageHistory(logStreamTestContext(), now.Add(10*time.Second))
@@ -461,7 +453,7 @@ func TestNativeHistoryCapacityUsesBoundedSharedManifest(t *testing.T) {
 
 func TestNativeBlockedMetricsDoesNotBlockCaptureOwner(t *testing.T) {
 	now := time.Now().UTC()
-	backend := &nativeResourceBackend{records: workloadStreamRecords("StatefulSet", 1, 1), block: true, started: make(chan struct{})}
+	backend := &nativeResourceBackend{records: workloadStreamRecords("StatefulSet", 1, 1), block: true}
 	service := nativeResourceService(t, backend)
 	if _, _, err := service.IndexSnapshot(logStreamTestContext(), "Pod", "StatefulSet"); err != nil {
 		t.Fatalf("warm native index/discovery: %v", err)
@@ -471,6 +463,15 @@ func TestNativeBlockedMetricsDoesNotBlockCaptureOwner(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(logStreamTestContext())
 	defer cancel()
+	// A continuous owner refreshes its index from the inventory worker's
+	// published generation, as StartCapture runs it. The worker publishes the
+	// listed kinds before its optional metrics read, which this backend holds
+	// open, so the Pod listing is there to refresh from while metrics blocks.
+	service.startInventory(ctx)
+	eventually(t, "inventory worker to publish the Pod listing", func() bool {
+		generation, err := service.readInventory(context.WithValue(ctx, cachedCaptureContextKey{}, true))
+		return err == nil && generation.View.Kinds["Pod"].ObservedAt.After(now)
+	})
 	done := make(chan struct{})
 	loop := &captureLoop{ctx: ctx, cancel: cancel, done: done, owner: "native-owner", next: map[string]time.Time{}, success: map[string]time.Time{}, completed: map[string]time.Time{}, gapFrom: map[string]time.Time{}, status: CaptureStatus{Mode: "continuous"}}
 	for kind := range captureCadences {
@@ -482,6 +483,9 @@ func TestNativeBlockedMetricsDoesNotBlockCaptureOwner(t *testing.T) {
 		t.Fatal(err)
 	}
 	ticks := make(chan time.Time, 1)
+	// The worker's own metrics read may already be held open, so the sync
+	// point is a metrics request issued after the owner starts: its sampler's.
+	metricsBefore := backend.metrics.Load()
 	go func() {
 		defer close(done)
 		service.captureOwned(loop, store, time.Minute, 20*time.Millisecond, now.Add(time.Minute), ticks)
@@ -494,11 +498,7 @@ func TestNativeBlockedMetricsDoesNotBlockCaptureOwner(t *testing.T) {
 			t.Error("owner or blocked metrics goroutine leaked")
 		}
 	}()
-	select {
-	case <-backend.started:
-	case <-time.After(2 * time.Second):
-		t.Fatal("metrics request never started")
-	}
+	eventually(t, "the owner's sampler to open a metrics request", func() bool { return backend.metrics.Load() > metricsBefore })
 	index, _ := service.indexes.ForScope(service.indexScope())
 	// The actual owner must refresh a stale Pod index while metrics is blocked.
 	if err := index.Refresh(ctx, "Pod", 0, now.Add(-time.Minute), func(context.Context) ([]kubeindex.Record, bool, error) { return backend.records[1:], true, nil }); err != nil {
@@ -506,18 +506,17 @@ func TestNativeBlockedMetricsDoesNotBlockCaptureOwner(t *testing.T) {
 	}
 	loop.mu.Lock()
 	loop.next["Pod"] = now.Add(-time.Second)
+	before := loop.completed["Pod"]
 	loop.mu.Unlock()
 	ticks <- time.Now()
-	deadline := time.Now().Add(time.Second)
-	for {
-		observed := index.Snapshot().Kinds["Pod"].ObservedAt
-		if observed.After(now) {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("blocked native metrics request stalled owner Pod refresh")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	t.Log("actual captureOwned refreshes native Pod LIST while metrics HTTP body is blocked; cancellation joins sampler and lease-renewal children")
+	// The worker relists Pods on its own cycles too, so a fresh index alone
+	// does not prove the owner ran: only an owner capture cycle records a
+	// completed Pod capture.
+	eventually(t, "owner Pod capture while metrics is blocked", func() bool {
+		loop.mu.Lock()
+		completed := loop.completed["Pod"]
+		loop.mu.Unlock()
+		return completed.After(before) && index.Snapshot().Kinds["Pod"].ObservedAt.After(now)
+	})
+	t.Log("actual captureOwned refreshes the Pod index from the published listing while the metrics HTTP body is blocked; cancellation joins sampler and lease-renewal children")
 }

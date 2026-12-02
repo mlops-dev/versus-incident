@@ -29,6 +29,12 @@ var ErrEvidenceCursorExpired = fmt.Errorf("%w: page cursor no longer matches the
 var ErrEvidenceConflict = errors.New("storage: evidence checkpoint conflict")
 var ErrEvidenceLimit = errors.New("storage: evidence operation exceeds budget")
 
+// ErrEvidenceSavedInParts accompanies a failed save that did not commit its
+// capture but had first saved every one of the capture's own journal records
+// in parts. The next capture's save adopts those parts, so no observed change
+// of the failed capture is lost. The error also wraps the failure itself.
+var ErrEvidenceSavedInParts = errors.New("storage: capture journal saved in parts for the next capture to adopt")
+
 // ErrEvidenceUnstorable is a save the store cannot hold as given, such as text
 // the database refuses. It is invalid evidence, and a retry of the same batch
 // cannot succeed.
@@ -45,6 +51,13 @@ type evidenceReadContextKey struct{}
 // Collection checkpoints and writes retain the writer pool.
 func EvidenceReadContext(ctx context.Context) context.Context {
 	return context.WithValue(ctx, evidenceReadContextKey{}, true)
+}
+
+// EvidenceReadRequested reports whether ctx marks a read made for a page or
+// a report (see EvidenceReadContext).
+func EvidenceReadRequested(ctx context.Context) bool {
+	requested, _ := ctx.Value(evidenceReadContextKey{}).(bool)
+	return requested
 }
 
 // EvidenceStore is optional. Scope is explicit even when a provider is wrapped.
@@ -187,16 +200,61 @@ type EvidenceBatch struct {
 	Coverage             map[string]EvidenceInterval
 	GuardKey             string
 	GuardExpected        []byte
-	ID                   string
-	Expected             string
-	At                   time.Time
-	Epoch                string
+	// GuardOwner, when set, fences the save by who holds the lease rather
+	// than by its exact bytes: the JSON document at GuardKey must name
+	// GuardOwner in its Owner field, and its Expires time must not have
+	// passed. The holder's own renewals then never conflict with its save.
+	GuardOwner string
+	ID         string
+	Expected   string
+	At         time.Time
+	Epoch      string
 	// Only sufficient successful observations may advance CoveredThrough.
 	// A partial batch can add findings but cannot close absent issues.
 	CoveredThrough time.Time
-	Records        []EvidenceRecord
-	Issues         []EvidenceIssue
+	// HoldOpen names roots, by UID, whose open issues this capture may not
+	// resolve: their evidence was incomplete, so their absence proves
+	// nothing. Other issues still resolve by CoveredThrough.
+	HoldOpen []string `json:",omitempty"`
+	// ChangeLimit bounds the issue changes one save applies; zero is
+	// DefaultEvidenceChangeLimit. Within it come, in order, the openings and
+	// changes of issues the capture reports, then the observations due on the
+	// heartbeat (oldest first), then resolutions (oldest last sighting
+	// first), of which at most MaxCatchUpResolutionsPerSave are catch-up
+	// resolutions; a catch-up over that cap waits while recent resolutions
+	// still apply. The rest wait for a later capture, and CoveredThrough is
+	// not recorded while a resolution waits.
+	ChangeLimit int `json:",omitempty"`
+	// CaptureInterval is how often the producer captures. When set, an issue
+	// the previous saved capture already missed by more than three intervals
+	// is resolved one interval after its last sighting (never after
+	// CoveredThrough), and its record is a catch-up resolution that history
+	// counts leave out.
+	CaptureInterval time.Duration `json:",omitempty"`
+	Records         []EvidenceRecord
+	Issues          []EvidenceIssue
+	// catchUpBatch, set by a store for its own save, lowers
+	// MaxCatchUpResolutionsPerSave for this save; see catchUpLimit.
+	catchUpBatch int
 }
+
+// DefaultEvidenceChangeLimit is the most issue changes one save applies when
+// the batch sets no limit: as many as a capture at the record limit can
+// carry, so a healthy save is never spread over captures. A producer lowers
+// it after failed saves, and a backlog of resolutions larger than it is
+// spread over captures.
+const DefaultEvidenceChangeLimit = MaxEvidenceBatchRecords
+
+// MaxCatchUpResolutionsPerSave is the most catch-up resolutions one save
+// applies, so a backlog of long-gone issues drains over several saves rather
+// than in one large one.
+const MaxCatchUpResolutionsPerSave = 2000
+
+// EvidenceIssueCaughtUp is the type of the record of an issue resolved long
+// after it was last seen, when the resolution catches up with a backlog.
+// It is kept apart from issue_resolved so that history counts and readers of
+// recent changes do not take a backlog for a burst of recoveries.
+const EvidenceIssueCaughtUp = "issue_resolved_catch_up"
 
 type EvidenceQuery struct {
 	Authorities map[string]EvidenceAuthority
@@ -231,6 +289,10 @@ type EvidenceQuery struct {
 	Type   string
 	Limit  int
 	Cursor string
+	// ItemsOnly asks for the page's items without its totals, for a caller
+	// that only looks rows up. A provider may skip the count read, leaving
+	// Total and Counts empty; the items and Next are unchanged.
+	ItemsOnly bool
 }
 
 type EvidencePage struct {
@@ -253,6 +315,12 @@ type EvidencePage struct {
 
 type evidenceState struct {
 	updatedOccurrences map[string]struct{}
+	// storedIssues are the issue rows a database save read before applying
+	// the capture, by occurrence; nil elsewhere.
+	storedIssues map[string]storedIssue
+	// caughtUp holds the occurrences the last applied capture resolved with
+	// a catch-up resolution, and when.
+	caughtUp           map[string]time.Time
 	RootLatest         map[string]string
 	RootCenters        map[string][]string
 	Occurrences        map[string]EvidenceIssue
@@ -379,7 +447,7 @@ func validEvidenceBatch(batch EvidenceBatch) error {
 			return ErrInvalidEvidence
 		}
 	}
-	if len(batch.GuardKey) > 1024 || len(batch.GuardExpected) > 16<<10 || len(batch.Expected) > 256 {
+	if len(batch.GuardKey) > 1024 || len(batch.GuardExpected) > 16<<10 || len(batch.GuardOwner) > 256 || len(batch.Expected) > 256 {
 		return ErrEvidenceLimit
 	}
 	if batch.HistoricalOnly && (!batch.CoveredThrough.IsZero() || len(batch.Coverage) > 0) {
@@ -473,6 +541,7 @@ func applyEvidence(state *evidenceState, batch EvidenceBatch) ([]EvidenceRecord,
 		return nil, ErrInvalidEvidence
 	}
 	state.updatedOccurrences = map[string]struct{}{}
+	state.caughtUp = nil
 	if state.Checkpoint.Generation != batch.Generation {
 		return nil, ErrEvidenceConflict
 	}
@@ -554,6 +623,16 @@ func applyEvidence(state *evidenceState, batch EvidenceBatch) ([]EvidenceRecord,
 	sort.Strings(state.Checkpoint.Kinds)
 	added := append([]EvidenceRecord(nil), batch.Records...)
 	present := map[string]bool{}
+	budget := batch.ChangeLimit
+	if budget <= 0 {
+		budget = DefaultEvidenceChangeLimit
+	}
+	type seenIssue struct {
+		observed, active          EvidenceIssue
+		exists, changed, advanced bool
+		apply, observe            bool
+	}
+	seen := []seenIssue{}
 	for _, observed := range batch.Issues {
 		if batch.HistoricalOnly {
 			observed.ObservationOnly = true
@@ -593,8 +672,49 @@ func applyEvidence(state *evidenceState, batch EvidenceBatch) ([]EvidenceRecord,
 		}
 		advanced := !exists || observed.LastSeen.Sub(state.LastObservations[active.OccurrenceID]) >= heartbeat
 		changed := !exists || active.Broken != observed.Broken || active.AuthorizationKind != observed.AuthorizationKind || !sameIssueEvidence(active.Payload, observed.Payload)
+		seen = append(seen, seenIssue{observed: observed, active: active, exists: exists, changed: changed, advanced: advanced})
+	}
+	// The limit is spent in order: openings and changes the capture reports,
+	// then due observations, oldest first, then resolutions.
+	used := 0
+	for i := range seen {
+		if seen[i].changed && used < budget {
+			seen[i].apply = true
+			used++
+		}
+	}
+	due := []int{}
+	for i := range seen {
+		if !seen[i].changed && seen[i].advanced {
+			due = append(due, i)
+		}
+	}
+	sort.SliceStable(due, func(a, b int) bool {
+		left, right := seen[due[a]], seen[due[b]]
+		leftAt, rightAt := state.LastObservations[left.active.OccurrenceID], state.LastObservations[right.active.OccurrenceID]
+		if !leftAt.Equal(rightAt) {
+			return leftAt.Before(rightAt)
+		}
+		return left.observed.Key < right.observed.Key
+	})
+	for _, i := range due {
+		if used < budget {
+			seen[i].observe = true
+			used++
+		}
+	}
+	for _, item := range seen {
+		observed, active := item.observed, item.active
+		if !item.exists && !item.apply {
+			// An opening over the limit waits for a later capture, which
+			// reports the issue again. Unless the capture gives the issue's
+			// first sighting, the occurrence then starts at that later
+			// capture. This happens only when more openings arrive than a
+			// lowered limit allows, after failed saves.
+			continue
+		}
 		eventType := "issue_observed"
-		if !exists {
+		if !item.exists {
 			active = observed
 			active.OccurrenceID = evidenceDigest(batch.ID, observed.Key)
 			active.FirstSeen = observed.FirstSeen
@@ -603,30 +723,75 @@ func applyEvidence(state *evidenceState, batch EvidenceBatch) ([]EvidenceRecord,
 			}
 			eventType = "issue_opened"
 		}
-		active.AuthorizationKind = observed.AuthorizationKind
-		active.Broken = observed.Broken
-		active.LastSeen, active.Epoch, active.Payload = observed.LastSeen, batch.Epoch, append(json.RawMessage(nil), observed.Payload...)
+		if item.changed && !item.apply {
+			// A change over the limit waits for a later capture; the issue
+			// is still seen now.
+			active.LastSeen = observed.LastSeen
+		} else {
+			active.AuthorizationKind = observed.AuthorizationKind
+			active.Broken = observed.Broken
+			active.LastSeen, active.Epoch, active.Payload = observed.LastSeen, batch.Epoch, append(json.RawMessage(nil), observed.Payload...)
+		}
 		state.Active[observed.Key] = active
 		state.Occurrences[active.OccurrenceID] = active
 		state.updatedOccurrences[active.OccurrenceID] = struct{}{}
-		if changed || advanced {
-			addOccurrenceObservation(state, active, state.Checkpoint.OccurrenceRevision, changed)
+		if item.apply || item.observe {
+			addOccurrenceObservation(state, active, state.Checkpoint.OccurrenceRevision, item.apply)
 		}
-		if changed {
+		if item.apply {
 			added = append(added, issueEvidence(active, batch, eventType))
 		}
 	}
+	resolutionWaits := false
 	if !batch.CoveredThrough.IsZero() {
+		held := map[string]bool{}
+		for _, uid := range batch.HoldOpen {
+			held[uid] = true
+		}
+		resolving := []string{}
 		for key, active := range state.Active {
-			if present[key] || !active.LastSeen.Before(batch.CoveredThrough) {
+			if present[key] || !active.LastSeen.Before(batch.CoveredThrough) || held[active.UID] {
 				continue
 			}
-			closed := batch.CoveredThrough
+			resolving = append(resolving, key)
+		}
+		sort.Slice(resolving, func(a, b int) bool {
+			left, right := state.Active[resolving[a]], state.Active[resolving[b]]
+			if !left.LastSeen.Equal(right.LastSeen) {
+				return left.LastSeen.Before(right.LastSeen)
+			}
+			// The database store reads waiting issues in this order.
+			return left.OccurrenceID < right.OccurrenceID
+		})
+		caughtUp := 0
+		for _, key := range resolving {
+			if used >= budget {
+				resolutionWaits = true
+				break
+			}
+			active := state.Active[key]
+			closed, eventType := evidenceResolution(active.LastSeen, state.Checkpoint.At, batch)
+			if eventType == EvidenceIssueCaughtUp {
+				if caughtUp >= batch.catchUpLimit() {
+					// A later save catches it up; the recent resolutions
+					// after it in this order still apply now.
+					resolutionWaits = true
+					continue
+				}
+				caughtUp++
+			}
+			used++
+			if eventType == EvidenceIssueCaughtUp {
+				if state.caughtUp == nil {
+					state.caughtUp = map[string]time.Time{}
+				}
+				state.caughtUp[active.OccurrenceID] = closed
+			}
 			active.ClosedAt = &closed
 			state.Occurrences[active.OccurrenceID] = active
 			state.updatedOccurrences[active.OccurrenceID] = struct{}{}
 			addOccurrenceObservation(state, active, state.Checkpoint.OccurrenceRevision, true)
-			added = append(added, issueEvidence(active, batch, "issue_resolved"))
+			added = append(added, issueEvidence(active, batch, eventType))
 			delete(state.Active, key)
 		}
 	}
@@ -646,11 +811,31 @@ func applyEvidence(state *evidenceState, batch EvidenceBatch) ([]EvidenceRecord,
 		state.Checkpoint.StartedAt = batch.At
 	}
 	state.Checkpoint.ID, state.Checkpoint.At = batch.ID, batch.At
-	if batch.CoveredThrough.After(state.Checkpoint.CoveredThrough) {
+	if batch.CoveredThrough.After(state.Checkpoint.CoveredThrough) && !resolutionWaits {
 		state.Checkpoint.CoveredThrough = batch.CoveredThrough
 	}
 	updateOccurrenceLookups(state)
 	return added, nil
+}
+
+// evidenceResolution is when an issue last seen at lastSeen resolves under
+// the batch's coverage, and the type of its record. previous is when the last
+// saved capture was taken. An issue that capture already missed by more than
+// three capture intervals was gone well before this one, so it resolves one
+// interval after its last sighting (never after the coverage), with a
+// catch-up record. Any other issue resolves at the coverage, however long
+// the gap between saved captures (a save backoff, a restart or a lease
+// handover); with no earlier capture, none is a catch-up.
+func evidenceResolution(lastSeen, previous time.Time, batch EvidenceBatch) (time.Time, string) {
+	interval := batch.CaptureInterval
+	if interval <= 0 || previous.IsZero() || previous.Sub(lastSeen) <= 3*interval {
+		return batch.CoveredThrough, "issue_resolved"
+	}
+	closed := lastSeen.Add(interval)
+	if closed.After(batch.CoveredThrough) {
+		closed = batch.CoveredThrough
+	}
+	return closed, EvidenceIssueCaughtUp
 }
 
 // Poll timestamps describe occurrence freshness, not a new evidence payload.
@@ -678,25 +863,29 @@ func pinIssueBreakTime(previous, current json.RawMessage) json.RawMessage {
 }
 
 func sameIssueEvidence(a, b json.RawMessage) bool {
-	normalize := func(raw json.RawMessage) []byte {
-		var value map[string]any
-		decoder := json.NewDecoder(bytes.NewReader(raw))
-		decoder.UseNumber()
-		if decoder.Decode(&value) != nil || value == nil {
-			return raw
-		}
-		delete(value, "first_seen")
-		delete(value, "last_seen")
-		delete(value, "count")
-		// These are mutable measurements, not occurrence identity or lifecycle.
-		delete(value, "evidence")
-		for _, field := range []string{"examples", "of", "changes", "more_changes", "history", "gaps", "rebuilt", "untracked", "partial", "pending"} {
-			delete(value, field)
-		}
-		normalized, _ := json.Marshal(value)
-		return normalized
+	return bytes.Equal(issueEvidenceIdentity(a), issueEvidenceIdentity(b))
+}
+
+// issueEvidenceIdentity is an issue payload without its times and mutable
+// measurements: what makes two observations of an issue the same evidence.
+// A payload that is not a JSON object is its own identity.
+func issueEvidenceIdentity(raw json.RawMessage) []byte {
+	var value map[string]any
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if decoder.Decode(&value) != nil || value == nil {
+		return raw
 	}
-	return bytes.Equal(normalize(a), normalize(b))
+	delete(value, "first_seen")
+	delete(value, "last_seen")
+	delete(value, "count")
+	// These are mutable measurements, not occurrence identity or lifecycle.
+	delete(value, "evidence")
+	for _, field := range []string{"examples", "of", "changes", "more_changes", "history", "gaps", "rebuilt", "untracked", "partial", "pending"} {
+		delete(value, field)
+	}
+	normalized, _ := json.Marshal(value)
+	return normalized
 }
 
 func issueEvidence(issue EvidenceIssue, batch EvidenceBatch, eventType string) EvidenceRecord {
@@ -1016,9 +1205,26 @@ func blobEvidenceCommitUnfenced(ctx context.Context, p Provider, policy Evidence
 	if !ok {
 		return ErrUnsupported
 	}
+	// The whole history is one document here, so a capture larger than the
+	// store keeps is cut to its newest records before it is built into it.
+	offered := len(batch.Records)
+	dropped, newestDropped := trimCaptureToPolicy(&batch, policy)
+	if dropped > 0 {
+		warnCaptureTrimmed(inProcessCaptureTrimmed, scope, policy, offered, dropped)
+	}
 	for attempt := 0; attempt < 8; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		// The lease that fences the save can move while it runs, as the
+		// caller keeps collecting; each attempt is guarded by its current
+		// value, as every transaction of a Postgres save is.
+		if batch.KeepLease != nil && batch.GuardKey != "" {
+			expected, err := batch.KeepLease(ctx)
+			if err != nil {
+				return err
+			}
+			batch.GuardExpected = expected
 		}
 		raw, err := p.ReadBlob(key)
 		if err != nil {
@@ -1075,15 +1281,20 @@ func blobEvidenceCommitUnfenced(ctx context.Context, p Provider, policy Evidence
 			a, b := state.Records[i], state.Records[j]
 			return evidenceRetentionTime(a).Before(evidenceRetentionTime(b)) || evidenceRetentionTime(a).Equal(evidenceRetentionTime(b)) && a.ID < b.ID
 		})
-		if policy.Retention > 0 {
-			cutoff := batch.At.Add(-policy.Retention)
-			for len(state.Records) > 0 && (evidenceRetentionTime(state.Records[0]).Before(cutoff) || len(state.Records) > policy.MaxRecords) {
-				if state.Records[0].At.After(state.Checkpoint.PrunedThrough) {
-					state.Checkpoint.PrunedThrough = state.Records[0].At
-				}
-				state.Checkpoint.PruneRevision++
-				state.Records = state.Records[1:]
+		if dropped > 0 {
+			// The records cut from the capture count as pruned.
+			if newestDropped.At.After(state.Checkpoint.PrunedThrough) {
+				state.Checkpoint.PrunedThrough = newestDropped.At
 			}
+			state.Checkpoint.PruneRevision += uint64(dropped)
+		}
+		cutoff := batch.At.Add(-policy.Retention)
+		for len(state.Records) > 0 && (policy.Retention > 0 && evidenceRetentionTime(state.Records[0]).Before(cutoff) || policy.MaxRecords > 0 && len(state.Records) > policy.MaxRecords) {
+			if state.Records[0].At.After(state.Checkpoint.PrunedThrough) {
+				state.Checkpoint.PrunedThrough = state.Records[0].At
+			}
+			state.Checkpoint.PruneRevision++
+			state.Records = state.Records[1:]
 		}
 		pruneOccurrenceHistory(&state, policy, batch.At)
 		pruneEvidenceLatest(&state)
@@ -1119,12 +1330,12 @@ func blobEvidenceCommitUnfenced(ctx context.Context, p Provider, policy Evidence
 		var won bool
 		if batch.GuardKey != "" {
 			guarded, ok := p.(interface {
-				compareEvidenceBlob(string, []byte, []byte, string, []byte) (bool, error)
+				compareEvidenceBlob(string, []byte, []byte, string, []byte, string) (bool, error)
 			})
 			if !ok {
 				return ErrUnsupported
 			}
-			won, err = guarded.compareEvidenceBlob(key, raw, replacement, batch.GuardKey, batch.GuardExpected)
+			won, err = guarded.compareEvidenceBlob(key, raw, replacement, batch.GuardKey, batch.GuardExpected, batch.GuardOwner)
 		} else {
 			won, err = cas.CompareAndSwapBlob(key, raw, replacement)
 		}
@@ -1327,6 +1538,7 @@ func projectEvidenceAuthority(record EvidenceRecord, query EvidenceQuery) Eviden
 func (p *fileProvider) EvidencePolicy() EvidencePolicy {
 	return EvidencePolicy{Mode: "bounded_file", Retention: 24 * time.Hour, MaxRecords: 5000, MaxBytes: 4 << 20}
 }
+
 func (p *memoryProvider) EvidencePolicy() EvidencePolicy {
 	return EvidencePolicy{Mode: "ephemeral"}
 }
@@ -1498,10 +1710,10 @@ func blobEvidenceDelete(ctx context.Context, p Provider, scope EvidenceScope) er
 	return ErrEvidenceConflict
 }
 
-func (p *memoryProvider) compareEvidenceBlob(key string, expected, replacement []byte, guard string, guardExpected []byte) (bool, error) {
+func (p *memoryProvider) compareEvidenceBlob(key string, expected, replacement []byte, guard string, guardExpected []byte, guardOwner string) (bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if !bytes.Equal(p.blobs[guard], guardExpected) {
+	if !evidenceGuardHolds(p.blobs[guard], guardExpected, guardOwner) {
 		return false, ErrEvidenceConflict
 	}
 	current, exists := p.blobs[key]
@@ -1525,12 +1737,19 @@ func (p *memoryProvider) compareEvidenceBlob(key string, expected, replacement [
 	return true, nil
 }
 
-func (p *fileProvider) compareEvidenceBlob(key string, expected, replacement []byte, guard string, guardExpected []byte) (bool, error) {
+func (p *fileProvider) compareEvidenceBlob(key string, expected, replacement []byte, guard string, guardExpected []byte, guardOwner string) (bool, error) {
 	index, err := p.evidenceIndex()
 	if err != nil {
 		return false, err
 	}
-	target, guardPath := p.blobPath(key), p.blobPath(guard)
+	target, err := p.blobPath(key)
+	if err != nil {
+		return false, err
+	}
+	guardPath, err := p.blobPath(guard)
+	if err != nil {
+		return false, err
+	}
 	shard := func(path string) uint32 {
 		hash := fnv.New32a()
 		_, _ = hash.Write([]byte(path))
@@ -1550,7 +1769,7 @@ func (p *fileProvider) compareEvidenceBlob(key string, expected, replacement []b
 	if err != nil {
 		return false, err
 	}
-	if !bytes.Equal(guardData, guardExpected) {
+	if !evidenceGuardHolds(guardData, guardExpected, guardOwner) {
 		return false, ErrEvidenceConflict
 	}
 	return index.swap(context.Background(), key, expected, replacement, false)
@@ -1591,4 +1810,18 @@ func pruneEvidenceLatest(state *evidenceState) {
 			delete(state.Latest, id)
 		}
 	}
+}
+
+// evidenceGuardHolds reports whether the lease document current still fences
+// a save: by its holder and expiry when owner is set, otherwise by its exact
+// bytes.
+func evidenceGuardHolds(current, expected []byte, owner string) bool {
+	if owner == "" {
+		return bytes.Equal(current, expected)
+	}
+	var lease struct {
+		Owner   string
+		Expires time.Time
+	}
+	return json.Unmarshal(current, &lease) == nil && lease.Owner == owner && lease.Expires.After(time.Now())
 }

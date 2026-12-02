@@ -2,6 +2,7 @@ package kubernetes
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -18,7 +19,9 @@ import (
 	"github.com/VersusControl/versus-incident/pkg/kubernetes/breaklogs"
 
 	kubeindex "github.com/VersusControl/versus-incident/pkg/kubernetes/index"
+	"github.com/VersusControl/versus-incident/pkg/storage"
 	"github.com/VersusControl/versus-incident/pkg/tenancy"
+	"golang.org/x/time/rate"
 )
 
 const (
@@ -91,6 +94,8 @@ type PartialFailure struct {
 	Scope        string `json:"scope,omitempty"`
 	GroupVersion string `json:"group_version,omitempty"`
 	Class        string `json:"class"`
+	Kind         string `json:"kind,omitempty"`
+	Message      string `json:"message,omitempty"`
 }
 
 // ProjectedResource is a bounded safe view, never an arbitrary raw object.
@@ -178,6 +183,10 @@ type Overview struct {
 	Omitted           []string         `json:"omitted_categories,omitempty"`
 	Partial           []PartialFailure `json:"partial_failures,omitempty"`
 	Sync              SyncStatus       `json:"sync"`
+	// ClusterWide is false when the connector identity reads workloads only
+	// inside some namespaces; ReadableNamespaces then lists them, sorted.
+	ClusterWide        bool     `json:"cluster_wide"`
+	ReadableNamespaces []string `json:"readable_namespaces,omitempty"`
 }
 
 // ResourceUsage is one bounded exact pod or node Metrics API sample.
@@ -215,6 +224,12 @@ type Usage struct {
 	Truncated    bool                `json:"truncated"`
 	Omitted      []string            `json:"omitted_categories,omitempty"`
 	Partial      []PartialFailure    `json:"partial_failures,omitempty"`
+	// Metrics says why usage is or is not shown, from discovery and the last
+	// reads: "available", "syncing", "not_installed" (the cluster does not
+	// serve metrics.k8s.io), "forbidden" (served, but this identity may not
+	// read it) or "unavailable" (served and readable, but the last read
+	// failed; it is retried).
+	Metrics string `json:"metrics"`
 }
 
 type PodLogs struct {
@@ -249,11 +264,44 @@ type Scrubber interface{ Scrub(string) string }
 
 // Service owns all Kubernetes path construction, decoding, projection, and relationships.
 type Service struct {
-	evidenceHeartbeat      time.Duration
-	historySaveGrace       time.Duration
-	cadenceDivisor         int
-	workloadAuthority      inventoryAuthorityProofState
-	observationClock       func() time.Time
+	evidenceHeartbeat time.Duration
+	historySaveGrace  time.Duration
+	cadenceDivisor    int
+	// leaseTTL replaces inventoryLeaseTTL when set; tests shorten it to
+	// exercise a takeover without waiting a production lease out.
+	leaseTTL time.Duration
+	// leaseClock is this process's clock for inventory lease decisions; nil
+	// is the wall clock. Expiry itself is judged on the store's clock where
+	// the store has one.
+	leaseClock func() time.Time
+	// leaseSkew is the last measure of how far the store's clock is ahead of
+	// leaseClock.
+	leaseSkew storage.StoreClockSkew
+	// optionalStartWindow bounds how long a cycle starts optional kind reads;
+	// zero means the default window.
+	optionalStartWindow time.Duration
+	// restoreProofTime replaces the time a stored generation's restore proof
+	// may take, and readerProofTime the time a read waits for that proof,
+	// when set; tests use them to hold a proof open until an event.
+	restoreProofTime  time.Duration
+	readerProofTime   time.Duration
+	workloadAuthority inventoryAuthorityProofState
+	// namespaceReads holds one workload-read proof per namespace, for answers
+	// across all namespaces by an identity bound only inside namespaces.
+	namespaceReads *namespaceReadProofs
+	// registered marks a service a cluster registry serves. A registry starts
+	// capture before any reader can reach it, and until then its services serve
+	// no stored records they have not proved.
+	registered bool
+	// excluded holds the resources, by plural API name, configured never to
+	// be listed, and namespaces the namespaces configured to be read when the
+	// identity may read only inside some.
+	excluded         map[string]bool
+	namespaces       []string
+	observationClock func() time.Time
+	// alertBaselineClock times how long the issue alert baseline has stayed
+	// open; nil reads the wall clock. Tests inject it.
+	alertBaselineClock     func() time.Time
 	inventoryRestore       *inventoryRestoreAuthority
 	recovery               *clusterRecovery
 	issueAlertSink         func(context.Context, IssueAlert) (Outcome, error)
@@ -290,8 +338,38 @@ func (service *Service) SetScrubber(scrubber Scrubber) {
 }
 
 // NewService constructs a scoped read-only Kubernetes application service.
-func NewService(client *Client, scope Scope, discoveryTTL time.Duration) *Service {
-	return newService(context.Background(), client, scope, discoveryTTL)
+func NewService(client *Client, scope Scope, discoveryTTL time.Duration, options ...ServiceOption) *Service {
+	service := newService(context.Background(), client, scope, discoveryTTL)
+	for _, option := range options {
+		if option != nil {
+			option(service)
+		}
+	}
+	return service
+}
+
+// ServiceOption adjusts a service at construction. Options exist for test
+// fixtures only; no configuration file, environment variable or route sets
+// one.
+type ServiceOption func(*Service)
+
+// WithCaptureCadenceDivisor runs background inventory and capture collection
+// divisor times faster than production, so a fixture cluster can show several
+// autonomous cycles in seconds: collection cadences are divided, and the
+// client's list rate is multiplied so a cycle's reads keep up. Staleness and
+// gap thresholds keep the production cadence. A divisor of one or less keeps
+// the production pace, which is also what a service built without this
+// option uses.
+func WithCaptureCadenceDivisor(divisor int) ServiceOption {
+	return func(service *Service) {
+		if divisor <= 1 {
+			return
+		}
+		service.cadenceDivisor = divisor
+		if service.client != nil {
+			service.client.indexLimiter = rate.NewLimiter(rate.Limit(productionIndexRate*float64(divisor)), productionIndexBurst)
+		}
+	}
 }
 
 // NewServiceWithObservationClock injects evidence-read time for deterministic
@@ -320,14 +398,15 @@ func newService(parent context.Context, client *Client, scope Scope, discoveryTT
 		ctx, cancel = client.credentialEpochContext()
 	}
 	configured := scope.CredentialID
-	service := &Service{inventoryRestore: &inventoryRestoreAuthority{}, client: client, scope: scope, configuredCredentialID: configured, identity: &credentialEpoch{ctx: ctx, cancel: cancel}, ttl: discoveryTTL, mu: &sync.Mutex{}, cache: make(map[string]discoveryCacheEntry), discoveryCalls: map[string]*discoveryCall{}, indexes: kubeindex.NewUnboundedRegistry(16), inventoryLog: newInventoryKindLog(), changes: newChangeStoreState(), traffic: &trafficProviderState{}}
+	service := &Service{inventoryRestore: &inventoryRestoreAuthority{}, namespaceReads: &namespaceReadProofs{}, client: client, scope: scope, configuredCredentialID: configured, identity: &credentialEpoch{ctx: ctx, cancel: cancel}, ttl: discoveryTTL, mu: &sync.Mutex{}, cache: make(map[string]discoveryCacheEntry), discoveryCalls: map[string]*discoveryCall{}, indexes: kubeindex.NewUnboundedRegistry(16), inventoryLog: newInventoryKindLog(), changes: newChangeStoreState(), traffic: &trafficProviderState{}}
 	service.usageHistory = newUsageHistoryState()
 	if client != nil && client.credentials != nil {
 		initialization, stop := context.WithTimeout(parent, 10*time.Second)
-		if service.validateCredential(initialization) == nil {
+		if err := service.validateCredential(initialization); err == nil {
 			service.scope.CredentialID = service.captureCredentialID()
 		} else {
 			service.identity.mu.Lock()
+			service.identity.unreachable = errors.Is(err, ErrTokenEndpointUnavailable)
 			service.identity.retired = true
 			service.identity.cancel()
 			service.identity.mu.Unlock()
@@ -358,16 +437,18 @@ func (service *Service) Scoped(scope Scope) *Service {
 		configured = service.configuredCredentialID
 		scope.CredentialID = service.scope.CredentialID
 	}
-	scoped := &Service{client: service.client, scope: scope, identity: service.identity, configuredCredentialID: configured, readOrgs: readOrgs, ttl: service.ttl, mu: service.mu, cache: service.cache, discoveryCalls: service.discoveryCalls, scrubber: service.scrubber, indexes: service.indexes, inventoryLog: service.inventoryLog, changes: service.changes, traffic: service.traffic, logStreamContext: service.logStreamContext, captureMode: service.captureMode, logSources: service.breakLogSourceResolver()}
+	scoped := &Service{client: service.client, scope: scope, identity: service.identity, namespaceReads: service.namespaceReads, registered: service.registered, excluded: service.excluded, namespaces: service.namespaces, configuredCredentialID: configured, readOrgs: readOrgs, ttl: service.ttl, mu: service.mu, cache: service.cache, discoveryCalls: service.discoveryCalls, scrubber: service.scrubber, indexes: service.indexes, inventoryLog: service.inventoryLog, changes: service.changes, traffic: service.traffic, logStreamContext: service.logStreamContext, captureMode: service.captureMode, logSources: service.breakLogSourceResolver()}
 	scoped.inventoryRestore = service.inventoryRestore
 	scoped.persistentCredentialID = service.persistentCredentialID
 	scoped.observationClock = service.observationClock
+	scoped.alertBaselineClock = service.alertBaselineClock
 	scoped.recovery = service.recovery
 	scoped.issueAlertSink = service.issueAlertSink
 	scoped.usageHistory = service.usageHistory
 	scoped.evidenceHeartbeat = service.evidenceHeartbeat
 	scoped.historySaveGrace = service.historySaveGrace
 	scoped.cadenceDivisor = service.cadenceDivisor
+	scoped.optionalStartWindow = service.optionalStartWindow
 	if configured != service.configuredCredentialID && service.client != nil {
 		scoped.scope.CredentialID = scoped.captureCredentialID()
 		scoped.persistentCredentialID = scoped.captureCredentialIDAtGeneration(0)
@@ -409,6 +490,41 @@ type ServiceRegistry struct {
 	resolveLocks   sync.Map
 	usageHistory   *usageHistoryState
 	recoveries     map[string]*clusterRecovery
+	// lifetime bounds the resolves requests start in the background; Close
+	// cancels it, so no rebuild keeps dialing after the registry closed.
+	lifetime     context.Context
+	stopLifetime context.CancelFunc
+	// stopSweep ends the removed-cluster sweep; removedSweepFailing is,
+	// per org, whether its last sweep failed.
+	stopSweep           context.CancelFunc
+	removedSweepFailing map[string]bool
+	// provider is the store SetChangeStorage installed; the removed-cluster
+	// sweep uses it even when no cluster service is built.
+	provider storage.Provider
+}
+
+func (registry *ServiceRegistry) isClosed() bool {
+	registry.mu.Lock()
+	defer registry.mu.Unlock()
+	return registry.closed
+}
+
+// resolveContext is the context a background resolve runs under: the
+// registry's lifetime, bounded by the resolve timeout.
+func (registry *ServiceRegistry) resolveContext() (context.Context, context.CancelFunc) {
+	if registry == nil {
+		return context.WithTimeout(context.Background(), 10*time.Second)
+	}
+	registry.mu.Lock()
+	if registry.lifetime == nil {
+		registry.lifetime, registry.stopLifetime = context.WithCancel(context.Background())
+		if registry.closed {
+			registry.stopLifetime()
+		}
+	}
+	lifetime := registry.lifetime
+	registry.mu.Unlock()
+	return context.WithTimeout(lifetime, 10*time.Second)
 }
 
 func NewServiceRegistry(base *Service) *ServiceRegistry {
@@ -455,10 +571,11 @@ func NewClusterRegistryWithScope(multiple bool, entries []ClusterEntry, scope te
 		if entry.Service != nil {
 			r := registry.recoveries[entry.Info.ID]
 			if r == nil {
-				r = &clusterRecovery{}
+				r = &clusterRecovery{cluster: entry.Info.ID}
 				registry.recoveries[entry.Info.ID] = r
 			}
 			entry.Service.recovery = r
+			entry.Service.registered = true
 			entry.Service.usageHistory = registry.usageHistory
 			entry.Service.readOrgs = tenancy.TrustedOrgScope(registry.bootScope, entry.Service.scope.OrgID).OrgIDs()
 			registry.services[entry.Service.cacheKey()] = entry.Service
@@ -519,7 +636,10 @@ func (registry *ServiceRegistry) LocalReportService(orgID, clusterID string) (*S
 		if entry.Info.ID != clusterID {
 			continue
 		}
-		if entry.Err != nil || entry.Service == nil {
+		if entry.Err != nil {
+			return nil, connectorBuildFailure(entry.Err)
+		}
+		if entry.Service == nil {
 			return nil, ErrClusterUnavailable
 		}
 		scope := entry.Service.scope
@@ -531,13 +651,53 @@ func (registry *ServiceRegistry) LocalReportService(orgID, clusterID string) (*S
 	return nil, ErrClusterNotFound
 }
 
+// heldAttemptGrace is how long a request that starts a credential rebuild
+// waits for it before it is given the held answer. The rebuild carries on
+// under its own bound and installs its result for later requests.
+const heldAttemptGrace = time.Second
+
 func (registry *ServiceRegistry) ResolveCluster(orgID, clusterID string) (*Service, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	return registry.resolveCluster(ctx, orgID, clusterID)
+	type resolved struct {
+		service *Service
+		err     error
+	}
+	held := make(chan error, 1)
+	done := make(chan resolved, 1)
+	ctx, cancel := registry.resolveContext()
+	go func() {
+		defer cancel()
+		service, err := registry.resolveCluster(ctx, orgID, clusterID, held)
+		if err != nil && errors.Is(err, context.Canceled) && registry.isClosed() {
+			// Close cancelled the resolve: the cluster is no longer served.
+			err = ErrClusterUnavailable
+		}
+		done <- resolved{service, err}
+	}()
+	select {
+	case result := <-done:
+		return result.service, result.err
+	case answer := <-held:
+		// This request started a credential rebuild. A quick one still
+		// serves it; one that waits on a host that does not answer leaves
+		// this request with the held answer instead.
+		timer := time.NewTimer(heldAttemptGrace)
+		defer timer.Stop()
+		select {
+		case result := <-done:
+			return result.service, result.err
+		case <-timer.C:
+			return nil, answer
+		}
+	}
 }
 
-func (registry *ServiceRegistry) resolveCluster(ctx context.Context, orgID, clusterID string) (*Service, error) {
+// resolveCluster returns the cluster's service for orgID, rebuilding its
+// credential epoch when the current one was retired. held is set for a user
+// request: such a request never queues behind a rebuild in flight or a
+// closed gate; it gets the held answer at once, and when it starts a rebuild
+// itself the held answer is sent on held. The supervisor passes nil and
+// waits for the outcome.
+func (registry *ServiceRegistry) resolveCluster(ctx context.Context, orgID, clusterID string, held chan<- error) (*Service, error) {
 	if registry == nil {
 		return nil, ErrClusterNotFound
 	}
@@ -558,9 +718,13 @@ func (registry *ServiceRegistry) resolveCluster(ctx context.Context, orgID, clus
 		clusterID = registry.entries[0].Info.ID
 	}
 	found := false
+	var recovery *clusterRecovery
 	for _, entry := range registry.entries {
 		if entry.Info.ID == clusterID {
 			found = true
+			if entry.Service != nil {
+				recovery = entry.Service.recovery
+			}
 			break
 		}
 	}
@@ -571,22 +735,35 @@ func (registry *ServiceRegistry) resolveCluster(ctx context.Context, orgID, clus
 	registry.mu.Unlock()
 	value, _ := registry.resolveLocks.LoadOrStore(clusterID, make(chan struct{}, 1))
 	gate := value.(chan struct{})
-	select {
-	case gate <- struct{}{}:
-		defer func() { <-gate }()
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	if held == nil {
+		select {
+		case gate <- struct{}{}:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	} else if err := acquireForRequest(ctx, gate, recovery, orgID); err != nil {
+		return nil, err
 	}
+	defer func() { <-gate }()
 	registry.mu.Lock()
 	var previous *Service
+	var buildErr error
 	for _, entry := range registry.entries {
-		if entry.Info.ID == clusterID && entry.Err == nil {
-			previous = entry.Service
-			break
+		if entry.Info.ID != clusterID {
+			continue
 		}
+		if entry.Err != nil {
+			buildErr = connectorBuildFailure(entry.Err)
+			continue
+		}
+		previous = entry.Service
+		break
 	}
 	closed := registry.closed
 	registry.mu.Unlock()
+	if !closed && previous == nil && buildErr != nil {
+		return nil, buildErr
+	}
 	if closed || previous == nil {
 		return nil, ErrClusterUnavailable
 	}
@@ -595,39 +772,86 @@ func (registry *ServiceRegistry) resolveCluster(ctx context.Context, orgID, clus
 	// material deliberately survives a transient provider failure, so a request must
 	// not become the probe that discovers recovery: only the supervised retry after
 	// the cooldown expires, or a committed publication, may clear it.
-	if previous.recovery.requestGate(orgID) {
+	if gated := previous.recovery.requestGateError(orgID); gated != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		return nil, ErrCredentialUnavailable
+		return nil, gated
+	}
+	// With no token to send, validating may wait on the token host. The
+	// validation is marked as an attempt in flight first, so user requests
+	// that arrive meanwhile get the held answer at once instead of queueing
+	// on the resolve lock behind it.
+	if previous.client != nil {
+		if pending, ok := previous.client.credentials.(interface{ pendingError() error }); ok {
+			if err := pending.pendingError(); err != nil {
+				previous.recovery.beginAttempt(orgID, err)
+				defer previous.recovery.endAttempt()
+			}
+		}
 	}
 	fresh := previous
-	if err := previous.validateCredential(ctx); err != nil {
-		if ctx.Err() != nil {
+	validate := ctx
+	if held != nil {
+		// A user request does not wait out a token refresh in flight.
+		validate = withTokenWait(ctx, heldAttemptGrace)
+	}
+	err := previous.validateCredential(validate)
+	if err == nil && previous.endIfUpgradeReady() {
+		// The token was proven after start: this request runs on the
+		// successor epoch, under the proven identity's keys.
+		err = commitConflictError{cause: errEpochUpgraded}
+	}
+	if err != nil {
+		if abandonedAttempt(ctx, err) {
 			return nil, ctx.Err()
 		}
 		previous.identity.mu.Lock()
 		retired := previous.identity.retired
 		renewal := previous.identity.renewal
+		upgraded := previous.identity.upgraded
 		previous.identity.mu.Unlock()
 		if !retired {
 			return nil, err
 		}
-		if time.Now().Before(previous.recovery.deadline()) {
-			return nil, ErrCredentialUnavailable
+		if upgraded {
+			// The same token was proven: the successor needs no backoff and
+			// no probe of a token the cluster already accepted.
+			renewal = true
+		} else {
+			if time.Now().Before(previous.recovery.deadline()) {
+				return nil, previous.recovery.gatedError(orgID)
+			}
+			previous.recovery.reserveReplacement(renewal)
 		}
-		previous.recovery.reserveReplacement(renewal)
+		previous.recovery.noteRebuild(renewal)
+		previous.recovery.beginAttempt(orgID, err)
+		defer previous.recovery.endAttempt()
+		if held != nil {
+			held <- previous.recovery.gatedError(orgID)
+		}
 		scope := previous.Scope()
 		// Replacements fence delayed responses even when a provider returns the same bearer.
 		previous.client.authGeneration.Add(1)
 		fresh = newService(ctx, previous.client, scope, previous.ttl)
 		fresh.observationClock = previous.observationClock
+		fresh.alertBaselineClock = previous.alertBaselineClock
 		fresh.evidenceHeartbeat = previous.evidenceHeartbeat
 		fresh.historySaveGrace = previous.historySaveGrace
 		fresh.cadenceDivisor = previous.cadenceDivisor
+		fresh.optionalStartWindow = previous.optionalStartWindow
 		fresh.recovery = previous.recovery
+		// The successor keeps the inventory logger, so a failure that lasts
+		// across a credential rotation is not warned about again.
+		fresh.inventoryLog = previous.inventoryLog
 		if err := fresh.validateCredential(ctx); err != nil {
 			fresh.identity.cancel()
+			// A caller that stopped waiting is no evidence about the
+			// credential: the gate state is left alone, and the supervisor
+			// records its own attempt's failure.
+			if abandonedAttempt(ctx, err) {
+				return nil, ctx.Err()
+			}
 			previous.recovery.failed(err, previous.client, orgID)
 			return nil, err
 		}
@@ -645,6 +869,9 @@ func (registry *ServiceRegistry) resolveCluster(ctx context.Context, orgID, clus
 			cancelProbe()
 			if probeErr != nil {
 				fresh.identity.cancel()
+				if abandonedAttempt(ctx, probeErr) {
+					return nil, ctx.Err()
+				}
 				previous.recovery.failed(probeErr, previous.client, orgID)
 				return nil, probeErr
 			}
@@ -659,6 +886,8 @@ func (registry *ServiceRegistry) resolveCluster(ctx context.Context, orgID, clus
 		fresh.SetChangeStorage(provider)
 		previous.changes.mu.Lock()
 		fresh.changes.evidenceEnabled = previous.changes.evidenceEnabled
+		fresh.registered = previous.registered
+		fresh.excluded, fresh.namespaces = previous.excluded, previous.namespaces
 		previous.changes.mu.Unlock()
 		registry.mu.Lock()
 		oldServices := []*Service{}
@@ -682,7 +911,22 @@ func (registry *ServiceRegistry) resolveCluster(ctx context.Context, orgID, clus
 		case <-drained:
 		case <-ctx.Done():
 			fresh.identity.cancel()
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				// The collection being replaced did not stop in time, which
+				// says nothing about the credential. It is named for what it
+				// waited on, so the answer never sends anyone to rotate it.
+				// Only the supervisor records it: a caller whose own wait ran
+				// out leaves no trace in the recovery state.
+				return nil, previous.rebuildStalled(oldServices)
+			}
 			return nil, ctx.Err()
+		}
+		if upgraded && fresh.inheritsInventoryFrom(previous) {
+			// The same token, now proven, or a renewed token proven for the
+			// same principal: once the old workers stopped, the successor
+			// takes the inventory they collected, so it shows it at once
+			// rather than starting a first sync.
+			fresh.inheritInventory(previous)
 		}
 		previous.client.metadataMu.Lock()
 		clear(previous.client.metadataDenied)
@@ -737,6 +981,34 @@ func (registry *ServiceRegistry) resolveCluster(ctx context.Context, orgID, clus
 	return service, nil
 }
 
+// acquireForRequest takes the cluster's resolve lock for a user request.
+// While the gate is closed or a credential rebuild is in flight, the request
+// gets the held answer at once instead of queueing behind the rebuild.
+func acquireForRequest(ctx context.Context, gate chan struct{}, recovery *clusterRecovery, orgID string) error {
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if gated := recovery.requestGateError(orgID); gated != nil {
+			return gated
+		}
+		select {
+		case gate <- struct{}{}:
+			return nil
+		default:
+		}
+		if recovery.attemptInFlight() {
+			return recovery.gatedError(orgID)
+		}
+		select {
+		case gate <- struct{}{}:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
 func (registry *ServiceRegistry) Resolve(scope Scope) *Service {
 	service, _ := registry.ResolveCluster(scope.OrgID, scope.ClusterID)
 	return service
@@ -776,12 +1048,39 @@ func (service *Service) Discover(ctx context.Context) (result Discovery, resultE
 	ctx, cancelIdentity := service.credentialContext(ctx)
 	defer cancelIdentity()
 	credentialCtx := ctx
-	defer func() {
+	// roundTripTimeout keeps a group-list failure whose deadline fired inside
+	// the Kubernetes round trip. The discovery records it as partial and goes
+	// on; when the closing check then meets the same spent deadline, the
+	// answer still names the API server, not Versus.
+	var roundTripTimeout error
+	// closeDiscovery is the last word on a discovery: a failed one returns no
+	// resources, and the credential is checked once more. A discovery that
+	// already failed because its request's deadline passed keeps that
+	// failure; the check would only repeat the deadline. A retired credential
+	// cancels credentialCtx instead, and the check still names it.
+	closed := false
+	closeDiscovery := func(result Discovery, resultErr error) (Discovery, error) {
+		closed = true
+		if resultErr != nil {
+			result = Discovery{}
+		}
+		if resultErr != nil && errors.Is(credentialCtx.Err(), context.DeadlineExceeded) {
+			return result, resultErr
+		}
 		if err := service.validateCredential(credentialCtx); err != nil {
-			result, resultErr = Discovery{}, err
+			if roundTripTimeout != nil && errors.Is(err, context.DeadlineExceeded) && errors.Is(credentialCtx.Err(), context.DeadlineExceeded) {
+				return Discovery{}, roundTripTimeout
+			}
+			return Discovery{}, err
+		}
+		return result, resultErr
+	}
+	defer func() {
+		if !closed {
+			result, resultErr = closeDiscovery(result, resultErr)
 		}
 	}()
-	ctx, cancel := withOperationBudget(ctx, defaultOperationTimeout, discoveryRequests, defaultOperationBytes, defaultOperationItems)
+	ctx, cancel := withOperationBudget(discoveryRead(ctx), defaultOperationTimeout, discoveryRequests, defaultOperationBytes, defaultOperationItems)
 	defer cancel()
 	key := service.cacheKey()
 	service.mu.Lock()
@@ -805,6 +1104,9 @@ func (service *Service) Discover(ctx context.Context) (result Discovery, resultE
 	service.discoveryCalls[key] = call
 	service.mu.Unlock()
 	defer func() {
+		// Requests sharing this discovery get exactly what it returns, after
+		// its closing check.
+		result, resultErr = closeDiscovery(result, resultErr)
 		service.mu.Lock()
 		call.result, call.err = cloneDiscovery(result), resultErr
 		delete(service.discoveryCalls, key)
@@ -835,6 +1137,9 @@ func (service *Service) Discover(ctx context.Context) (result Discovery, resultE
 		Groups []apiGroup `json:"groups"`
 	}
 	if err := service.client.GetJSON(ctx, "/apis", &groups); err != nil {
+		if isKubernetesTimeout(err) {
+			roundTripTimeout = err
+		}
 		discovery.Partial = append(discovery.Partial, PartialFailure{Class: errorClass(err)})
 	} else {
 		for _, group := range groups.Groups {
@@ -888,6 +1193,20 @@ func (service *Service) discoverVersion(ctx context.Context, group, version, api
 	}
 }
 
+// optionalKindQueued reports whether discovery serves a listable type that the
+// paced optional reads have not reached yet.
+func (service *Service) optionalKindQueued(generation inventoryGeneration, id string) bool {
+	if generation.Discovery == nil || service.resourceExcluded(id) {
+		return false
+	}
+	for _, definition := range canonicalInventoryResources(generation.Discovery.Resources) {
+		if definition.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
 // CachedResources serves display pages over the complete projected inventory.
 func (service *Service) CachedResources(ctx context.Context, options ListOptions) (ResourcePage, error) {
 	if options.ResourceID == "" || len(options.Continue) > 4096 || options.Namespace != "" && !safeSegment(options.Namespace) || !safeSelector(options.Labels) || !safeSelector(options.Fields) {
@@ -903,9 +1222,13 @@ func (service *Service) CachedResources(ctx context.Context, options ListOptions
 			return page, readErr
 		}
 		page = ResourcePage{Items: []ProjectedResource{}, Sync: service.withSyncProgress(SyncStatus{State: "syncing"})}
-		if _, exists := generation.ResourceStatus[options.ResourceID]; !exists && len(generation.View.Kinds) > 0 && generation.PendingDiscovery {
-			// The core generation is published but other API groups are not
-			// discovered and listed yet: this type is loading, not empty.
+		_, listed := generation.ResourceStatus[options.ResourceID]
+		queued := !listed && len(generation.View.Kinds) > 0 && (generation.PendingDiscovery || service.optionalKindQueued(generation, options.ResourceID))
+		if queued {
+			// The core generation is published but this type is not listed
+			// yet, either because other API groups are not discovered or
+			// because its read is paced to a later cycle: it is loading, not
+			// empty.
 			page.Sync = SyncStatus{State: "partial", Partial: true, Pending: []string{options.ResourceID}, PendingKinds: generation.pendingKinds()}
 		}
 		if state, exists := generation.ResourceStatus[options.ResourceID]; exists {
@@ -913,7 +1236,7 @@ func (service *Service) CachedResources(ctx context.Context, options ListOptions
 			if !state.ObservedAt.IsZero() {
 				page.Sync.AgeSeconds = max(0, time.Since(state.ObservedAt).Seconds())
 			}
-			if page.Sync.State == "ready" && page.Sync.AgeSeconds > (10*time.Minute).Seconds() {
+			if page.Sync.State == "ready" && !state.ObservedAt.IsZero() && time.Since(restartAge(state.ObservedAt, service.inventoryFreshFloor(), 10*time.Minute)) > 10*time.Minute {
 				page.Sync.State, page.Sync.Partial = "stale", true
 			}
 			if state.Error != "" {
@@ -922,7 +1245,7 @@ func (service *Service) CachedResources(ctx context.Context, options ListOptions
 			if state.Error != "forbidden" && state.Error != "unauthorized" {
 				page.Items = append(page.Items, generation.Resources[options.ResourceID]...)
 			}
-		} else if len(generation.View.Kinds) > 0 && !generation.PendingDiscovery {
+		} else if len(generation.View.Kinds) > 0 && !queued {
 			return page, ErrNotFound
 		}
 	}
@@ -977,6 +1300,11 @@ func (service *Service) List(ctx context.Context, options ListOptions) (Resource
 }
 
 func (service *Service) listPage(ctx context.Context, options ListOptions) (ResourcePage, int, error) {
+	if err := service.validateCredential(ctx); err != nil {
+		return ResourcePage{}, 0, err
+	}
+	ctx, cancelIdentity := service.credentialContext(ctx)
+	defer cancelIdentity()
 	ctx, cancel := ensureOperationBudget(ctx)
 	defer cancel()
 	if len(options.Continue) > 4096 {
@@ -1171,7 +1499,10 @@ func (service *Service) Overview(ctx context.Context) (Overview, error) {
 	}
 	result.RequestedCPU, result.LimitedCPU, result.AllocatableCPU = rationalString(requestedCPU), rationalString(limitedCPU), rationalString(allocatableCPU)
 	result.RequestedMemory, result.LimitedMemory, result.AllocatableMemory = rationalString(requestedMemory), rationalString(limitedMemory), rationalString(allocatableMemory)
+	result.Partial = presentPartialFailures(result.Partial)
 	result.Sync.Partial = result.Sync.Partial || result.Truncated || len(result.Partial) > 0
+	clusterWide, readable := readableNamespaceScope(generation)
+	result.ClusterWide, result.ReadableNamespaces = clusterWide, readable
 	return result, nil
 }
 
@@ -1320,7 +1651,38 @@ func (service *Service) cachedUsage(ctx context.Context, namespace string, inclu
 	result.PodMetrics.Fresh = result.PodMetrics.Fresh && (result.PodMetrics.ObservedAt == nil || time.Since(*result.PodMetrics.ObservedAt) < 5*time.Minute)
 	result.NodeMetrics.Fresh = result.NodeMetrics.Fresh && (result.NodeMetrics.ObservedAt == nil || time.Since(*result.NodeMetrics.ObservedAt) < 5*time.Minute)
 	result.Fresh = result.Fresh && (result.PodMetrics.Total == 0 || result.PodMetrics.Fresh) && (result.NodeMetrics.Total == 0 || result.NodeMetrics.Fresh)
+	result.Metrics = metricsAPIState(generation.Usage, result.Availability)
 	return result, nil
+}
+
+// metricsAPIState names, in one word, why usage is or is not shown.
+func metricsAPIState(usage Usage, availability string) string {
+	if containsString(usage.Omitted, "metrics.k8s.io~v1beta1~pods") && containsString(usage.Omitted, "metrics.k8s.io~v1beta1~nodes") {
+		return "not_installed"
+	}
+	if availability == "syncing" {
+		return "syncing"
+	}
+	if usage.PodMetrics.Total > 0 || usage.NodeMetrics.Total > 0 {
+		return "available"
+	}
+	denied, failed := 0, 0
+	for _, failure := range usage.Partial {
+		if !strings.HasPrefix(failure.ResourceID, "metrics.k8s.io") {
+			continue
+		}
+		failed++
+		if failure.Class == "forbidden" {
+			denied++
+		}
+	}
+	switch {
+	case failed > 0 && denied == failed:
+		return "forbidden"
+	case failed > 0 || availability == "unavailable":
+		return "unavailable"
+	}
+	return "available"
 }
 
 func summarizeMetricsSource(metrics []ResourceUsage, observedAt time.Time) MetricsSourceStatus {
@@ -1427,6 +1789,11 @@ func clampDerivedSinceTime(value time.Time, now time.Time) time.Time {
 }
 
 func (service *Service) podLogs(ctx context.Context, namespace, pod, container string, previous bool, sinceSeconds, tailLines int, timestamps bool, bounds ...podLogBounds) (PodLogs, error) {
+	if err := service.validateCredential(ctx); err != nil {
+		return PodLogs{}, err
+	}
+	ctx, cancelIdentity := service.credentialContext(ctx)
+	defer cancelIdentity()
 	ctx, cancel := ensureOperationBudget(ctx)
 	defer cancel()
 	options := podLogBounds{}
@@ -1496,7 +1863,18 @@ func (service *Service) podLogs(ctx context.Context, namespace, pod, container s
 		return PodLogs{}, err
 	}
 	defer release()
-	payload, truncated, err := service.client.getBounded(ctx, "/api/v1/namespaces/"+url.PathEscape(namespace)+"/pods/"+url.PathEscape(pod)+"/log?"+query.Encode(), "*/*", int64(byteLimit))
+	logPath := "/api/v1/namespaces/" + url.PathEscape(namespace) + "/pods/" + url.PathEscape(pod) + "/log?"
+	payload, truncated, err := service.client.getBounded(ctx, logPath+query.Encode(), "*/*", int64(byteLimit))
+	if err != nil && container == "" && errors.Is(err, ErrInvalidArguments) {
+		// Kubernetes refuses a container-less read of a Pod with several
+		// containers. The read is retried once against the container kubectl
+		// logs would choose; when none can be chosen the refusal stands.
+		if resolved := service.resolveLogContainer(ctx, namespace, pod); resolved != "" {
+			container = resolved
+			query.Set("container", container)
+			payload, truncated, err = service.client.getBounded(ctx, logPath+query.Encode(), "*/*", int64(byteLimit))
+		}
+	}
 	if err != nil {
 		return PodLogs{}, err
 	}
@@ -1590,6 +1968,9 @@ func (service *Service) resolveWithDiscovery(ctx context.Context, id string) (Re
 		if err != nil {
 			return ResourceDefinition{}, Discovery{}, err
 		}
+	}
+	if service.resourceExcluded(id) {
+		return ResourceDefinition{}, discovery, errResourceExcluded
 	}
 	for _, resource := range discovery.Resources {
 		if resource.ID == id {
@@ -2468,13 +2849,41 @@ func retainUnreadableVersions(discovery *Discovery, from int) {
 // group-version, or for /apis itself, leaves the group-version's contents
 // unknown, so a caller must report an error instead of an absent resource.
 func discoveryVersionFailed(discovery Discovery, resourceID string) bool {
+	_, failed := discoveryVersionFailure(discovery, resourceID)
+	return failed
+}
+
+// discoveryVersionFailure reports whether discovery could not read the API
+// version resourceID is pinned to, and the class of that failure. A failure
+// that names no group-version (the group list itself) covers only groups
+// discovery returned nothing for: a group it did return was read, so that
+// failure cannot leave its contents unknown.
+func discoveryVersionFailure(discovery Discovery, resourceID string) (string, bool) {
 	pinned := pinnedGroupVersion(resourceID)
+	group, _, _ := strings.Cut(pinned, "~")
+	if group == "core" {
+		group = ""
+	}
+	returned := false
+	for _, resource := range discovery.Resources {
+		returned = returned || resource.Group == group
+	}
 	for _, failures := range [][]PartialFailure{discovery.Partial, discovery.unlisted} {
 		for _, failure := range failures {
-			if failure.GroupVersion == "" || failure.GroupVersion == pinned {
-				return true
+			if failure.GroupVersion == pinned || failure.GroupVersion == "" && !returned {
+				return failure.Class, true
 			}
 		}
+	}
+	return "", false
+}
+
+// transientInventoryClass reports a failure that says nothing about what the
+// credential may read: the cluster did not answer in time or at all.
+func transientInventoryClass(class string) bool {
+	switch class {
+	case "timeout", "unavailable", "throttled", "budget_exhausted":
+		return true
 	}
 	return false
 }
@@ -2504,7 +2913,10 @@ func errorClass(err error) string {
 	}
 	var conflict commitConflictError
 	var indexed indexReadError
+	var proofFailure *proofError
 	switch {
+	case errors.As(err, &proofFailure):
+		return proofFailure.syncClass()
 	case errors.As(err, &conflict):
 		return "commit_conflict"
 	case errors.Is(err, ErrOperationBudget):
@@ -2634,4 +3046,31 @@ func conditionTrue(conditions []Condition, kind string) bool {
 		}
 	}
 	return false
+}
+
+// inheritsInventoryFrom reports whether the successor of a late-proven epoch
+// reads as the identity that collected the predecessor's inventory: it serves
+// the same token bytes, or it is proven for the principal the predecessor's
+// token was proven for. A successor on other bytes that is unproven or proven
+// for another principal starts its own inventory.
+func (service *Service) inheritsInventoryFrom(previous *Service) bool {
+	if service == nil || previous == nil || service.identity == nil || previous.identity == nil {
+		return false
+	}
+	previous.identity.mu.Lock()
+	fingerprint, principal := previous.identity.fingerprint, previous.identity.upgradePrincipal
+	if previous.identity.known {
+		principal = previous.identity.principal
+	}
+	upgraded := previous.identity.upgraded
+	previous.identity.mu.Unlock()
+	service.identity.mu.Lock()
+	defer service.identity.mu.Unlock()
+	if !upgraded || !service.identity.initialized {
+		return false
+	}
+	if subtle.ConstantTimeCompare(service.identity.fingerprint[:], fingerprint[:]) == 1 {
+		return true
+	}
+	return service.identity.known && subtle.ConstantTimeCompare(service.identity.principal[:], principal[:]) == 1
 }

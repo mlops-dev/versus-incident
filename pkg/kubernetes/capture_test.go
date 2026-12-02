@@ -719,12 +719,11 @@ func TestUnavailableCaptureCredentialCannotAcquireOrPublish(t *testing.T) {
 	if service.captureState() != nil {
 		t.Fatal("uninitialized credential started capture")
 	}
-	if err := service.commitCredential(t.Context(), func() error { t.Fatal("unavailable credential published"); return nil }); !errors.Is(err, ErrCredentialUnavailable) || strings.Contains(err.Error(), "canary") {
+	if err := service.commitCredential(t.Context(), func(context.Context) error { t.Fatal("unavailable credential published"); return nil }); !errors.Is(err, ErrCredentialUnavailable) || strings.Contains(err.Error(), "canary") {
 		t.Fatal("unavailable credential did not fail closed")
 	}
-	blobs, err := provider.ListBlobs("kubernetes/changes/")
-	if err != nil || len(blobs) != 0 {
-		t.Fatal("unavailable credential persisted a lease or history")
+	if written := captureWrites(t, provider); len(written) != 0 {
+		t.Fatalf("unavailable credential persisted a lease or history: %v", written)
 	}
 }
 
@@ -750,9 +749,8 @@ func TestUnknownPrincipalRenewalRetiresCaptureScope(t *testing.T) {
 	if old.CaptureStatus().Mode != "demand" {
 		t.Fatal("unknown rotating provider started competing continuous capture")
 	}
-	blobs, err := provider.ListBlobs("kubernetes/changes/")
-	if err != nil || len(blobs) != 0 {
-		t.Fatal("unknown rotating provider acquired a capture lease")
+	if written := captureWrites(t, provider); len(written) != 0 {
+		t.Fatalf("unknown rotating provider acquired a capture lease: %v", written)
 	}
 	if err := old.changeStore().Append([]Change{{ID: "old", Kind: "Pod", Cluster: "cluster", Name: "old", Type: kubechanges.Created, At: now}}, now); err != nil {
 		t.Fatal(err)
@@ -771,7 +769,7 @@ func TestUnknownPrincipalRenewalRetiresCaptureScope(t *testing.T) {
 	if err != nil || len(page.Items) != 0 {
 		t.Fatal("unknown-principal renewal exposed old history")
 	}
-	if err := old.commitCredential(t.Context(), func() error { t.Fatal("retired renewal published"); return nil }); !errors.Is(err, ErrCredentialUnavailable) {
+	if err := old.commitCredential(t.Context(), func(context.Context) error { t.Fatal("retired renewal published"); return nil }); !errors.Is(err, ErrCredentialUnavailable) {
 		t.Fatal("unknown-principal renewal admitted a stale commit")
 	}
 }
@@ -803,11 +801,12 @@ func TestCaptureHonoursRetryAfter(t *testing.T) {
 func TestStopCaptureDrainsForegroundRefresh(t *testing.T) {
 	started := make(chan struct{})
 	canceled := make(chan struct{})
-	var once sync.Once
+	var once, cancelOnce sync.Once
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		once.Do(func() { close(started) })
 		<-request.Context().Done()
-		close(canceled)
+		// A retried or second request ends the same way; close only once.
+		cancelOnce.Do(func() { close(canceled) })
 	}))
 	defer server.Close()
 	service := newTestService(t, server.URL, Scope{ClusterID: "cluster"})
@@ -816,26 +815,14 @@ func TestStopCaptureDrainsForegroundRefresh(t *testing.T) {
 	}
 	service.StartCapture(t.Context())
 	go service.IndexSnapshot(t.Context(), "Pod")
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("foreground refresh did not start")
-	}
+	waitFor(t, started, "foreground refresh did not start")
 	service.changes.mu.Lock()
 	call := service.changes.refreshes[indexRefreshKey{scope: service.indexScope()}]
 	service.changes.mu.Unlock()
 	stopped := make(chan struct{})
 	go func() { service.StopCapture(); close(stopped) }()
-	select {
-	case <-stopped:
-	case <-time.After(time.Second):
-		t.Fatal("stop did not drain foreground refresh")
-	}
-	select {
-	case <-canceled:
-	case <-time.After(time.Second):
-		t.Fatal("upstream read survived stop")
-	}
+	waitFor(t, stopped, "stop did not drain foreground refresh")
+	waitFor(t, canceled, "upstream read survived stop")
 	select {
 	case <-call.done:
 	default:
@@ -847,15 +834,17 @@ type namespaceFallbackTransport struct {
 	started  chan struct{}
 	canceled chan struct{}
 	drain    chan struct{}
+	// A retried read reaches the same signals, so each closes once.
+	startedOnce, canceledOnce *sync.Once
 }
 
 func (transport namespaceFallbackTransport) RoundTrip(request *http.Request) (*http.Response, error) {
 	if request.URL.Path != "/api/v1/namespaces/default/pods" {
 		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"items":[]}`)), Request: request}, nil
 	}
-	close(transport.started)
+	transport.startedOnce.Do(func() { close(transport.started) })
 	<-request.Context().Done()
-	close(transport.canceled)
+	transport.canceledOnce.Do(func() { close(transport.canceled) })
 	<-transport.drain
 	return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"items":[{"apiVersion":"v1","kind":"Pod","metadata":{"uid":"stale","name":"stale","namespace":"default"}}]}`)), Request: request}, nil
 }
@@ -866,7 +855,7 @@ func TestNamespaceFallbackScopeCancellationDrainsBeforeReturn(t *testing.T) {
 			service := newTestService(t, "http://127.0.0.1:12345", Scope{ClusterID: "cluster"})
 			_ = service.SetCaptureMode("demand")
 			registry := NewServiceRegistry(service)
-			transport := namespaceFallbackTransport{started: make(chan struct{}), canceled: make(chan struct{}), drain: make(chan struct{})}
+			transport := namespaceFallbackTransport{started: make(chan struct{}), canceled: make(chan struct{}), drain: make(chan struct{}), startedOnce: &sync.Once{}, canceledOnce: &sync.Once{}}
 			var drainOnce sync.Once
 			drain := func() { drainOnce.Do(func() { close(transport.drain) }) }
 			defer registry.Close()
@@ -884,11 +873,7 @@ func TestNamespaceFallbackScopeCancellationDrainsBeforeReturn(t *testing.T) {
 				snapshot, _ := service.namespaceIssueSnapshot(t.Context(), "default", []string{"Pod"})
 				result <- snapshot
 			}()
-			select {
-			case <-transport.started:
-			case <-time.After(time.Second):
-				t.Fatal("namespace fallback did not start")
-			}
+			waitFor(t, transport.started, "namespace fallback did not start")
 			cancelOwned()
 			select {
 			case <-transport.canceled:
@@ -904,22 +889,14 @@ func TestNamespaceFallbackScopeCancellationDrainsBeforeReturn(t *testing.T) {
 				}
 				close(stopped)
 			}()
-			select {
-			case <-transport.canceled:
-			case <-time.After(time.Second):
-				t.Fatal("scope teardown did not cancel fallback")
-			}
+			waitFor(t, transport.canceled, "scope teardown did not cancel fallback")
 			select {
 			case <-stopped:
 				t.Fatal("scope teardown returned before fallback drained")
 			case <-time.After(20 * time.Millisecond):
 			}
 			drain()
-			select {
-			case <-stopped:
-			case <-time.After(time.Second):
-				t.Fatal("scope teardown did not finish after fallback drained")
-			}
+			waitFor(t, stopped, "scope teardown did not finish after fallback drained")
 			select {
 			case snapshot := <-result:
 				if len(snapshot.Records) != 0 {
@@ -939,15 +916,18 @@ func TestCredentialReplacementRetiresAliasesAndHistory(t *testing.T) {
 	}
 	started := make(chan struct{})
 	canceled := make(chan struct{})
+	// Background inventory and the explicit snapshot can both list Pods, so
+	// each signal closes once for the first read rather than once per request.
+	var startedOnce, canceledOnce sync.Once
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if request.Header.Get("Authorization") != "Bearer principal-a-canary" {
 			http.Error(writer, "CANARY_DENIED", http.StatusForbidden)
 			return
 		}
 		if request.URL.Path == "/api/v1/pods" {
-			close(started)
+			startedOnce.Do(func() { close(started) })
 			<-request.Context().Done()
-			close(canceled)
+			canceledOnce.Do(func() { close(canceled) })
 			return
 		}
 		switch request.URL.Path {
@@ -998,11 +978,7 @@ func TestCredentialReplacementRetiresAliasesAndHistory(t *testing.T) {
 		}
 	}
 	go first.IndexSnapshot(t.Context(), "Pod")
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("old credential read did not start")
-	}
+	waitFor(t, started, "old credential read did not start")
 	if err := os.WriteFile(tokenFile, []byte("principal-b-canary"), 0o600); err != nil {
 		t.Fatal("could not replace token fixture")
 	}
@@ -1013,17 +989,13 @@ func TestCredentialReplacementRetiresAliasesAndHistory(t *testing.T) {
 	if sources := replacement.configuredLogSources(); len(sources) != 1 || sources[0].Name != "logs-first" {
 		t.Fatalf("replacement lost scoped log sources: %+v", sources)
 	}
-	select {
-	case <-canceled:
-	case <-time.After(time.Second):
-		t.Fatal("old credential upstream read survived replacement")
-	}
+	waitFor(t, canceled, "old credential upstream read survived replacement")
 	for _, stale := range []*Service{first, alias} {
 		if page, err := stale.Changes(t.Context(), ChangeQuery{}); err == nil || len(page.Items) != 0 {
 			t.Fatal("stale alias served old history")
 		}
 		committed := false
-		if err := stale.commitCredential(t.Context(), func() error { committed = true; return nil }); err == nil || committed {
+		if err := stale.commitCredential(t.Context(), func(context.Context) error { committed = true; return nil }); err == nil || committed {
 			t.Fatal("old credential committed after replacement")
 		}
 		if page, err := stale.Issues(t.Context(), IssueOptions{IncludeChanges: true}); err == nil || len(page.Items) != 0 {
@@ -1084,19 +1056,11 @@ func TestDeregisterDrainsDemandAndContinuousAliases(t *testing.T) {
 			registry.StartCapture(t.Context())
 			for _, alias := range aliases {
 				go alias.IndexSnapshot(t.Context(), "Service")
-				select {
-				case <-started:
-				case <-time.After(time.Second):
-					t.Fatal("alias foreground list did not start")
-				}
+				waitFor(t, started, "alias foreground list did not start")
 			}
 			registry.DeregisterCluster("cluster")
 			for _, alias := range aliases {
-				select {
-				case <-canceled:
-				case <-time.After(time.Second):
-					t.Fatal("deregister left alias upstream read active")
-				}
+				waitFor(t, canceled, "deregister left alias upstream read active")
 				if _, _, err := alias.IndexSnapshot(t.Context(), "Service"); err == nil {
 					t.Fatal("retired scope admitted another refresh")
 				}
@@ -1136,14 +1100,10 @@ func TestRegistrySlowCredentialRefreshDoesNotBlockOtherCluster(t *testing.T) {
 	blocked.Store(true)
 	done := make(chan error, 1)
 	go func() { _, err := registry.ResolveCluster("org", "slow"); done <- err }()
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("credential refresh did not start")
-	}
+	waitFor(t, started, "credential refresh did not start")
 	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
 	defer cancel()
-	if _, err := registry.resolveCluster(ctx, "org", "fast"); err != nil {
+	if _, err := registry.resolveCluster(ctx, "org", "fast", nil); err != nil {
 		t.Fatalf("slow refresh blocked other cluster: %v", err)
 	}
 	close(release)
@@ -1180,14 +1140,10 @@ func TestRegistryRebuildDrainIsolationAndCloseRace(t *testing.T) {
 			rotated.Store(true)
 			done := make(chan error, 1)
 			go func() { _, err := registry.ResolveCluster("org", "slow"); done <- err }()
-			select {
-			case <-ctx.Done():
-			case <-time.After(time.Second):
-				t.Fatal("rebuild drain did not start")
-			}
+			waitFor(t, ctx.Done(), "rebuild drain did not start")
 			lookup, cancelLookup := context.WithTimeout(t.Context(), 200*time.Millisecond)
 			defer cancelLookup()
-			if _, err := registry.resolveCluster(lookup, "org", "fast"); err != nil {
+			if _, err := registry.resolveCluster(lookup, "org", "fast", nil); err != nil {
 				t.Fatalf("drain blocked other cluster: %v", err)
 			}
 			if closeRegistry {
@@ -1209,8 +1165,18 @@ func TestRegistryRebuildDrainIsolationAndCloseRace(t *testing.T) {
 				if current != slow {
 					t.Fatal("close/rebuild resurrected generation")
 				}
-			} else if err != nil {
-				t.Fatal(err)
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				// The rebuilt service keeps the cluster's inventory logger, so a
+				// failure that lasts across the rotation is not warned about again.
+				registry.mu.Lock()
+				current := registry.entries[0].Service
+				registry.mu.Unlock()
+				if current == slow || current.inventoryLog == nil || current.inventoryLog != slow.inventoryLog {
+					t.Fatal("the rebuilt service started a fresh inventory logger")
+				}
 			}
 		})
 	}
@@ -1265,11 +1231,7 @@ func TestRegistryCloseSharesAliasDrain(t *testing.T) {
 	case <-time.After(20 * time.Millisecond):
 	}
 	close(gate)
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("alias drain did not join")
-	}
+	waitFor(t, done, "alias drain did not join")
 	registry.Close()
 }
 
@@ -1290,11 +1252,7 @@ func TestCaptureLeaseRenewalIndependentOfLongScan(t *testing.T) {
 	service.changes.captures[service.indexScope()] = loop
 	service.startInventory(ctx)
 	go service.capture(loop)
-	select {
-	case <-started:
-	case <-time.After(3 * time.Second):
-		t.Fatal("capture never started")
-	}
+	waitFor(t, started, "capture never started")
 	timer := time.NewTimer(700 * time.Millisecond)
 	defer timer.Stop()
 	<-timer.C
@@ -1325,10 +1283,12 @@ func TestCaptureMarksGapAndFencesLostOwner(t *testing.T) {
 		t.Fatal(err)
 	}
 	snapshot.Kinds["Pod"] = kubeindex.KindStatus{State: "ready", Records: 1, ObservedAt: loop.success["Pod"]}
-	previousNext := loop.next["Pod"]
 	previousSuccess := loop.success["Pod"]
-	if err := service.captureCycle(store, nil, snapshot, []string{"Pod"}, now); err != nil || !loop.next["Pod"].Equal(previousNext) || !loop.success["Pod"].Equal(previousSuccess) {
-		t.Fatal("cached read advanced coverage or postponed capture")
+	// A read that saw no new listing advances nothing and is asked again
+	// after a short retry delay, not after a whole cadence.
+	err := service.captureCycle(store, nil, snapshot, []string{"Pod"}, now)
+	if err != nil || !loop.success["Pod"].Equal(previousSuccess) || loop.retries["Pod"] != 1 || time.Until(loop.next["Pod"]) > captureRetryBase {
+		t.Fatalf("cached read advanced coverage or postponed capture: next in %s, retries %d, err %v", time.Until(loop.next["Pod"]), loop.retries["Pod"], err)
 	}
 	page, err := store.ReadWindow(now.Add(-time.Hour), now.Add(time.Minute), now)
 	if err != nil || len(page.Gaps) != 1 || page.Coverage["Pod"].From.IsZero() {
@@ -1392,18 +1352,45 @@ func TestMetadataNegotiationFailsClosedAndSecretReprobeCoalesces(t *testing.T) {
 }
 
 func TestCaptureDemandAndNoCASShutdown(t *testing.T) {
+	// The inventory worker starts in every capture mode and may list before
+	// Close, so the fake answers its reads. Demand capture itself must not run
+	// a capture cycle or read container logs.
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		t.Error("demand capture made an upstream request")
+		if strings.HasSuffix(request.URL.Path, "/log") {
+			t.Errorf("demand capture read container logs: %s", request.URL.Path)
+		}
+		writeJSON(writer, map[string]any{})
 	}))
 	defer server.Close()
 	service := newTestService(t, server.URL, Scope{ClusterID: "cluster"})
-	service.SetChangeStorage(storage.NewMemory())
+	provider := storage.NewMemory()
+	service.SetChangeStorage(provider)
 	if err := service.SetCaptureMode("demand"); err != nil {
 		t.Fatal(err)
 	}
 	registry := NewServiceRegistry(service)
 	registry.StartCapture(t.Context())
+	service.changes.mu.Lock()
+	loop := service.changes.captures[service.indexScope()]
+	service.changes.mu.Unlock()
+	if loop == nil || service.recovery == nil {
+		t.Fatal("demand capture registered no loop or cluster recovery")
+	}
+	// A capture loop claims its history lease before anything else; by the
+	// time the inventory worker has begun its second cycle, one started by
+	// mistake would have written it.
+	eventually(t, "inventory worker's second cycle", func() bool {
+		service.recovery.mu.Lock()
+		defer service.recovery.mu.Unlock()
+		return service.recovery.attempts >= 2
+	})
 	registry.Close()
+	// A capture cycle, or the lease it runs under, writes the change history,
+	// the capture state or the capture lease; demand capture with nothing to
+	// settle writes none of them.
+	if written := captureWrites(t, provider); len(written) != 0 {
+		t.Fatalf("demand capture wrote capture history %v", written)
+	}
 	registry.Close()
 	if service.CaptureStatus().Mode != "demand" {
 		t.Fatal("demand opt-out ignored")
@@ -1487,11 +1474,14 @@ func TestCaptureIndexRefreshThrottlesActualUpstreamReads(t *testing.T) {
 	}))
 	defer server.Close()
 	service := newTestService(t, server.URL, Scope{ClusterID: "cluster"})
-	service.client.indexLimiter = rate.NewLimiter(0, 4)
+	// Discovery takes its own pace and the LIST takes the inventory pace, so
+	// a discovery walk never waits behind LISTs; both stay bounded.
+	service.client.discoveryLimiter = rate.NewLimiter(0, 3)
+	service.client.indexLimiter = rate.NewLimiter(0, 1)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	snapshot, status, err := service.IndexSnapshot(captureReadContext(ctx, "owner"), "Pod")
-	if err != nil || status.State != "ready" || len(snapshot.Records) != 1 || reads.Load() != 4 || service.client.indexLimiter.Allow() {
+	if err != nil || status.State != "ready" || len(snapshot.Records) != 1 || reads.Load() != 4 || service.client.indexLimiter.Allow() || service.client.discoveryLimiter.Allow() {
 		t.Fatalf("capture discovery/list did not consume actual read budget: %+v %v reads=%d", status, err, reads.Load())
 	}
 	var output any
@@ -1551,11 +1541,7 @@ func TestIndexRefreshRetainsInitiatingReadOwnership(t *testing.T) {
 				_, _, err := service.IndexSnapshot(ctx, "Pod")
 				result <- err
 			}()
-			select {
-			case <-started:
-			case <-time.After(time.Second):
-				t.Fatal("initiating discovery did not start")
-			}
+			waitFor(t, started, "initiating discovery did not start")
 			service.changes.mu.Lock()
 			call := service.changes.refreshes[indexRefreshKey{scope: service.indexScope(), background: background}]
 			service.changes.mu.Unlock()
@@ -1589,11 +1575,7 @@ func TestIndexRefreshRetainsInitiatingReadOwnership(t *testing.T) {
 				}
 			}
 			releaseRefresh()
-			select {
-			case <-call.done:
-			case <-time.After(time.Second):
-				t.Fatal("refresh did not drain")
-			}
+			waitFor(t, call.done, "refresh did not drain")
 			if !background {
 				snapshot, status, err := service.IndexSnapshot(t.Context(), "Pod")
 				if err != nil || status.State != "ready" || len(snapshot.Records) != 1 {
@@ -1793,11 +1775,7 @@ func TestForegroundPodRetriesCanceledCaptureLoad(t *testing.T) {
 	owned, cancelOwned := context.WithCancel(t.Context())
 	defer cancelOwned()
 	go service.IndexSnapshot(captureReadContext(owned, "owner"), "Pod")
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("capture Pod list did not start")
-	}
+	waitFor(t, started, "capture Pod list did not start")
 	result := make(chan error, 1)
 	go func() {
 		snapshot, status, err := service.IndexSnapshot(t.Context(), "Pod")
@@ -1957,11 +1935,7 @@ func TestCaptureRenewFailureAllowsInteractiveRefreshAndReclaim(t *testing.T) {
 				t.Fatal("cached capture performed a live inventory read")
 			}
 			go service.IndexSnapshot(owned, "Pod")
-			select {
-			case <-canceled:
-			case <-time.After(3 * time.Second):
-				t.Fatal("renewal failure did not cancel owned read")
-			}
+			waitFor(t, canceled, "renewal failure did not cancel owned read")
 			if ctx.Err() != nil {
 				t.Fatal("renewal failure canceled capture lifetime")
 			}
@@ -1981,11 +1955,7 @@ func TestCaptureRenewFailureAllowsInteractiveRefreshAndReclaim(t *testing.T) {
 			refresh := service.changes.refreshes[indexRefreshKey{scope: service.indexScope(), background: true}]
 			service.changes.mu.Unlock()
 			if refresh != nil {
-				select {
-				case <-refresh.done:
-				case <-time.After(3 * time.Second):
-					t.Fatal("lost-owner refresh did not drain")
-				}
+				waitFor(t, refresh.done, "lost-owner refresh did not drain")
 			}
 			snapshot, status, err := service.IndexSnapshot(t.Context(), "Pod")
 			if err != nil || status.Kinds["Pod"].State != "ready" || len(snapshot.Records) == 0 {
@@ -2065,4 +2035,21 @@ func TestSecretDenialDoesNotHideAuthorizedNamespaceMetadata(t *testing.T) {
 	if err != nil || !complete || len(records) != 1 || records[0].ResourceVersion != "42" {
 		t.Fatalf("authorized metadata suppressed: %+v %v", records, err)
 	}
+}
+
+// captureWrites lists what a capture claim or cycle stores: the capture lease
+// record, the capture-state document and the change history.
+func captureWrites(t *testing.T, provider storage.Provider) []string {
+	t.Helper()
+	names := []string{}
+	for _, prefix := range []string{storage.KubernetesCaptureLeasePrefix, storage.KubernetesCaptureStatePrefix, "kubernetes/changes/"} {
+		blobs, err := provider.ListBlobs(prefix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, blob := range blobs {
+			names = append(names, blob.Name)
+		}
+	}
+	return names
 }

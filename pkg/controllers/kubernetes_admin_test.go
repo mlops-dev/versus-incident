@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -27,6 +28,7 @@ import (
 	kubebreaks "github.com/VersusControl/versus-incident/pkg/kubernetes/breaks"
 	kubechanges "github.com/VersusControl/versus-incident/pkg/kubernetes/changes"
 	kubeindex "github.com/VersusControl/versus-incident/pkg/kubernetes/index"
+	"github.com/VersusControl/versus-incident/pkg/logging"
 	"github.com/VersusControl/versus-incident/pkg/middleware"
 	"github.com/VersusControl/versus-incident/pkg/storage"
 	"github.com/VersusControl/versus-incident/tests/fakekube"
@@ -235,9 +237,112 @@ func TestKubernetesBreakLogHTTPStoredPagesSettingsAndPermissions(t *testing.T) {
 			t.Errorf("%s %s audit=%+v want exactly one %s/%s", test.method, test.path, auditEvents, action, result)
 		}
 		encoded, _ := json.Marshal(auditEvents)
-		if strings.Contains(string(encoded), "SECRET_SOURCE") || strings.Contains(string(encoded), "learning") {
+		if strings.Contains(string(encoded), "SECRET_SOURCE") || strings.Contains(string(encoded), "missing") {
 			t.Errorf("audit contains payload: %s", encoded)
 		}
+		if result == middleware.AdminAuditSuccess && len(auditEvents) == 1 {
+			target := auditEvents[0].Target
+			if !settingsAuditTargetShape.MatchString(target) || strings.ContainsAny(target, `{"}`) {
+				t.Errorf("%s %s audit target echoes request text: %q", test.method, test.path, target)
+			}
+		}
+	}
+}
+
+// settingsAuditTargetShape is the only layout a settings-save audit target may
+// take: the resolved cluster label (or the unresolved placeholder), optionally
+// followed by the change summary.
+var settingsAuditTargetShape = regexp.MustCompile(`^kubernetes:cluster:([A-Za-z0-9._-]+|\(unresolved\))( .*)?$`)
+
+func TestKubernetesSettingsSaveAuditNamesClusterAndChanges(t *testing.T) {
+	gatewayAuth := middleware.GatewayAuthEnabled()
+	middleware.SetGatewayAuthEnabled(false)
+	t.Cleanup(func() { middleware.SetGatewayAuthEnabled(gatewayAuth) })
+	fixture, err := fakekube.NewServer(fakekube.Config{Scenario: "crash-evidence"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(fixture)
+	defer server.Close()
+	client, err := kubernetes.NewClient(kubernetes.Config{Endpoint: server.URL, AllowLoopbackHTTP: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := kubernetes.NewService(client, kubernetes.Scope{OrgID: "default", ClusterID: "cluster-a"}, 0)
+	service.SetChangeStorage(storage.NewMemory())
+	defer service.StopCapture()
+	app := fiber.New(fiber.Config{Immutable: true})
+	app.Use(func(ctx *fiber.Ctx) error {
+		middleware.MarkAuthorized(ctx)
+		middleware.SetRequestPermission(ctx, string(core.PermissionInfrastructureView), true)
+		middleware.SetRequestPermission(ctx, string(core.PermissionInfrastructureSettingsWrite), ctx.Get("X-Write") != "deny")
+		return ctx.Next()
+	})
+	NewKubernetesAdminController(service).Register(app.Group("/api"))
+	var events []middleware.AdminAuditEvent
+	middleware.SetAdminAuditHook(func(_ *fiber.Ctx, event middleware.AdminAuditEvent) { events = append(events, event) })
+	t.Cleanup(func() { middleware.SetAdminAuditHook(nil) })
+	put := func(cluster, body, write string) (int, middleware.AdminAuditEvent) {
+		t.Helper()
+		events = nil
+		request := httptest.NewRequest(http.MethodPut, "/api/admin/kubernetes/agent-settings?cluster="+cluster, strings.NewReader(body))
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("X-Write", write)
+		response, err := app.Test(request, 10000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response.Body.Close()
+		if len(events) != 1 {
+			t.Fatalf("PUT %s %s: want exactly one audit row, got %+v", cluster, body, events)
+		}
+		return response.StatusCode, events[0]
+	}
+	steps := []struct {
+		name, cluster, body, write string
+		status                     int
+		action, result, target     string
+	}{
+		{"toggle logs on", "cluster-a", `{"learning":{"logs":true}}`, "", 200, "kubernetes.agent-settings.changed", middleware.AdminAuditSuccess, "kubernetes:cluster:cluster-a learning.logs:false->true"},
+		{"repeat is a no-op", "cluster-a", `{"learning":{"logs":true}}`, "", 200, "kubernetes.agent-settings.changed", middleware.AdminAuditSuccess, "kubernetes:cluster:cluster-a no changes"},
+		{"scope change hides values", "cluster-a", `{"learning":{"logs":true,"scope":{"include":["payments-secret-ns"]}}}`, "", 200, "kubernetes.agent-settings.changed", middleware.AdminAuditSuccess, "kubernetes:cluster:cluster-a learning.scope:changed"},
+		{"several fields at once", "cluster-a", `{"learning":{"metrics":true,"traces":true,"scope":{"include":["payments-secret-ns"]}},"break_logs":{"ingest_delay":90}}`, "", 200, "kubernetes.agent-settings.changed", middleware.AdminAuditSuccess, "kubernetes:cluster:cluster-a learning.logs:true->false,learning.metrics:false->true,learning.traces:false->true,break_logs.ingest_delay:default->90"},
+		{"forbidden keeps rbac denied", "cluster-a", `{"learning":{"logs":false}}`, "deny", 403, "rbac.denied", middleware.AdminAuditDenied, "infrastructure:settings:write"},
+		{"unresolved cluster is not echoed", "attacker-chosen-cluster", `{"learning":{"logs":false}}`, "", 404, "kubernetes.agent-settings.changed", middleware.AdminAuditDenied, "kubernetes:cluster:(unresolved)"},
+		{"body cluster is not echoed", "cluster-a", `{"cluster":"attacker-chosen-cluster","learning":{"logs":false}}`, "", 400, "kubernetes.agent-settings.changed", middleware.AdminAuditDenied, "kubernetes:cluster:cluster-a"},
+		{"failed save names the cluster", "cluster-a", `{"break_logs":{"ingest_delay":-1}}`, "", 400, "kubernetes.agent-settings.changed", middleware.AdminAuditDenied, "kubernetes:cluster:cluster-a"},
+	}
+	for _, step := range steps {
+		status, event := put(step.cluster, step.body, step.write)
+		if status != step.status || event.Action != step.action || event.Result != step.result || event.Target != step.target {
+			t.Fatalf("%s: status=%d audit=%+v want status=%d %s/%s target=%q", step.name, status, event, step.status, step.action, step.result, step.target)
+		}
+		if strings.Contains(event.Target, "attacker") || strings.Contains(event.Target, "payments-secret-ns") {
+			t.Fatalf("%s: audit target echoes request text: %q", step.name, event.Target)
+		}
+	}
+}
+
+func TestKubernetesSettingsAuditTargetIsBounded(t *testing.T) {
+	service := kubernetes.NewService(nil, kubernetes.Scope{OrgID: "default", ClusterID: "prod east\n" + strings.Repeat("x", 300)}, 0)
+	changes := make([]string, 40)
+	for i := range changes {
+		changes[i] = "learning.logs:false->true"
+	}
+	target := kubernetesSettingsAuditTarget(service, changes, true)
+	if len(target) > maxSettingsAuditTarget || strings.Count(target, "learning.logs") != maxSettingsAuditChanges || !strings.HasSuffix(target, ",+8 more") {
+		t.Fatalf("unbounded target (%d bytes): %q", len(target), target)
+	}
+	cluster := strings.TrimPrefix(strings.SplitN(target, " ", 2)[0], "kubernetes:cluster:")
+	if len(cluster) != maxSettingsAuditCluster || !strings.HasPrefix(cluster, "prod_east_x") {
+		t.Fatalf("cluster id not bounded and sanitized: %q", cluster)
+	}
+	if got := kubernetesSettingsAuditTarget(nil, nil, false); got != "kubernetes:cluster:(unresolved)" {
+		t.Fatalf("nil service target=%q", got)
+	}
+	named := kubernetes.NewService(nil, kubernetes.Scope{OrgID: "default", ClusterID: "unresolved"}, 0)
+	if got := kubernetesSettingsAuditTarget(named, nil, false); got == kubernetesSettingsAuditTarget(nil, nil, false) {
+		t.Fatalf("a cluster named unresolved reads the same as no cluster: %q", got)
 	}
 }
 
@@ -1425,7 +1530,7 @@ func TestWriteKubernetesReturnsSafeActionableDiagnostics(t *testing.T) {
 		{name: "authentication", err: kubernetes.ErrUnauthorized, status: fiber.StatusBadGateway, code: "cluster_authentication_failed"},
 		{name: "permission", err: kubernetes.ErrForbidden, status: fiber.StatusForbidden, code: "cluster_permission_denied"},
 		{name: "configuration", err: kubernetes.ErrInvalidEndpoint, status: fiber.StatusBadRequest, code: "connector_configuration_invalid"},
-		{name: "timeout", err: context.DeadlineExceeded, status: fiber.StatusGatewayTimeout, code: "request_timeout"},
+		{name: "deadline spent inside versus", err: context.DeadlineExceeded, status: fiber.StatusServiceUnavailable, code: "server_timeout"},
 		{name: "fallback", err: errors.New("provider secret response"), status: fiber.StatusBadGateway, code: "read_failed"},
 	}
 	for _, test := range tests {
@@ -1433,7 +1538,9 @@ func TestWriteKubernetesReturnsSafeActionableDiagnostics(t *testing.T) {
 			var logs bytes.Buffer
 			previous := log.Writer()
 			log.SetOutput(&logs)
-			t.Cleanup(func() { log.SetOutput(previous) })
+			previousLevel := logging.Level()
+			logging.Setup("debug")
+			t.Cleanup(func() { log.SetOutput(previous); logging.Setup(logging.LevelName(previousLevel)) })
 			app := fiber.New()
 			app.Get("/", func(ctx *fiber.Ctx) error { return writeKubernetes(ctx, nil, test.err) })
 			response, err := app.Test(httptest.NewRequest(http.MethodGet, "/", nil), -1)
@@ -1456,7 +1563,19 @@ func TestWriteKubernetesReturnsSafeActionableDiagnostics(t *testing.T) {
 				t.Fatalf("raw cause leaked: body=%+v logs=%q", body, logs.String())
 			}
 			if !bytes.Contains(logs.Bytes(), []byte("code="+test.code)) {
-				t.Fatalf("safe code absent from log: %q", logs.String())
+				t.Fatalf("safe code absent from the debug log: %q", logs.String())
+			}
+
+			// A failed request is per-request detail: the default log
+			// stays quiet, so a browser polling a failing cluster cannot
+			// flood it.
+			logs.Reset()
+			logging.Setup("info")
+			if _, err := app.Test(httptest.NewRequest(http.MethodGet, "/", nil), -1); err != nil {
+				t.Fatal(err)
+			}
+			if logs.Len() != 0 {
+				t.Fatalf("a failed request logged at the default level: %q", logs.String())
 			}
 		})
 	}
@@ -1775,5 +1894,94 @@ func TestKubernetesSyncHealthIsCompleteAndAuthorized(t *testing.T) {
 	// Reading it again must not touch the cluster, which is already closed.
 	if response, body := get("/api/admin/kubernetes/sync?cluster=cluster", ""); response.StatusCode != fiber.StatusOK || !strings.Contains(string(body), `"forbidden"`) {
 		t.Fatalf("repeat read status=%d body=%s", response.StatusCode, body)
+	}
+}
+
+// stalledInventoryStore fails every read of the stored Kubernetes inventory
+// with fault, as a database that stops answering does, and serves every
+// blob normally.
+type stalledInventoryStore struct {
+	storage.Provider
+	storage.BlobCAS
+	inventory storage.KubernetesInventoryStore
+	fault     error
+}
+
+func (store stalledInventoryStore) KubernetesInventoryHead(context.Context, storage.KubernetesInventoryScope) (storage.KubernetesInventoryHead, bool, error) {
+	return storage.KubernetesInventoryHead{}, false, store.fault
+}
+
+func (store stalledInventoryStore) ReadKubernetesInventory(context.Context, storage.KubernetesInventoryScope, int64) (storage.KubernetesInventoryRead, bool, error) {
+	return storage.KubernetesInventoryRead{}, false, store.fault
+}
+
+func (store stalledInventoryStore) PublishKubernetesInventory(ctx context.Context, publish storage.KubernetesInventoryPublish) (int64, error) {
+	return store.inventory.PublishKubernetesInventory(ctx, publish)
+}
+
+// A live view that waits on the stored inventory and runs out of time, or
+// finds the database unreachable, names the history database and asks for a
+// retry. It never blames the Kubernetes API server or tells the operator to
+// raise the Kubernetes timeout.
+func TestLiveViewsNameAStalledStoreNotTheCluster(t *testing.T) {
+	for _, test := range []struct {
+		name, code string
+		fault      error
+	}{
+		{"store deadline", "history_store_timeout", fmt.Errorf("read blob on 10.0.0.7: %w", context.DeadlineExceeded)},
+		{"store unreachable", "history_store_unavailable", errors.New("dial tcp 10.0.0.7:5432: connection refused")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client, err := kubernetes.NewClient(kubernetes.Config{Endpoint: "http://127.0.0.1:1", AllowLoopbackHTTP: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			memory := storage.NewMemory()
+			t.Cleanup(func() { _ = memory.Close() })
+			service := kubernetes.NewService(client, kubernetes.Scope{OrgID: "default", ClusterID: "stalled"}, 0)
+			service.SetChangeStorage(stalledInventoryStore{Provider: memory, BlobCAS: memory.(storage.BlobCAS), inventory: memory.(storage.KubernetesInventoryStore), fault: test.fault})
+			app := fiber.New(fiber.Config{Immutable: true})
+			app.Use(func(ctx *fiber.Ctx) error {
+				middleware.MarkAuthorized(ctx)
+				middleware.SetRequestPermission(ctx, string(core.PermissionInfrastructureView), true)
+				return ctx.Next()
+			})
+			NewKubernetesAdminController(service).Register(app.Group("/api"))
+			for _, path := range []string{"/api/admin/kubernetes/workloads", "/api/admin/kubernetes/usage"} {
+				response, err := app.Test(httptest.NewRequest(http.MethodGet, path, nil), -1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var body struct {
+					Code   string `json:"code"`
+					Action string `json:"action"`
+				}
+				decodeErr := json.NewDecoder(response.Body).Decode(&body)
+				response.Body.Close()
+				if decodeErr != nil {
+					t.Fatalf("%s: %v", path, decodeErr)
+				}
+				if response.StatusCode != fiber.StatusServiceUnavailable || body.Code != test.code || response.Header.Get("Retry-After") == "" {
+					t.Fatalf("%s: status=%d code=%q retry-after=%q, want 503 %s with Retry-After", path, response.StatusCode, body.Code, response.Header.Get("Retry-After"), test.code)
+				}
+				if strings.Contains(body.Action, "connectors.kubernetes") {
+					t.Fatalf("%s: a store fault sent the operator to the Kubernetes settings: %q", path, body.Action)
+				}
+			}
+			// The sync report still answers, and names the store as the fault.
+			response, err := app.Test(httptest.NewRequest(http.MethodGet, "/api/admin/kubernetes/sync", nil), -1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var report struct {
+				State string `json:"state"`
+				Class string `json:"class"`
+			}
+			decodeErr := json.NewDecoder(response.Body).Decode(&report)
+			response.Body.Close()
+			if decodeErr != nil || response.StatusCode != fiber.StatusOK || report.Class != "storage_unavailable" {
+				t.Fatalf("sync: status=%d report=%+v err=%v, want the store named as the fault", response.StatusCode, report, decodeErr)
+			}
+		})
 	}
 }

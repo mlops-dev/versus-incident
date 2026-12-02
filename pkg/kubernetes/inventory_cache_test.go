@@ -592,19 +592,30 @@ func TestBrokenIssuesOnPermissionLimitedClusterReturnReadableIssues(t *testing.T
 	}
 }
 
+// inventoryScaleRecords is the inventory size the paging scale tests read:
+// sixty thousand records, or six pages of them in short mode, which pages,
+// completes and keeps last-good the same way.
+func inventoryScaleRecords() int {
+	if testing.Short() {
+		return 3000
+	}
+	return 60000
+}
+
 func TestInventoryPagesSixtyThousandRecords(t *testing.T) {
 	t.Parallel()
+	total := inventoryScaleRecords()
 	var pages atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		pages.Add(1)
 		offset, _ := strconv.Atoi(r.URL.Query().Get("continue"))
 		items := make([]any, 0, 500)
-		for i := offset; i < offset+500 && i < 60000; i++ {
+		for i := offset; i < offset+500 && i < total; i++ {
 			name := "pod-" + strconv.Itoa(i)
 			items = append(items, map[string]any{"metadata": map[string]any{"uid": name, "name": name, "namespace": "shop"}})
 		}
 		next := ""
-		if offset+500 < 60000 {
+		if offset+500 < total {
 			next = strconv.Itoa(offset + 500)
 		}
 		writeJSON(w, map[string]any{"items": items, "metadata": map[string]string{"continue": next}})
@@ -613,14 +624,14 @@ func TestInventoryPagesSixtyThousandRecords(t *testing.T) {
 	service := newTestService(t, server.URL, Scope{ClusterID: "cluster"})
 	ctx := context.WithValue(t.Context(), discoveryContextKey{}, Discovery{Resources: []ResourceDefinition{{ID: indexedResourceIDs["Pod"], Kind: "Pod", Version: "v1", Resource: "pods", Namespaced: true, Available: true}}})
 	records, complete, err := service.loadIndexKind(ctx, "Pod")
-	if err != nil || !complete || len(records) != 60000 || pages.Load() != 120 {
+	if err != nil || !complete || len(records) != total || pages.Load() != int32(total/500) {
 		t.Fatalf("records=%d complete=%v pages=%d err=%v", len(records), complete, pages.Load(), err)
 	}
 	index := kubeindex.NewUnbounded()
 	if err := index.Ingest("Pod", records, true, time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
-	if got := len(index.Snapshot().Records); got != 60000 {
+	if got := len(index.Snapshot().Records); got != total {
 		t.Fatalf("indexed %d", got)
 	}
 	if err := index.Refresh(t.Context(), "Pod", 0, time.Now().UTC(), func(context.Context) ([]kubeindex.Record, bool, error) {
@@ -628,13 +639,14 @@ func TestInventoryPagesSixtyThousandRecords(t *testing.T) {
 	}); err == nil {
 		t.Fatal("failed refresh succeeded")
 	}
-	if view := index.Snapshot(); len(view.Records) != 60000 || view.Kinds["Pod"].State != "error" {
+	if view := index.Snapshot(); len(view.Records) != total || view.Kinds["Pod"].State != "error" {
 		t.Fatalf("failed refresh discarded last-good: records=%d status=%+v", len(view.Records), view.Kinds["Pod"])
 	}
 }
 
 func TestInventoryMetricsPagesEveryPodAndKeepsLastGood(t *testing.T) {
 	t.Parallel()
+	total := inventoryScaleRecords()
 	var fail atomic.Bool
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -646,10 +658,10 @@ func TestInventoryMetricsPagesEveryPodAndKeepsLastGood(t *testing.T) {
 		next := ""
 		if r.URL.Path == "/apis/metrics.k8s.io/v1beta1/pods" {
 			offset, _ := strconv.Atoi(r.URL.Query().Get("continue"))
-			for i := offset; i < offset+500 && i < 60000; i++ {
+			for i := offset; i < offset+500 && i < total; i++ {
 				items = append(items, map[string]any{"metadata": map[string]any{"name": "pod-" + strconv.Itoa(i), "namespace": "shop"}, "timestamp": now, "window": "30s", "containers": []any{map[string]any{"name": "app", "usage": map[string]any{"cpu": "1m", "memory": "1Mi"}}}})
 			}
-			if offset+500 < 60000 {
+			if offset+500 < total {
 				next = strconv.Itoa(offset + 500)
 			}
 		}
@@ -658,12 +670,12 @@ func TestInventoryMetricsPagesEveryPodAndKeepsLastGood(t *testing.T) {
 	defer server.Close()
 	service := newTestService(t, server.URL, Scope{ClusterID: "cluster"})
 	usage := service.collectInventoryUsage(t.Context(), Usage{})
-	if len(usage.Pods) != 60000 || usage.PodMetrics.Total != 60000 || !usage.PodMetrics.Complete || usage.Truncated {
+	if len(usage.Pods) != total || usage.PodMetrics.Total != total || !usage.PodMetrics.Complete || usage.Truncated {
 		t.Fatalf("metrics pods=%d status=%+v partial=%+v", len(usage.Pods), usage.PodMetrics, usage.Partial)
 	}
 	fail.Store(true)
 	next := service.collectInventoryUsage(t.Context(), usage)
-	if len(next.Pods) != 60000 || next.PodMetrics.Complete || next.Fresh || len(next.Partial) == 0 {
+	if len(next.Pods) != total || next.PodMetrics.Complete || next.Fresh || len(next.Partial) == 0 {
 		t.Fatalf("failed sample lost/stated healthy last-good: pods=%d status=%+v", len(next.Pods), next.PodMetrics)
 	}
 }
@@ -679,13 +691,7 @@ func TestInventoryScopeUpgradeAndNamespaceDenial(t *testing.T) {
 		if denied {
 			state.State, state.Error, state.Partial = "error", "forbidden", true
 		}
-		raw, err := json.Marshal(inventoryGeneration{View: kubeindex.Snapshot{Kinds: map[string]kubeindex.KindStatus{"Namespace": state}, Records: []kubeindex.Record{{UID: name, Kind: "Namespace", Name: name}}}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := provider.WriteBlob(inventoryKey(scope), raw); err != nil {
-			t.Fatal(err)
-		}
+		seedStoredInventory(t, provider, scope, inventoryGeneration{View: kubeindex.Snapshot{Kinds: map[string]kubeindex.KindStatus{"Namespace": state}, Records: []kubeindex.Record{{UID: name, Kind: "Namespace", Name: name}}}})
 	}
 	archive := service.Scope()
 	archive.OrgID = "default"
@@ -900,15 +906,13 @@ func TestInventoryFirstSyncProgressIsMonotonicAndEndsAtPublication(t *testing.T)
 		t.Fatalf("cluster version=%q", version)
 	}
 	lastStep := 0
-	deadline := time.Now().Add(20 * time.Second)
-	for {
+	for wait := polling(t, "progress to report node and namespace counts"); ; wait.next() {
 		overview, err := service.Overview(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}
 		progress := overview.Sync.Progress
-		if overview.Sync.State == "syncing" && progress == nil && time.Now().Before(deadline) {
-			time.Sleep(5 * time.Millisecond)
+		if overview.Sync.State == "syncing" && progress == nil {
 			continue
 		}
 		if overview.Sync.State != "syncing" || progress == nil {
@@ -927,10 +931,6 @@ func TestInventoryFirstSyncProgressIsMonotonicAndEndsAtPublication(t *testing.T)
 			}
 			break
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("progress never reported node and namespace counts: %+v", progress)
-		}
-		time.Sleep(5 * time.Millisecond)
 	}
 	resources, err := service.Workloads(t.Context(), WorkloadListOptions{})
 	if err != nil {
@@ -941,7 +941,7 @@ func TestInventoryFirstSyncProgressIsMonotonicAndEndsAtPublication(t *testing.T)
 	}
 	released.Store(true)
 	close(release)
-	for {
+	for wait := polling(t, "first generation never published"); ; wait.next() {
 		overview, err := service.Overview(t.Context())
 		if err != nil {
 			t.Fatal(err)
@@ -957,10 +957,6 @@ func TestInventoryFirstSyncProgressIsMonotonicAndEndsAtPublication(t *testing.T)
 		} else {
 			lastStep = progress.StepIndex
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("first generation never published")
-		}
-		time.Sleep(5 * time.Millisecond)
 	}
 }
 
@@ -1034,13 +1030,10 @@ func TestInventoryPublishesCoreKindsBeforeSlowExtrasAndFillsThemInLater(t *testi
 	service.SetChangeStorage(provider)
 	service.startInventory(t.Context())
 	t.Cleanup(service.StopCapture)
-	deadline := time.Now().Add(10 * time.Second)
-	for generation := cachedGeneration(service); len(generation.View.Kinds) == 0 || generation.Usage.ObservedAt.IsZero(); generation = cachedGeneration(service) {
-		if time.Now().After(deadline) {
-			t.Fatal("core generation never published")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	eventually(t, "the core generation to publish", func() bool {
+		generation := cachedGeneration(service)
+		return len(generation.View.Kinds) > 0 && !generation.Usage.ObservedAt.IsZero()
+	})
 	core := cachedGeneration(service)
 	for kind := range core.View.Kinds {
 		if !inventoryCoreKinds[kind] {
@@ -1088,29 +1081,17 @@ func TestInventoryPublishesCoreKindsBeforeSlowExtrasAndFillsThemInLater(t *testi
 	if err != nil || len(complete.Nodes) != 0 || complete.Sync.State != "partial" || len(complete.Sync.Pending) == 0 {
 		t.Fatalf("complete graph claimed completeness while kinds load: %+v err=%v", complete.Sync, err)
 	}
-	for extraDiscovery.Load() == 0 {
-		if time.Now().After(deadline) {
-			t.Fatal("the extras cycle never started")
-		}
-		time.Sleep(5 * time.Millisecond)
+	for wait := polling(t, "the extras cycle never started"); extraDiscovery.Load() == 0; wait.next() {
 	}
 	if latest := cachedGeneration(service); latest.Revision != core.Revision {
 		t.Fatal("a generation published while extras were still loading")
 	}
 	close(release)
-	for {
+	for wait := polling(t, "the extra kinds to fill in"); ; wait.next() {
 		full := cachedGeneration(service)
 		if !full.PendingDiscovery && len(full.Pending) == 0 && len(full.Resources["example.com~v1~widgets"]) == 1 {
 			break
 		}
-		if time.Now().After(deadline) {
-			keys := []string{}
-			for id := range full.Resources {
-				keys = append(keys, id)
-			}
-			t.Fatalf("extras never filled in: pending=%v discovery=%v resources=%v partial=%+v", full.Pending, full.PendingDiscovery, keys, full.DiscoveryPartial)
-		}
-		time.Sleep(5 * time.Millisecond)
 	}
 	claims, err = service.CachedResources(t.Context(), ListOptions{ResourceID: indexedResourceIDs["PersistentVolumeClaim"]})
 	if err != nil || len(claims.Items) != 1 || claims.Sync.State != "ready" || len(claims.Sync.Pending) != 0 || claims.Sync.PendingKinds != 0 {
@@ -1139,15 +1120,12 @@ func TestInventoryKeepsTheCoreGenerationWhenExtrasFail(t *testing.T) {
 	failExtras.Store(true)
 	service.startInventory(t.Context())
 	t.Cleanup(service.StopCapture)
-	deadline := time.Now().Add(10 * time.Second)
-	for generation := cachedGeneration(service); len(generation.View.Kinds) == 0 || generation.Usage.ObservedAt.IsZero(); generation = cachedGeneration(service) {
-		if time.Now().After(deadline) {
-			t.Fatal("core generation never published")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	eventually(t, "the core generation to publish", func() bool {
+		generation := cachedGeneration(service)
+		return len(generation.View.Kinds) > 0 && !generation.Usage.ObservedAt.IsZero()
+	})
 	core := cachedGeneration(service)
-	for {
+	for wait := polling(t, "optional discovery failure was not recorded"); ; wait.next() {
 		generation := cachedGeneration(service)
 		failed := false
 		for _, failure := range generation.DiscoveryPartial {
@@ -1156,10 +1134,6 @@ func TestInventoryKeepsTheCoreGenerationWhenExtrasFail(t *testing.T) {
 		if failed {
 			break
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("optional discovery failure was not recorded")
-		}
-		time.Sleep(5 * time.Millisecond)
 	}
 	stored, _, err := readInventoryGeneration(provider, service.scope, "")
 	if err != nil || !stored.View.Kinds["Pod"].ObservedAt.Equal(core.View.Kinds["Pod"].ObservedAt) {
@@ -1559,11 +1533,7 @@ func TestFirstReadyPublicationDoesNotWaitForOptionalUsage(t *testing.T) {
 		t.Fatalf("optional usage was not blocked: %v", err)
 	default:
 	}
-	select {
-	case <-metricsStarted:
-	case <-time.After(5 * time.Second):
-		t.Fatal("optional usage read did not start")
-	}
+	waitFor(t, metricsStarted, "optional usage read did not start")
 	close(release)
 	if err := <-finished; err != nil {
 		t.Fatal(err)

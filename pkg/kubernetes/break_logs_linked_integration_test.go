@@ -245,7 +245,7 @@ func TestRetainedBreakExcerptReopensAfterAuthorizationRecovery(t *testing.T) {
 				t.Fatalf("unlinked page: lines=%d total=%d err=%v", len(unlinked.Lines), unlinked.Counts.All, err)
 			}
 			first.client.rejectCredential()
-			if err := first.commitCredential(t.Context(), func() error { t.Fatal("retired process published"); return nil }); err == nil {
+			if err := first.commitCredential(t.Context(), func(context.Context) error { t.Fatal("retired process published"); return nil }); err == nil {
 				t.Fatal("retired process was not fenced")
 			}
 			reopened := open(0, "verified-reader")
@@ -717,11 +717,7 @@ func TestLinkedSettleTakeoverFencesStaleOwnerAwaitingResponse(t *testing.T) {
 			stub.add(namespace, breaklogs.LinkedLine{At: breakAt.Add(-time.Minute), Pod: "api-0", Container: "app", Text: "late answer"})
 			var runningA sync.WaitGroup
 			replicaA.scheduleBreakSettles(context.Background(), "replica-a", &runningA)
-			select {
-			case <-stub.arrived:
-			case <-time.After(10 * time.Second):
-				t.Fatal("first owner never queried the source")
-			}
+			waitFor(t, stub.arrived, "first owner never queried the source")
 			sleepUntil(t0.Add(3*time.Second + 200*time.Millisecond))
 			replicaB := linkedReplica(t, kube, cluster, backend.open(t), stub.server.URL, &zero)
 			storeB := replicaB.changeStore()
@@ -730,7 +726,10 @@ func TestLinkedSettleTakeoverFencesStaleOwnerAwaitingResponse(t *testing.T) {
 			}
 			stub.release()
 			runningA.Wait()
-			progress, excerpts := manifestByID(t, backend.open(t), replicaA, manifest.ID)
+			// One read-back provider for every poll: a provider opened per
+			// poll would hold its idle connections until the test ends.
+			reader := backend.open(t)
+			progress, excerpts := manifestByID(t, reader, replicaA, manifest.ID)
 			if progress.Attempts != 1 || progress.Done || len(excerpts) != 0 {
 				t.Fatalf("stale owner committed its late answer: attempts=%d done=%v excerpts=%d", progress.Attempts, progress.Done, len(excerpts))
 			}
@@ -739,7 +738,7 @@ func TestLinkedSettleTakeoverFencesStaleOwnerAwaitingResponse(t *testing.T) {
 				var running sync.WaitGroup
 				replicaB.scheduleBreakSettles(context.Background(), "replica-b", &running)
 				running.Wait()
-				progress, excerpts = manifestByID(t, backend.open(t), replicaA, manifest.ID)
+				progress, excerpts = manifestByID(t, reader, replicaA, manifest.ID)
 				if progress.Done {
 					break
 				}
@@ -823,11 +822,7 @@ func TestLinkedSettlePostgresOutageKeepsAttemptsBounded(t *testing.T) {
 	stub.add(namespace, breaklogs.LinkedLine{At: breakAt.Add(-time.Minute), Pod: "api-0", Container: "app", Text: "settled after recovery"})
 	var running sync.WaitGroup
 	replica.scheduleBreakSettles(context.Background(), "owner", &running)
-	select {
-	case <-stub.arrived:
-	case <-time.After(10 * time.Second):
-		t.Fatal("settle never queried the source")
-	}
+	waitFor(t, stub.arrived, "settle never queried the source")
 	if _, err := conn.ExecContext(context.Background(), "alter database "+quoted+" allow_connections false"); err != nil {
 		t.Skipf("cannot inject a real outage (needs superuser): %v", err)
 	}
@@ -841,7 +836,11 @@ func TestLinkedSettlePostgresOutageKeepsAttemptsBounded(t *testing.T) {
 		t.Fatal("read during database outage answered instead of failing")
 	}
 	restore()
-	progress, excerpts := manifestByID(t, open(), replica, manifest.ID)
+	// One read-back provider, opened after the outage, for every poll: a
+	// provider opened per poll would hold its idle connections until the
+	// test ends.
+	reader := open()
+	progress, excerpts := manifestByID(t, reader, replica, manifest.ID)
 	if progress.Attempts != 1 || progress.Done || len(excerpts) != 0 {
 		t.Fatalf("outage commit was not cleanly lost: attempts=%d done=%v excerpts=%d", progress.Attempts, progress.Done, len(excerpts))
 	}
@@ -850,13 +849,13 @@ func TestLinkedSettlePostgresOutageKeepsAttemptsBounded(t *testing.T) {
 		var again sync.WaitGroup
 		replica.scheduleBreakSettles(context.Background(), "owner", &again)
 		again.Wait()
-		progress, excerpts = manifestByID(t, open(), replica, manifest.ID)
+		progress, excerpts = manifestByID(t, reader, replica, manifest.ID)
 		time.Sleep(time.Second)
 	}
 	if !progress.Done || progress.Attempts != 2 || len(excerpts) != 1 {
 		t.Fatalf("recovery did not finish with the remaining attempt: attempts=%d done=%v excerpts=%d", progress.Attempts, progress.Done, len(excerpts))
 	}
-	state, err := kubechanges.NewStore(open(), replica.indexScope()).BreakLogs(time.Now().UTC())
+	state, err := kubechanges.NewStore(reader, replica.indexScope()).BreakLogs(time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1257,6 +1256,13 @@ func TestLinkedBreakUnrelatedPodFloodKeepsScopedIdentity(t *testing.T) {
 	}{{"2100-within-budget", 2100, true, false}, {"5000-over-budget", 5000, false, false}, {"5000-broken-priority", 5000, false, true}} {
 		for _, backend := range linkedBackends(t) {
 			t.Run(flood.name+"/"+backend.name, func(t *testing.T) {
+				if !flood.wantNoLoss && testing.Short() {
+					// The 2100-Pod flood runs the same manifest path, metadata
+					// cap and retired-target priority in short mode, and
+					// TestLinkedBreakDurableIndependentMetadataAndLiveSamplingCaps
+					// covers sampling past the cap with a broken Pod kept.
+					t.Skip("5000-Pod flood runs without -short")
+				}
 				kube := linkedKube(t)
 				cluster := linkedCluster("flood-" + backend.name)
 				zero := 0
@@ -1564,12 +1570,55 @@ func TestLinkedBreakHealthyEvictedPodDeletedBetweenCommittedInventories(t *testi
 	}
 }
 
-// breakWriteCounter counts full-state writes made through the real store.
+// breakWriteCounter counts the writes made through the real store: blob
+// writes, and break-log row commits with the rows each one writes or removes.
+// It passes the provider's break-log row store through, as the provider
+// wrappers in production do.
 type breakWriteCounter struct {
 	storage.Provider
 	mu     sync.Mutex
 	writes map[string]int
 	bytes  map[string]int
+	rows   int
+}
+
+// breakLogCommitKey is the key commits are counted under.
+const breakLogCommitKey = "break-log rows"
+
+func (counter *breakWriteCounter) logs() storage.KubernetesBreakLogStore {
+	return storage.KubernetesBreakLogStoreOf(counter.Provider)
+}
+
+func (counter *breakWriteCounter) KubernetesBreakLogHead(ctx context.Context, scope storage.KubernetesBreakLogScope) (int64, bool, error) {
+	return counter.logs().KubernetesBreakLogHead(ctx, scope)
+}
+
+func (counter *breakWriteCounter) ReadKubernetesBreakLogs(ctx context.Context, scope storage.KubernetesBreakLogScope) (storage.KubernetesBreakLogRead, bool, error) {
+	return counter.logs().ReadKubernetesBreakLogs(ctx, scope)
+}
+
+// CommitKubernetesBreakLogs counts each commit that reaches the store, its
+// header and row bytes, and the rows it writes or removes.
+func (counter *breakWriteCounter) CommitKubernetesBreakLogs(ctx context.Context, commit storage.KubernetesBreakLogCommit) (int64, error) {
+	size := len(commit.Header)
+	for _, snapshot := range commit.Snapshots {
+		size += len(snapshot.Data)
+	}
+	for _, record := range commit.Records {
+		size += len(record.Data)
+	}
+	counter.count(breakLogCommitKey, size)
+	counter.mu.Lock()
+	counter.rows += len(commit.Snapshots) + len(commit.Records) + len(commit.RemovedSnapshots) + len(commit.RemovedRecords)
+	counter.mu.Unlock()
+	return counter.logs().CommitKubernetesBreakLogs(ctx, commit)
+}
+
+// rowChanges is how many break-log rows the counted commits wrote or removed.
+func (counter *breakWriteCounter) rowChanges() int {
+	counter.mu.Lock()
+	defer counter.mu.Unlock()
+	return counter.rows
 }
 
 func (counter *breakWriteCounter) count(key string, size int) {
@@ -1629,15 +1678,22 @@ func TestLinkedBreakIdleTicksBoundedWrites(t *testing.T) {
 				t.Fatal(err)
 			}
 			base, _ := counter.total()
+			if commits := counter.writes[breakLogCommitKey]; commits == 0 {
+				t.Fatal("the first inventory publication committed no break-log rows: the counter does not see the row store")
+			}
 			sizes := []int{}
 			for tick := 1; tick <= 5; tick++ {
 				before, _ := counter.total()
+				rowsBefore := counter.rowChanges()
 				if err := store.ObserveBreakPods(pods, "inventory", t0.Add(time.Duration(tick-10)*time.Second)); err != nil {
 					t.Fatal(err)
 				}
 				after, _ := counter.total()
 				if after-before > 1 {
-					t.Fatalf("idle inventory tick %d wrote %d state blobs", tick, after-before)
+					t.Fatalf("idle inventory tick %d made %d writes (blobs and break-log commits)", tick, after-before)
+				}
+				if rows := counter.rowChanges() - rowsBefore; rows != 0 {
+					t.Fatalf("idle inventory tick %d wrote or removed %d break-log rows", tick, rows)
 				}
 				state, err := store.BreakLogs(time.Now().UTC())
 				if err != nil {
@@ -1675,7 +1731,7 @@ func TestLinkedBreakIdleTicksBoundedWrites(t *testing.T) {
 			}
 			replica.SetBreakLogSources(func(string) []breaklogs.Source { return nil })
 			if writes, size := runDemand("removed", 3200*time.Millisecond); writes != 0 {
-				t.Fatalf("source removed: demand loop wrote %d blobs (%d bytes) over ~3 ticks", writes, size)
+				t.Fatalf("source removed: demand loop made %d writes (blobs and break-log commits, %d bytes) over ~3 ticks", writes, size)
 			}
 			if err := store.CheckCaptureLease(""); err != nil {
 				t.Fatalf("source removed: idle demand loop holds the capture lease: %v", err)
@@ -1690,7 +1746,7 @@ func TestLinkedBreakIdleTicksBoundedWrites(t *testing.T) {
 				t.Fatal(err)
 			}
 			if writes, size := runDemand("raised", 3200*time.Millisecond); writes != 0 {
-				t.Fatalf("delay raised: demand loop wrote %d blobs (%d bytes) over ~3 ticks", writes, size)
+				t.Fatalf("delay raised: demand loop made %d writes (blobs and break-log commits, %d bytes) over ~3 ticks", writes, size)
 			}
 			if err := store.CheckCaptureLease(""); err != nil {
 				t.Fatalf("delay raised: idle demand loop holds the capture lease: %v", err)

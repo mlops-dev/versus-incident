@@ -27,6 +27,7 @@ func TestEvidenceReadFailurePreservesCauseWithoutSensitiveDiagnostics(t *testing
 	previous := log.Writer()
 	log.SetOutput(&output)
 	t.Cleanup(func() { log.SetOutput(previous) })
+	setLogLevel(t, "debug")
 	cause := fmt.Errorf("synthetic-private-provider-detail: %w", storage.ErrUnsupported)
 	err := evidenceReadFailure(evidenceStoreQuery, cause)
 	if !errors.Is(err, storage.ErrUnsupported) || DiagnoseError(err).Code != DiagnoseError(cause).Code {
@@ -498,7 +499,9 @@ func reviewHistoryGeneration(t *testing.T, service *Service) inventoryGeneration
 	for _, kind := range kinds {
 		_ = index.RefreshGuarded(ctx, kind, 0, time.Now().UTC(), func(ctx context.Context) ([]kubeindex.Record, bool, error) {
 			return service.loadIndexKind(ctx, kind)
-		}, func(commit func() error) error { return service.commitCredential(ctx, commit) })
+		}, func(commit func() error) error {
+			return service.commitCredential(ctx, func(context.Context) error { return commit() })
+		})
 	}
 	generation := inventoryGeneration{View: index.Snapshot()}
 	if err := service.prepareEvidence(ctx, &generation, inventoryGeneration{}); err != nil {
@@ -1074,7 +1077,10 @@ func TestEvidenceSourceProofDenialsOutrankTransientFailuresAcrossStorageBackends
 							}
 						}))
 						defer server.Close()
-						client, err := NewClient(Config{Endpoint: server.URL, AllowLoopbackHTTP: true, Timeout: 250 * time.Millisecond})
+						// The request timeout ends the held Gateway reads; it is long
+						// enough that an answered read never reaches it on a loaded
+						// run and is retried.
+						client, err := NewClient(Config{Endpoint: server.URL, AllowLoopbackHTTP: true, Timeout: scaledTimeout(time.Second)})
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -1122,7 +1128,9 @@ func TestEvidenceSourceProofDenialsOutrankTransientFailuresAcrossStorageBackends
 						for _, kind := range []string{first, second} {
 							_ = index.RefreshGuarded(ctx, kind, 0, time.Now().UTC(), func(ctx context.Context) ([]kubeindex.Record, bool, error) {
 								return service.loadIndexKind(ctx, kind)
-							}, func(commit func() error) error { return service.commitCredential(ctx, commit) })
+							}, func(commit func() error) error {
+								return service.commitCredential(ctx, func(context.Context) error { return commit() })
+							})
 						}
 						proofs := historyProofs(inventoryGeneration{View: index.Snapshot()})
 						if proofs["Secret"].State != "denied" {
@@ -1136,7 +1144,7 @@ func TestEvidenceSourceProofDenialsOutrankTransientFailuresAcrossStorageBackends
 						page, err := service.queryEvidence(t.Context(), query)
 						detail := DiagnoseError(err)
 						expected := errHistoryAuthority
-						if status == http.StatusUnauthorized && (!errors.Is(err, expected) || detail.Code != DiagnoseError(expected).Code || detail.Retryable || len(page.Items) != 0) || status == http.StatusForbidden && (err != nil || page.Counts["change"] != 2 || page.Counts["coverage_gap"] != 2 || len(page.Items) != 1 || page.Items[0].Type != "coverage_gap" && page.Items[0].AuthorizationKind != "Gateway") || secretCalls.Load() != 1 || status == http.StatusForbidden && gatewayCalls.Load() == 0 || upstreamCalls.Load() != before {
+						if status == http.StatusUnauthorized && (!errors.Is(err, expected) || detail.Code != DiagnoseError(expected).Code || detail.Retryable || len(page.Items) != 0) || status == http.StatusForbidden && (err != nil || page.Counts["change"] != 2 || page.Counts["coverage_gap"] != 2 || len(page.Items) != 1 || page.Items[0].Type != "coverage_gap" && page.Items[0].AuthorizationKind != "Gateway") || !sourceReads(secretCalls.Load()) || status == http.StatusForbidden && gatewayCalls.Load() == 0 || upstreamCalls.Load() != before {
 							t.Fatalf("denial lost to transient/cache traversal: code=%s err=%v counts=%v items=%+v secretProofs=%d gatewayProofs=%d", detail.Code, err, page.Counts, page.Items, secretCalls.Load(), gatewayCalls.Load())
 						}
 						if status == http.StatusUnauthorized {
@@ -1146,7 +1154,7 @@ func TestEvidenceSourceProofDenialsOutrankTransientFailuresAcrossStorageBackends
 						// blanket denial of an independently authorized good row.
 						query.RootUID = "unrelated-root"
 						page, err = service.queryEvidence(t.Context(), query)
-						if err != nil || len(page.Items) != 1 || page.Items[0].Type != "change" || page.Counts["change"] != 1 || secretCalls.Load() != 1 || gatewayCalls.Load() == 0 || upstreamCalls.Load() != before {
+						if err != nil || len(page.Items) != 1 || page.Items[0].Type != "change" || page.Counts["change"] != 1 || !sourceReads(secretCalls.Load()) || gatewayCalls.Load() == 0 || upstreamCalls.Load() != before {
 							t.Fatal("unrelated denied checkpoint source poisoned authorized scoped evidence")
 						}
 					})
@@ -1155,6 +1163,12 @@ func TestEvidenceSourceProofDenialsOutrankTransientFailuresAcrossStorageBackends
 		}
 	}
 }
+
+// sourceReads reports whether the denied source was read by the guarded
+// collection: at least once, and at most once more if a slow answer was
+// retried. The history query itself reads nothing upstream, which the caller
+// checks on the total.
+func sourceReads(calls int32) bool { return calls >= 1 && calls <= 2 }
 
 func TestHistoricalIssuesSinceOnlyContinuationUsesPinnedWindow(t *testing.T) {
 	service, store, scope := reviewHistoryService(t)
@@ -1364,6 +1378,7 @@ func TestLiveIssueCarriesPinnedOccurrenceThroughConditionTimeDrift(t *testing.T)
 type occurrenceLookupFailureStore struct {
 	storage.Provider
 	storage.EvidenceStore
+	storage.KubernetesInventoryStore
 	cause error
 	page  storage.EvidencePage
 }
@@ -1394,6 +1409,7 @@ func TestHistoricalIssuesReportStoreStageWhileReadModelsConvert(t *testing.T) {
 	previous := log.Writer()
 	log.SetOutput(&output)
 	t.Cleanup(func() { log.SetOutput(previous) })
+	setLogLevel(t, "debug")
 	now := time.Now().UTC()
 	_, err := service.historicalIssues(t.Context(), IssueOptions{Since: now.Add(-time.Hour), Until: now})
 	detail := DiagnoseError(err)
@@ -1405,22 +1421,28 @@ func TestHistoricalIssuesReportStoreStageWhileReadModelsConvert(t *testing.T) {
 	}
 }
 
-func TestLiveIssuesFailClosedWhenOccurrenceLookupFails(t *testing.T) {
-	for _, cause := range []error{storage.ErrUnsupported, context.DeadlineExceeded, ErrForbidden, ErrUnauthorized} {
+// liveBrokenPodsContext returns a context pinned to a ready inventory in which
+// each named pod crash-loops on its own, so every pod is its own broken root.
+func liveBrokenPodsContext(ctx context.Context, pods ...string) context.Context {
+	at := time.Now().UTC()
+	kinds := map[string]kubeindex.KindStatus{}
+	for kind := range indexedResourceIDs {
+		kinds[kind] = kubeindex.KindStatus{State: "ready", ObservedAt: at, CompletedAt: at}
+	}
+	records := []kubeindex.Record{{Kind: "Namespace", Name: "kube-system", UID: "physical"}}
+	for _, pod := range pods {
+		records = append(records, kubeindex.Record{Kind: "Pod", Namespace: "shop", Name: pod, UID: pod, Phase: "Running", ReadyStatus: "False", ReadyTransitionAt: at.Add(-time.Minute), Containers: []kubeindex.ContainerState{{Name: "app", WaitingReason: "CrashLoopBackOff", RestartCount: 2}}})
+	}
+	return pinInventory(ctx, inventoryGeneration{View: kubeindex.Snapshot{Kinds: kinds, Records: records}})
+}
+
+func TestLiveIssuesFailWhenOccurrenceLookupIsDenied(t *testing.T) {
+	for _, cause := range []error{ErrForbidden, ErrUnauthorized} {
 		t.Run(errorClass(cause), func(t *testing.T) {
 			service, store, _ := reviewHistoryService(t)
 			reviewHistoryCycle(t, service)
 			service.SetChangeStorage(occurrenceLookupFailureStore{Provider: service.usageProvider(), EvidenceStore: store, cause: cause})
-			at := time.Now().UTC()
-			kinds := map[string]kubeindex.KindStatus{}
-			for kind := range indexedResourceIDs {
-				kinds[kind] = kubeindex.KindStatus{State: "ready", ObservedAt: at, CompletedAt: at}
-			}
-			generation := inventoryGeneration{View: kubeindex.Snapshot{Kinds: kinds, Records: []kubeindex.Record{
-				{Kind: "Namespace", Name: "kube-system", UID: "physical"},
-				{Kind: "Pod", Namespace: "shop", Name: "api-0", UID: "pod", Phase: "Running", ReadyStatus: "False", ReadyTransitionAt: at.Add(-time.Minute), Containers: []kubeindex.ContainerState{{Name: "app", WaitingReason: "CrashLoopBackOff", RestartCount: 2}}},
-			}}}
-			ctx := pinInventory(t.Context(), generation)
+			ctx := liveBrokenPodsContext(t.Context(), "api-0")
 			before, err := service.issuesSnapshot(ctx, IssueOptions{})
 			if err != nil || len(before.Items) == 0 || !before.Items[0].Broken {
 				t.Fatalf("fixture has no live broken issue: %+v %v", before, err)
@@ -1428,8 +1450,542 @@ func TestLiveIssuesFailClosedWhenOccurrenceLookupFails(t *testing.T) {
 			page, err := service.Issues(ctx, IssueOptions{})
 			expected := DiagnoseError(historyStoreError(cause)).Code
 			if !errors.Is(err, cause) || len(page.Items) != 0 || DiagnoseError(err).Code != expected {
-				t.Fatalf("lookup failure served drifting live items or lost its cause: items=%d wraps_cause=%t code=%s want=%s err=%v", len(page.Items), errors.Is(err, cause), DiagnoseError(err).Code, expected, err)
+				t.Fatalf("denied lookup served drifting live items or lost its cause: items=%d wraps_cause=%t code=%s want=%s err=%v", len(page.Items), errors.Is(err, cause), DiagnoseError(err).Code, expected, err)
 			}
 		})
+	}
+}
+
+// slowOccurrenceStore answers occurrence reads like a history store that does
+// not answer in time: each read waits briefly, or until its context ends, and
+// then fails with a deadline. Other reads go to the real store.
+type slowOccurrenceStore struct {
+	storage.Provider
+	storage.EvidenceStore
+	storage.KubernetesInventoryStore
+	delay time.Duration
+	cause error
+	reads *atomic.Int32
+	// onRead, when set, runs at the start of each occurrence read.
+	onRead func()
+}
+
+func (store slowOccurrenceStore) QueryEvidence(ctx context.Context, scope storage.EvidenceScope, query storage.EvidenceQuery) (storage.EvidencePage, error) {
+	if query.Type != "occurrence" {
+		return store.EvidenceStore.QueryEvidence(ctx, scope, query)
+	}
+	store.reads.Add(1)
+	if store.onRead != nil {
+		store.onRead()
+	}
+	select {
+	case <-time.After(store.delay):
+	case <-ctx.Done():
+		return storage.EvidencePage{}, ctx.Err()
+	}
+	return storage.EvidencePage{}, store.cause
+}
+
+func TestLiveIssuesDegradeWhenHistoryStoreIsSlowOrUnavailable(t *testing.T) {
+	for name, cause := range map[string]error{"timeout": context.DeadlineExceeded, "unavailable": storage.ErrUnsupported, "converting": storage.ErrEvidenceNotReady} {
+		t.Run(name, func(t *testing.T) {
+			service, store, _ := reviewHistoryService(t)
+			reviewHistoryCycle(t, service)
+			reads := &atomic.Int32{}
+			service.SetChangeStorage(slowOccurrenceStore{Provider: service.usageProvider(), EvidenceStore: store, delay: 20 * time.Millisecond, cause: cause, reads: reads})
+			page, err := service.Issues(liveBrokenPodsContext(t.Context(), "api-0"), IssueOptions{})
+			if err != nil {
+				t.Fatalf("slow history failed the live page: %v", err)
+			}
+			if len(page.Items) == 0 || !page.Sync.Partial {
+				t.Fatalf("slow history dropped the live items or did not mark the page partial: %+v", page)
+			}
+			history := 0
+			for _, failure := range page.Partial {
+				if failure.ResourceID == "kubernetes.history" && failure.Class == "historical_evidence_unavailable" {
+					history++
+				}
+			}
+			if history != 1 {
+				t.Fatalf("want one history partial failure, got %d: %+v", history, page.Partial)
+			}
+			for _, item := range page.Items {
+				if item.Broken && (!item.Partial || item.OccurrenceID != "" || item.BrokeAt != nil || item.BrokeAtSource != "") {
+					t.Fatalf("unavailable history left a live item selectable by its condition time: %+v", item)
+				}
+			}
+		})
+	}
+}
+
+func TestLiveIssuesStopLookingUpAfterFirstSlowRoot(t *testing.T) {
+	service, store, _ := reviewHistoryService(t)
+	reviewHistoryCycle(t, service)
+	reads := &atomic.Int32{}
+	const delay = 200 * time.Millisecond
+	service.SetChangeStorage(slowOccurrenceStore{Provider: service.usageProvider(), EvidenceStore: store, delay: delay, cause: context.DeadlineExceeded, reads: reads})
+	pods := make([]string, 12)
+	for i := range pods {
+		pods[i] = fmt.Sprintf("api-%d", i)
+	}
+	ctx := liveBrokenPodsContext(t.Context(), pods...)
+	started := time.Now()
+	page, err := service.Issues(ctx, IssueOptions{})
+	elapsed := time.Since(started)
+	if err != nil {
+		t.Fatalf("slow history failed the live page: %v", err)
+	}
+	if got := reads.Load(); got != 1 {
+		t.Fatalf("slow history was read %d times for %d roots, want one read", got, len(pods))
+	}
+	if elapsed > scaledTimeout(3*delay) {
+		t.Fatalf("%d slow roots took %s, want about one lookup (%s)", len(pods), elapsed, delay)
+	}
+	broken, history := 0, 0
+	for _, item := range page.Items {
+		if !item.Broken {
+			continue
+		}
+		broken++
+		if !item.Partial || item.OccurrenceID != "" || item.BrokeAt != nil || item.BrokeAtSource != "" {
+			t.Fatalf("a skipped root kept an occurrence selector: %+v", item)
+		}
+	}
+	for _, failure := range page.Partial {
+		if failure.Class == "historical_evidence_unavailable" {
+			history++
+		}
+	}
+	if broken != len(pods) || !page.Sync.Partial || history != 1 {
+		t.Fatalf("want %d partial live roots and one history failure, got broken=%d partial=%t history=%d", len(pods), broken, page.Sync.Partial, history)
+	}
+}
+
+func TestLiveIssuesReturnCallerCancellationDuringOccurrenceLookup(t *testing.T) {
+	service, store, _ := reviewHistoryService(t)
+	reviewHistoryCycle(t, service)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	reads := &atomic.Int32{}
+	service.SetChangeStorage(slowOccurrenceStore{Provider: service.usageProvider(), EvidenceStore: store, delay: time.Minute, cause: context.DeadlineExceeded, reads: reads, onRead: cancel})
+	page, err := service.Issues(liveBrokenPodsContext(ctx, "api-0", "api-1"), IssueOptions{})
+	if !errors.Is(err, context.Canceled) || len(page.Items) != 0 {
+		t.Fatalf("a cancelled caller got a partial page instead of its error: items=%d err=%v", len(page.Items), err)
+	}
+	if got := reads.Load(); got != 1 {
+		t.Fatalf("lookups continued after the caller cancelled: %d reads", got)
+	}
+}
+
+func TestLiveIssuesReturnCallerDeadlineDuringOccurrenceLookup(t *testing.T) {
+	service, store, _ := reviewHistoryService(t)
+	reviewHistoryCycle(t, service)
+	reads := &atomic.Int32{}
+	service.SetChangeStorage(slowOccurrenceStore{Provider: service.usageProvider(), EvidenceStore: store, delay: time.Minute, cause: context.DeadlineExceeded, reads: reads})
+	ctx := liveBrokenPodsContext(t.Context(), "api-0")
+	// The live snapshot is built first; the caller's deadline then ends during
+	// the slow lookup, well before the per-lookup bound.
+	deadline, cancel := context.WithTimeout(ctx, 100*time.Millisecond) // testlint:allow the caller deadline is the behaviour under test
+	defer cancel()
+	page, err := service.Issues(deadline, IssueOptions{})
+	if !errors.Is(err, context.DeadlineExceeded) || len(page.Items) != 0 {
+		t.Fatalf("a caller past its deadline got a partial page instead of its error: items=%d err=%v", len(page.Items), err)
+	}
+	if got := reads.Load(); got != 1 {
+		t.Fatalf("the caller's deadline did not end the page during the occurrence lookup: %d reads", got)
+	}
+}
+
+// A slow history store warns once per throttle window while the Issues page
+// keeps degrading, and a healthy page afterwards writes nothing a default
+// install shows. The standard logger is process-wide, so this never runs in
+// parallel.
+func TestLiveIssuesSlowHistoryWarnsOncePerWindow(t *testing.T) {
+	logs := captureLogLines(t, "debug")
+	clock := newFakeClock()
+	isolateProblems(t, 10*time.Minute, clock.Now)
+	service, store, _ := reviewHistoryService(t)
+	reviewHistoryCycle(t, service)
+	healthy := service.usageProvider()
+	reads := &atomic.Int32{}
+	service.SetChangeStorage(slowOccurrenceStore{Provider: healthy, EvidenceStore: store, delay: 10 * time.Millisecond, cause: context.DeadlineExceeded, reads: reads})
+	ctx := liveBrokenPodsContext(t.Context(), "api-0")
+	logs.reset()
+	for range 2 {
+		if _, err := service.Issues(ctx, IssueOptions{}); err != nil {
+			t.Fatalf("slow history failed the live page: %v", err)
+		}
+		clock.advance(time.Minute)
+	}
+	warnings := visible(logs.all())
+	if len(warnings) != 1 || !strings.HasPrefix(warnings[0], "WARN ") || !strings.Contains(warnings[0], `cluster "cluster"`) || !strings.Contains(warnings[0], "check that the history storage backend is reachable") {
+		t.Fatalf("want one warning naming the cluster and what to check, got %q", warnings)
+	}
+	logs.reset()
+	service.SetChangeStorage(healthy)
+	if _, err := service.Issues(ctx, IssueOptions{}); err != nil {
+		t.Fatalf("healthy history failed the live page: %v", err)
+	}
+	if shown := visible(logs.all()); len(shown) != 0 {
+		t.Fatalf("a healthy page wrote %d lines at info or above: %q", len(shown), shown)
+	}
+}
+
+// countingOccurrenceStore counts the stored occurrence reads a service makes
+// and how many of them asked for items only.
+type countingOccurrenceStore struct {
+	storage.Provider
+	storage.EvidenceStore
+	storage.KubernetesInventoryStore
+	storage.KubernetesBreakLogStore
+	storage.BlobCAS
+	reads, itemsOnly *atomic.Int32
+}
+
+func (store countingOccurrenceStore) QueryEvidence(ctx context.Context, scope storage.EvidenceScope, query storage.EvidenceQuery) (storage.EvidencePage, error) {
+	if query.Type == "occurrence" {
+		store.reads.Add(1)
+		if query.ItemsOnly {
+			store.itemsOnly.Add(1)
+		}
+	}
+	return store.EvidenceStore.QueryEvidence(ctx, scope, query)
+}
+
+// openBreakForCapture stores one open crash-loop occurrence of a Deployment
+// and returns a ready inventory snapshot in which its pod still crash-loops,
+// with the service reading through a counting store.
+func openBreakForCapture(t *testing.T) (*Service, countingOccurrenceStore, kubeindex.Snapshot, time.Time) {
+	t.Helper()
+	service, store, scope := reviewHistoryService(t)
+	service.SetScrubber(breakLogScrubber{})
+	opened := time.Now().UTC().Add(-10 * time.Minute).Truncate(time.Second)
+	root := ObjectRef{Kind: "Deployment", Namespace: "shop", Name: "api", UID: "api-root"}
+	raw, _ := json.Marshal(Issue{Root: root, Rule: "pod.crash_loop", Severity: "warning", Broken: true, BrokeAt: &opened})
+	batch := storage.EvidenceBatch{ID: "capture:open", At: opened, Epoch: "synthetic", Issues: []storage.EvidenceIssue{{AuthorizationKind: "Pod", Key: "api", Namespace: root.Namespace, Kind: root.Kind, UID: root.UID, Rule: "pod.crash_loop", LastSeen: opened, Broken: true, Payload: raw}}}
+	if err := store.CommitEvidence(t.Context(), scope, batch); err != nil {
+		t.Fatal(err)
+	}
+	provider := service.usageProvider()
+	counting := countingOccurrenceStore{Provider: provider, EvidenceStore: provider.(storage.EvidenceStore), KubernetesInventoryStore: inventoryStoreOf(provider), KubernetesBreakLogStore: storage.KubernetesBreakLogStoreOf(provider), BlobCAS: provider.(storage.BlobCAS), reads: &atomic.Int32{}, itemsOnly: &atomic.Int32{}}
+	service.SetChangeStorage(counting)
+	now := time.Now().UTC()
+	kinds := map[string]kubeindex.KindStatus{}
+	for kind := range indexedResourceIDs {
+		kinds[kind] = kubeindex.KindStatus{State: "ready", ObservedAt: now, CompletedAt: now}
+	}
+	snapshot := kubeindex.Snapshot{Kinds: kinds, Records: []kubeindex.Record{
+		{Kind: "Namespace", Name: "kube-system", UID: "physical"},
+		{Kind: root.Kind, Namespace: root.Namespace, Name: root.Name, UID: root.UID},
+		{Kind: "Pod", Namespace: root.Namespace, Name: "api-0", UID: "pod", Phase: "Running", ReadyStatus: "False", CreatedAt: opened.Add(-time.Hour), ReadyTransitionAt: opened, Owners: []kubeindex.OwnerRef{{Kind: root.Kind, UID: root.UID, Controller: true}}, Containers: []kubeindex.ContainerState{{Name: "app", WaitingReason: "CrashLoopBackOff", RestartCount: 2, TerminatedAt: now.Add(-time.Minute), TerminatedReason: "Error"}}},
+	}}
+	return service, counting, snapshot, opened
+}
+
+// A break whose manifest and logs are stored is not resolved again while its
+// restarts, terminations and pods stay the same; a new restart resolves it
+// again and captures the new logs.
+func TestBreakLogCaptureSkipsUnchangedBreakAndRefreshesOnNewRestart(t *testing.T) {
+	service, counting, snapshot, opened := openBreakForCapture(t)
+	service.captureBreakLogs(t.Context(), snapshot, "")
+	state, err := service.changeStore().BreakLogs(time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if counting.reads.Load() != 1 || len(state.Manifests) != 1 || state.Manifests[0].OccurrenceID == "" || !state.Manifests[0].BreakAt.Equal(opened) || len(state.Manifests[0].Pods) == 0 || len(state.Jobs) != 1 {
+		t.Fatalf("first capture: reads=%d manifests=%+v jobs=%d", counting.reads.Load(), state.Manifests, len(state.Jobs))
+	}
+	if counting.itemsOnly.Load() != counting.reads.Load() {
+		t.Fatalf("the manifest lookup read occurrence totals: %d of %d reads", counting.reads.Load()-counting.itemsOnly.Load(), counting.reads.Load())
+	}
+	for range 3 {
+		service.captureBreakLogs(t.Context(), snapshot, "")
+	}
+	if counting.reads.Load() != 1 {
+		t.Fatalf("an unchanged break was resolved again: reads=%d", counting.reads.Load())
+	}
+
+	pod := &snapshot.Records[2].Containers[0]
+	pod.RestartCount++
+	pod.TerminatedAt = time.Now().UTC().Add(-10 * time.Second)
+	service.captureBreakLogs(t.Context(), snapshot, "")
+	state, err = service.changeStore().BreakLogs(time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if counting.reads.Load() != 2 || len(state.Jobs) != 2 || len(state.Manifests) != 1 {
+		t.Fatalf("a new restart was not captured: reads=%d jobs=%d manifests=%d", counting.reads.Load(), len(state.Jobs), len(state.Manifests))
+	}
+	service.captureBreakLogs(t.Context(), snapshot, "")
+	if counting.reads.Load() != 2 {
+		t.Fatalf("the refreshed break was resolved again: reads=%d", counting.reads.Load())
+	}
+
+}
+
+// The Overview's live issue list keeps its totals and its pinned occurrences
+// when the pins are read without totals.
+func TestLiveIssuesPinOccurrencesFromItemsOnlyReads(t *testing.T) {
+	service, counting, snapshot, opened := openBreakForCapture(t)
+	live, err := service.Issues(pinInventory(t.Context(), inventoryGeneration{View: snapshot}), IssueOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var item Issue
+	for _, issue := range live.Items {
+		if issue.Root.UID == "api-root" && issue.Rule == "pod.crash_loop" {
+			item = issue
+		}
+	}
+	if item.OccurrenceID == "" || item.BrokeAt == nil || !item.BrokeAt.Equal(opened) {
+		t.Fatalf("live list did not pin the open occurrence: id=%q at=%v", item.OccurrenceID, item.BrokeAt)
+	}
+	if live.Totals["warning"] != 1 || live.Broken.Total != 1 || live.Broken.BySeverity["warning"] != 1 || live.Total != len(live.Items) {
+		t.Fatalf("live totals changed: totals=%v broken=%+v total=%d items=%d", live.Totals, live.Broken, live.Total, len(live.Items))
+	}
+	if counting.reads.Load() == 0 || counting.itemsOnly.Load() != counting.reads.Load() {
+		t.Fatalf("pins read occurrence totals: reads=%d items-only=%d", counting.reads.Load(), counting.itemsOnly.Load())
+	}
+}
+
+// postgresShapedTimeline answers timeline reads the way the Postgres store
+// does for a row it keeps but the read cannot verify: the row is in the keyset
+// and in the counts, and only the service turns it into unavailable evidence.
+// The local stores already leave such a row out of both. The row sits newest
+// or oldest in the window, and pages continue by offset.
+type postgresShapedTimeline struct {
+	storage.Provider
+	storage.EvidenceStore
+	storage.KubernetesInventoryStore
+	unverified       storage.EvidenceRecord
+	oldest           bool
+	continuationDown bool
+}
+
+func (store postgresShapedTimeline) QueryEvidence(ctx context.Context, scope storage.EvidenceScope, query storage.EvidenceQuery) (storage.EvidencePage, error) {
+	if query.Type != "timeline" {
+		return store.EvidenceStore.QueryEvidence(ctx, scope, query)
+	}
+	offset := 0
+	if query.Cursor != "" {
+		if store.continuationDown {
+			return storage.EvidencePage{}, errors.New("continuation read refused by 10.0.0.7")
+		}
+		if _, err := fmt.Sscanf(query.Cursor, "offset-%d", &offset); err != nil {
+			return storage.EvidencePage{}, err
+		}
+	}
+	whole := query
+	whole.Cursor, whole.Limit = "", 500
+	page, err := store.EvidenceStore.QueryEvidence(ctx, scope, whole)
+	if err != nil {
+		return page, err
+	}
+	gaps := page.Gaps[:0]
+	for _, gap := range page.Gaps {
+		if gap.ID != store.unverified.ID {
+			gaps = append(gaps, gap)
+		}
+	}
+	page.Gaps = gaps
+	rows := append([]storage.EvidenceRecord{store.unverified}, page.Items...)
+	if store.oldest {
+		rows = append(append([]storage.EvidenceRecord{}, page.Items...), store.unverified)
+	}
+	page.Counts[store.unverified.Type]++
+	page.Total++
+	if query.Cursor != "" {
+		page.Counts, page.Total = map[string]int{}, 0
+	}
+	end := min(len(rows), offset+query.Limit)
+	page.Items, page.Next = rows[offset:end], ""
+	if end < len(rows) {
+		page.Next = fmt.Sprintf("offset-%d", end)
+	}
+	return page, nil
+}
+
+// The timeline count describes the rows the list can show. A saved row the
+// read cannot verify is shown only as unavailable evidence and never counted
+// as an event, on whichever page it falls; when the rest of the window cannot
+// be read to check, the count is reported unknown, never as a number the list
+// cannot reach.
+func TestTimelineCountNeverIncludesRowsTheListCannotShow(t *testing.T) {
+	for _, test := range []struct {
+		name             string
+		oldest           bool
+		continuationDown bool
+		limit            int
+		total            int
+		unknown          bool
+	}{
+		{name: "whole window on one page", limit: 100, total: 2},
+		{name: "hidden row first, rest verified", limit: 1, total: 2},
+		{name: "hidden row on a later page", oldest: true, limit: 1, total: 2},
+		{name: "later pages cannot be read", oldest: true, continuationDown: true, limit: 1, unknown: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			service, store, scope := reviewHistoryService(t)
+			at := time.Now().UTC().Add(-10 * time.Minute).Truncate(time.Microsecond)
+			shown := []storage.EvidenceRecord{syntheticChangeEvidence(scope.ClusterID, "Deployment", "shop", "shown-a", at), syntheticChangeEvidence(scope.ClusterID, "Deployment", "shop", "shown-b", at.Add(time.Second))}
+			if err := store.CommitEvidence(t.Context(), scope, storage.EvidenceBatch{ID: "capture:shown", At: at.Add(time.Minute), Epoch: "synthetic", Records: shown}); err != nil {
+				t.Fatal(err)
+			}
+			// Saved under another cluster's name: the read cannot verify it
+			// belongs to this cluster.
+			unverified := syntheticChangeEvidence("another-cluster", "Deployment", "shop", "unverified", at.Add(2*time.Second))
+			provider := service.usageProvider()
+			service.SetChangeStorage(postgresShapedTimeline{Provider: provider, EvidenceStore: provider.(storage.EvidenceStore), KubernetesInventoryStore: inventoryStoreOf(provider), unverified: unverified, oldest: test.oldest, continuationDown: test.continuationDown})
+			service.changes.evidenceEnabled = true
+			page, err := service.Timeline(t.Context(), TimelineQuery{Namespace: "shop", Since: at.Add(-time.Minute), Until: at.Add(2 * time.Minute), Limit: test.limit})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if test.unknown {
+				if !page.CountUnknown || page.Total != 0 || page.CrashCount != 0 || page.Counts["change"] != 0 {
+					t.Fatalf("a count over rows the read could not check was sent as a number: total=%d unknown=%t counts=%v", page.Total, page.CountUnknown, page.Counts)
+				}
+				return
+			}
+			if page.CountUnknown || page.Total != test.total || page.Counts["change"] != test.total {
+				t.Fatalf("count %d (changes %d, unknown %t), want the %d rows the list can show", page.Total, page.Counts["change"], page.CountUnknown, test.total)
+			}
+		})
+	}
+}
+
+// subjectCountingStore reads several roots' occurrences together, counting
+// those reads apart from single occurrence reads.
+type subjectCountingStore struct {
+	countingOccurrenceStore
+	together *atomic.Int32
+}
+
+func (store subjectCountingStore) QueryEvidenceSubjects(ctx context.Context, scope storage.EvidenceScope, query storage.EvidenceQuery, subjects []storage.EvidenceSubject) ([]storage.EvidencePage, error) {
+	store.together.Add(1)
+	return storage.QueryEvidenceSubjects(ctx, store.countingOccurrenceStore.EvidenceStore, scope, query, subjects)
+}
+
+// The live issue list pins the open occurrence of each broken root from one
+// history read for all its roots, and each root keeps its own occurrence.
+func TestLiveIssuesPinEveryRootFromOneRead(t *testing.T) {
+	service, store, scope := reviewHistoryService(t)
+	now := time.Now().UTC()
+	type broken struct {
+		root   ObjectRef
+		opened time.Time
+	}
+	roots := []broken{
+		{ObjectRef{Kind: "Deployment", Namespace: "shop", Name: "api", UID: "api-root"}, now.Add(-10 * time.Minute).Truncate(time.Second)},
+		{ObjectRef{Kind: "Deployment", Namespace: "store", Name: "web", UID: "web-root"}, now.Add(-20 * time.Minute).Truncate(time.Second)},
+	}
+	records := []kubeindex.Record{{Kind: "Namespace", Name: "kube-system", UID: "physical"}}
+	batch := storage.EvidenceBatch{ID: "capture:open", At: roots[0].opened, Epoch: "synthetic"}
+	for _, item := range roots {
+		raw, _ := json.Marshal(Issue{Root: item.root, Rule: "pod.crash_loop", Severity: "warning", Broken: true, BrokeAt: &item.opened})
+		batch.Issues = append(batch.Issues, storage.EvidenceIssue{AuthorizationKind: "Pod", Key: item.root.Name, Namespace: item.root.Namespace, Kind: item.root.Kind, UID: item.root.UID, Rule: "pod.crash_loop", LastSeen: roots[0].opened, Broken: true, Payload: raw})
+		records = append(records, kubeindex.Record{Kind: item.root.Kind, Namespace: item.root.Namespace, Name: item.root.Name, UID: item.root.UID},
+			kubeindex.Record{Kind: "Pod", Namespace: item.root.Namespace, Name: item.root.Name + "-0", UID: item.root.UID + "-pod", Phase: "Running", ReadyStatus: "False", CreatedAt: item.opened.Add(-time.Hour), ReadyTransitionAt: item.opened,
+				Owners: []kubeindex.OwnerRef{{Kind: item.root.Kind, UID: item.root.UID, Controller: true}}, Containers: []kubeindex.ContainerState{{Name: "app", WaitingReason: "CrashLoopBackOff", RestartCount: 2, TerminatedAt: now.Add(-time.Minute), TerminatedReason: "Error"}}})
+	}
+	if err := store.CommitEvidence(t.Context(), scope, batch); err != nil {
+		t.Fatal(err)
+	}
+	provider := service.usageProvider()
+	counting := subjectCountingStore{countingOccurrenceStore{Provider: provider, EvidenceStore: provider.(storage.EvidenceStore), KubernetesInventoryStore: inventoryStoreOf(provider), KubernetesBreakLogStore: storage.KubernetesBreakLogStoreOf(provider), BlobCAS: provider.(storage.BlobCAS), reads: &atomic.Int32{}, itemsOnly: &atomic.Int32{}}, &atomic.Int32{}}
+	service.SetChangeStorage(counting)
+	kinds := map[string]kubeindex.KindStatus{}
+	for kind := range indexedResourceIDs {
+		kinds[kind] = kubeindex.KindStatus{State: "ready", ObservedAt: now, CompletedAt: now}
+	}
+	live, err := service.Issues(pinInventory(t.Context(), inventoryGeneration{View: kubeindex.Snapshot{Kinds: kinds, Records: records}}), IssueOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinned := 0
+	for _, item := range roots {
+		for _, issue := range live.Items {
+			if issue.Root.UID != item.root.UID || issue.Rule != "pod.crash_loop" {
+				continue
+			}
+			if issue.OccurrenceID == "" || issue.BrokeAt == nil || !issue.BrokeAt.Equal(item.opened) {
+				t.Fatalf("%s pinned id=%q at=%v, want its own occurrence opened at %v", item.root.UID, issue.OccurrenceID, issue.BrokeAt, item.opened)
+			}
+			pinned++
+		}
+	}
+	if pinned != len(roots) {
+		t.Fatalf("pinned %d of %d broken roots: %+v", pinned, len(roots), live.Items)
+	}
+	if counting.together.Load() != 1 || counting.reads.Load() != 0 {
+		t.Fatalf("pins made %d reads together and %d single reads, want one read for every root", counting.together.Load(), counting.reads.Load())
+	}
+}
+
+// waitingOccurrenceStore holds every occurrence read until the read's own
+// context ends, as a read queued for a history connection does, and then
+// returns that context's error without the store having answered.
+type waitingOccurrenceStore struct {
+	storage.Provider
+	storage.EvidenceStore
+	storage.KubernetesInventoryStore
+	reads *atomic.Int32
+}
+
+func (store waitingOccurrenceStore) QueryEvidence(ctx context.Context, scope storage.EvidenceScope, query storage.EvidenceQuery) (storage.EvidencePage, error) {
+	if query.Type != "occurrence" {
+		return store.EvidenceStore.QueryEvidence(ctx, scope, query)
+	}
+	store.reads.Add(1)
+	<-ctx.Done()
+	return storage.EvidencePage{}, ctx.Err()
+}
+
+// When the occurrence lookup's own time runs out before the store answers,
+// the live issues are listed without their saved occurrences and nothing is
+// reported as a storage fault: no warning and no raised problem. A store that
+// reports its own fault still warns.
+func TestLiveIssuesLookupOutOfTimeIsNotAStoreFault(t *testing.T) {
+	previous := openOccurrenceLookupTimeout
+	openOccurrenceLookupTimeout = 50 * time.Millisecond // testlint:allow the lookup's own bound is the behaviour under test; the store waits for it
+	t.Cleanup(func() { openOccurrenceLookupTimeout = previous })
+	logs := captureLogLines(t, "info")
+	throttle := isolateProblems(t, 10*time.Minute, newFakeClock().Now)
+	service, store, _ := reviewHistoryService(t)
+	reviewHistoryCycle(t, service)
+	healthy := service.usageProvider()
+	reads := &atomic.Int32{}
+	service.SetChangeStorage(waitingOccurrenceStore{Provider: healthy, EvidenceStore: store, reads: reads})
+	ctx := liveBrokenPodsContext(t.Context(), "api-0", "api-1")
+	logs.reset()
+	page, err := service.Issues(ctx, IssueOptions{})
+	if err != nil {
+		t.Fatalf("a lookup out of time failed the live page: %v", err)
+	}
+	if reads.Load() == 0 {
+		t.Fatal("the lookup never reached the store")
+	}
+	broken := 0
+	for _, item := range page.Items {
+		if item.Broken {
+			broken++
+			if !item.Partial || item.OccurrenceID != "" || item.BrokeAt != nil {
+				t.Fatalf("an unpinned live item kept an occurrence selector: %+v", item)
+			}
+		}
+	}
+	if broken == 0 || !page.Sync.Partial {
+		t.Fatalf("want the live broken items listed without pins, got %+v", page)
+	}
+	if shown := visible(logs.all()); len(shown) != 0 || throttle.Len() != 0 {
+		t.Fatalf("a lookup out of time was reported as a store fault: lines=%q problems=%d", shown, throttle.Len())
+	}
+	service.SetChangeStorage(slowOccurrenceStore{Provider: healthy, EvidenceStore: store, cause: storage.ErrEvidenceNotReady, reads: &atomic.Int32{}})
+	if _, err = service.Issues(ctx, IssueOptions{}); err != nil {
+		t.Fatalf("a store fault failed the live page: %v", err)
+	}
+	warnings := visible(logs.all())
+	if len(warnings) != 1 || !strings.HasPrefix(warnings[0], "WARN ") || !strings.Contains(warnings[0], "storage unavailable") || throttle.Len() != 1 {
+		t.Fatalf("a store fault did not warn once: lines=%q problems=%d", warnings, throttle.Len())
 	}
 }

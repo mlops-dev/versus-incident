@@ -13,6 +13,7 @@ import (
 	"github.com/VersusControl/versus-incident/pkg/core"
 	"github.com/VersusControl/versus-incident/pkg/kubernetes"
 	"github.com/VersusControl/versus-incident/pkg/storage"
+	"github.com/VersusControl/versus-incident/pkg/utils"
 )
 
 // CreateIncidentFromKubernetesIssue uses the same detection episode and fan-out as AI findings.
@@ -40,12 +41,18 @@ func CreateIncidentFromKubernetesIssueContext(ctx context.Context, org string, a
 		AgentKind: "kubernetes", Source: "kubernetes:" + a.Cluster,
 		Service:    a.Namespace + "/" + a.WorkloadKind + "/" + a.Workload,
 		SignalKind: "kubernetes_issue", ConditionKey: conditionKey,
-	}, severity, kubernetesIssueParams(severity), org, 1, emission, storage.DefaultDetectionNotificationLease, ctx)
+	}, severity, kubernetesIssueParams(ctx, severity), org, 1, emission, storage.DefaultDetectionNotificationLease, ctx)
 	return kubernetes.Outcome{IncidentID: emission.IncidentID, NotificationOutcome: emission.NotificationOutcome}, err
 }
 
-func kubernetesIssueParams(severity string) map[string]string {
-	return map[string]string{"oncall_enable": fmt.Sprint(severity == "critical")}
+// kubernetesIssueParams keeps non-critical issues off on-call; a critical
+// issue pages wherever an on-call provider is set up, like a critical agent
+// finding (see severeDetectionOnCallParams).
+func kubernetesIssueParams(ctx context.Context, severity string) map[string]string {
+	if severity == "critical" {
+		return severeDetectionOnCallParams(ctx)
+	}
+	return map[string]string{"oncall_enable": "false"}
 }
 
 func kubernetesIssueContent(a kubernetes.IssueAlert, publicHost string) map[string]interface{} {
@@ -67,6 +74,7 @@ func kubernetesIssueContent(a kubernetes.IssueAlert, publicHost string) map[stri
 		"ServiceName": a.Namespace + "/" + a.Workload, "Service": a.Namespace + "/" + a.Workload,
 		"Source": "kubernetes:" + a.Cluster, "PatternID": "kubernetes:" + a.Rule, "Status": "firing",
 	}
+	utils.MarkInternalAlert(c)
 	if a.Changes == nil && !a.HistoryIncomplete {
 		// Coalesced observations omit optional enrichment so the stored incident
 		// retains the bounded history collected on its first admission.

@@ -42,6 +42,92 @@ var ErrConnectorNotConfigured = errors.New("kubernetes: connector not configured
 // caller sees names no identity, path, or endpoint.
 var ErrConnectorCredentialUnresolved = errors.New("kubernetes: connector credential cannot be resolved")
 
+// connectorSetupError is a connector configuration fault found while the
+// connector is built. Its text is a fixed sentence written in this package; it
+// never carries a credential, a token, a file path or file contents, so it is
+// safe to show to an operator together with the action that fixes it.
+type connectorSetupError struct {
+	text, action string
+}
+
+func (err *connectorSetupError) Error() string { return "kubernetes: " + err.text }
+
+// setupError returns a connector configuration fault with the action that
+// fixes it.
+func setupError(text, action string) error {
+	return &connectorSetupError{text: text, action: action}
+}
+
+// NewSetupError returns a connector configuration fault for a caller that
+// builds the connector. The text and action must be fixed sentences: they are
+// shown to operators as written.
+func NewSetupError(text, action string) error { return setupError(text, action) }
+
+// connectorBuildError reports a cluster whose connector could not be built at
+// start. It reads as an unavailable cluster to every caller that only tests for
+// one, and keeps the build fault so the answer can say what to change. The
+// fault itself is never unwrapped: a build failure is a state of this server,
+// not a bad request.
+type connectorBuildError struct {
+	cause error
+}
+
+func (err *connectorBuildError) Error() string { return "kubernetes: connector could not be built" }
+
+func (err *connectorBuildError) Is(target error) bool { return target == ErrClusterUnavailable }
+
+// connectorBuildFailure wraps a connector build fault, or returns nil.
+func connectorBuildFailure(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &connectorBuildError{cause: err}
+}
+
+// endpointRefusedError reports an API-server address the network policy
+// refused, and the setting that would allow it. The address is the one the
+// operator configured or the endpoint resolved to; nothing else is carried.
+type endpointRefusedError struct {
+	address net.IP
+	reason  string
+	setting string
+}
+
+func (err *endpointRefusedError) Error() string {
+	return "kubernetes: endpoint address " + err.address.String() + " refused (" + err.reason + ")"
+}
+
+func (err *endpointRefusedError) Unwrap() error { return ErrInvalidEndpoint }
+
+func (err *endpointRefusedError) detail() ErrorDetail {
+	address := err.address.String()
+	message := "Versus refused the Kubernetes API address " + address + " because it is " + err.reason + "."
+	action := "This address is never allowed. Configure an endpoint that resolves to a routable API-server address."
+	switch err.setting {
+	case "allow_loopback":
+		action = "Set connectors.kubernetes.allow_loopback: true to allow it, then restart Versus."
+	case "allow_private_networks":
+		action = "Set connectors.kubernetes.allow_private_networks: true, or add a CIDR that contains " + address + " to connectors.kubernetes.endpoint_cidrs, then restart Versus."
+	}
+	return ErrorDetail{Code: "connector_endpoint_refused", Message: message, Action: action, Retryable: false}
+}
+
+// HelmSecretAccessDocsURL is the docs section that explains why listing Helm
+// releases needs list access to Secrets.
+const HelmSecretAccessDocsURL = "https://docs.versusincident.com/#/agent/kubernetes/configuration?id=helm-releases-need-secret-access"
+
+// HelmAccessNeedsSecretList marks a Helm release answer that could not be read
+// because the connector identity may not list Secrets.
+const HelmAccessNeedsSecretList = "needs_secret_list"
+
+// helmSecretAccessMessage is the sentence shown in place of an empty release
+// list when Secrets cannot be listed.
+const helmSecretAccessMessage = "Helm releases need list access to Secrets. Versus reads only their labels, never their contents."
+
+// errHelmNeedsSecretList reports a Helm release read refused because the
+// identity cannot list Secrets, which is where Helm stores its releases.
+var errHelmNeedsSecretList = errors.Join(errors.New("kubernetes: helm releases need list access to secrets"), ErrForbidden)
+
 const (
 	// inventoryFreshness is how old the newest listing of a kind may be before
 	// a read that depends on it waits for the next cycle.
@@ -355,6 +441,29 @@ func (err *connectionError) Unwrap() error {
 	return err.cause
 }
 
+// kubernetesTimeout is a deadline that fired while this server waited on the
+// Kubernetes API server: inside a request's round trip, or in a backoff the
+// server asked for. Only this deadline is reported as a Kubernetes timeout; a
+// deadline that ran out anywhere else was spent inside Versus.
+type kubernetesTimeout struct{ cause error }
+
+func (err *kubernetesTimeout) Error() string { return err.cause.Error() }
+func (err *kubernetesTimeout) Unwrap() error { return err.cause }
+
+// markKubernetesTimeout marks err as a Kubernetes timeout when it is a
+// deadline; any other error is returned as it is.
+func markKubernetesTimeout(err error) error {
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) || isKubernetesTimeout(err) {
+		return err
+	}
+	return &kubernetesTimeout{cause: err}
+}
+
+func isKubernetesTimeout(err error) bool {
+	var timeout *kubernetesTimeout
+	return errors.As(err, &timeout)
+}
+
 // DiagnoseError classifies connector failures without exposing their raw cause.
 func DiagnoseError(err error) ErrorDetail {
 	var dnsError *net.DNSError
@@ -364,7 +473,29 @@ func DiagnoseError(err error) ErrorDetail {
 	var throttled *ErrThrottled
 	var notReady *inventoryNotReadyError
 	var denied *permissionDeniedError
+	var build *connectorBuildError
+	var refused *endpointRefusedError
+	var proofFailure *proofError
 	switch {
+	case errors.As(err, &proofFailure):
+		// Never named a rejected credential: the credential may be fine, and
+		// nothing was rebuilt.
+		if proofFailure.class == "clock_skew" {
+			return ErrorDetail{Code: proofFailure.Code(), Message: "Versus cannot yet prove that the renewed cluster credential belongs to the same identity, because the token's validity times disagree with this server's clock, so requests pause.", Action: "Check that this server's clock is synchronized (NTP); requests resume when the proof succeeds.", Retryable: true}
+		}
+		if proofFailure.class == "jwks_host_not_allowed" {
+			return ErrorDetail{Code: proofFailure.Code(), Message: "Versus cannot yet prove that the renewed cluster credential belongs to the same identity, because its proof keys are published on a host outside the allowed hosts for this cloud, so requests pause.", Action: "Check that the connector's cloud environment matches the cluster's tenant; requests resume when the proof succeeds.", Retryable: true}
+		}
+		if proofFailure.class == "review_denied" {
+			return ErrorDetail{Code: proofFailure.Code(), Message: "Versus cannot yet prove that the renewed cluster credential belongs to the same identity, because the cluster refuses its identity review, so requests pause.", Action: "Check that the cluster credential may create identity reviews (selfsubjectreviews); requests resume when the proof succeeds.", Retryable: true}
+		}
+		return ErrorDetail{Code: proofFailure.Code(), Message: "Versus cannot yet prove that the renewed cluster credential belongs to the same identity, so requests pause.", Action: "Check that Versus can reach the identity proof host; requests resume when the proof succeeds.", Retryable: true}
+	case errors.As(err, &build):
+		return connectorBuildDetail(build.cause)
+	case errors.As(err, &refused):
+		return refused.detail()
+	case errors.Is(err, errHelmNeedsSecretList):
+		return ErrorDetail{Code: "helm_needs_secret_list", Message: helmSecretAccessMessage, Action: "Grant the connector identity list on secrets to show Helm releases. See " + HelmSecretAccessDocsURL, Retryable: false}
 	case errors.Is(err, errHistoryNotEstablished):
 		return ErrorDetail{Code: "history_not_established", Message: "Saved history authority has not been established yet.", Action: "Wait for the first authorized collection and retry.", Retryable: true}
 	case errors.Is(err, errHistoryMismatch):
@@ -377,6 +508,8 @@ func DiagnoseError(err error) ErrorDetail {
 		return ErrorDetail{Code: "history_store_timeout", Message: "The history database read timed out.", Action: "Retry the saved history read.", Retryable: true}
 	case errors.Is(err, errHistoryUnavailable):
 		return ErrorDetail{Code: "history_store_unavailable", Message: "The history database is temporarily unavailable.", Action: "Restore the history store and retry.", Retryable: true}
+	case errors.Is(err, errConnectorReconnecting):
+		return ErrorDetail{Code: "connector_reconnecting", Message: "Versus is reconnecting to the Kubernetes cluster.", Action: "Retry shortly; Versus reconnects on its own. If this lasts, check the server log for the cause.", Retryable: true}
 	// The two connector states are answered before any credential or network
 	// class, because a configured connector whose credential is gone still
 	// unwraps to a credential fault and must not be named as one: a surface has
@@ -418,6 +551,10 @@ func DiagnoseError(err error) ErrorDetail {
 		return ErrorDetail{Code: "request_too_large", Message: "The log stream request is larger than this endpoint accepts.", Action: "Resume from a line timestamp instead of carrying the whole resume state in the request.", Retryable: false}
 	case errors.Is(err, ErrInvalidEndpoint):
 		return ErrorDetail{Code: "connector_configuration_invalid", Message: "The Kubernetes endpoint or network policy is invalid.", Action: "Check connectors.kubernetes.endpoint, endpoint_cidrs, and allow_private_networks, then restart Versus.", Retryable: false}
+	case errors.Is(err, ErrTokenEndpointUnavailable):
+		// Same code, so every surface still treats the cluster as unreadable;
+		// only the remedy differs, because the credential may be fine.
+		return ErrorDetail{Code: "credential_unavailable", Message: "The cloud token endpoint did not answer, so Kubernetes credentials are unavailable for now.", Action: "Check that Versus can reach the cloud token endpoint (DNS, egress, proxy); Versus keeps retrying and connects when it answers.", Retryable: true}
 	case errors.Is(err, ErrCredentialUnavailable):
 		return ErrorDetail{Code: "credential_unavailable", Message: "Kubernetes credentials are unavailable.", Action: "Configure a credential source for connectors.kubernetes.auth.mode and restart Versus. For EKS, provide IRSA, Pod Identity, environment credentials, or a static selected profile.", Retryable: false}
 	case errors.Is(err, ErrUnauthorized):
@@ -426,8 +563,17 @@ func DiagnoseError(err error) ErrorDetail {
 		return ErrorDetail{Code: "cluster_permission_denied", Message: "Kubernetes denied access to this resource.", Action: "Grant the connector identity the required read-only Kubernetes RBAC permissions.", Retryable: false}
 	case errors.Is(err, ErrNotFound):
 		return ErrorDetail{Code: "resource_unavailable", Message: "The Kubernetes resource or optional API is unavailable.", Action: "Verify the resource ID, namespace, API group, and whether the optional API is installed.", Retryable: false}
-	case errors.Is(err, context.DeadlineExceeded):
+	// A deadline is named for what the request was waiting on when it fired:
+	// the history store, the Kubernetes API server, or neither. Only a
+	// deadline that fired inside a Kubernetes round trip blames the cluster.
+	case isStoreFailure(err):
+		var stored *storeFailure
+		errors.As(err, &stored)
+		return DiagnoseError(historyStoreError(stored.cause))
+	case isKubernetesTimeout(err):
 		return ErrorDetail{Code: "request_timeout", Message: "The Kubernetes read timed out.", Action: "Check API-server reachability and increase connectors.kubernetes.timeout only after resolving network or control-plane latency.", Retryable: true}
+	case errors.Is(err, context.DeadlineExceeded):
+		return ErrorDetail{Code: "server_timeout", Message: "Versus did not finish this read in time.", Action: "Retry shortly. If it keeps happening, check the Versus server log for the component that is slow.", Retryable: true}
 	case errors.Is(err, ErrOperationBudget):
 		return ErrorDetail{Code: "operation_budget_exhausted", Message: "The Kubernetes read reached its safety budget.", Action: "Narrow the namespace, resource category, search query, or requested result limits.", Retryable: true}
 	case errors.Is(err, ErrGraphIncomplete):
@@ -449,4 +595,34 @@ func DiagnoseError(err error) ErrorDetail {
 		}
 		return ErrorDetail{Code: "read_failed", Message: "The Kubernetes read failed.", Action: "Check the connector configuration and Versus server log for the safe Kubernetes error code.", Retryable: true}
 	}
+}
+
+// connectorBuildDetail explains why a connector could not be built. A fault
+// this package wrote for an operator is shown as written; any other fault is
+// named only by its class, because its text may come from outside this package.
+func connectorBuildDetail(cause error) ErrorDetail {
+	var setup *connectorSetupError
+	var refused *endpointRefusedError
+	switch {
+	case errors.As(cause, &setup):
+		return ErrorDetail{Code: "connector_configuration_invalid", Message: sentence(setup.text), Action: setup.action, Retryable: false}
+	case errors.As(cause, &refused):
+		return refused.detail()
+	case errors.Is(cause, ErrInvalidEndpoint), errors.Is(cause, ErrCredentialUnavailable):
+		return DiagnoseError(cause)
+	}
+	return ErrorDetail{Code: "connector_configuration_invalid", Message: "The Kubernetes connector could not be started from its configuration.", Action: "Check the connectors.kubernetes settings and restart Versus. The server log names the setting at start.", Retryable: false}
+}
+
+// sentence capitalizes a fixed fault text and ends it with a period.
+func sentence(text string) string {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return text
+	}
+	text = strings.ToUpper(text[:1]) + text[1:]
+	if !strings.HasSuffix(text, ".") {
+		text += "."
+	}
+	return text
 }

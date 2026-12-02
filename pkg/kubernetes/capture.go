@@ -4,25 +4,29 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"log"
+	"log/slog"
 	"sync"
 	"time"
 
 	kubebreaks "github.com/VersusControl/versus-incident/pkg/kubernetes/breaks"
 	kubechanges "github.com/VersusControl/versus-incident/pkg/kubernetes/changes"
 	kubeindex "github.com/VersusControl/versus-incident/pkg/kubernetes/index"
+	"github.com/VersusControl/versus-incident/pkg/logging"
 	"github.com/VersusControl/versus-incident/pkg/storage"
 	"github.com/google/uuid"
 )
 
 type CaptureStatus struct {
-	EvidenceMode  string                       `json:"evidence_mode,omitempty"`
-	EvidenceError string                       `json:"evidence_error,omitempty"`
-	Mode          string                       `json:"mode"`
-	Reason        string                       `json:"reason,omitempty"`
-	LastCycleAt   *time.Time                   `json:"last_cycle_at,omitempty"`
-	Behind        bool                         `json:"behind"`
-	Verification  *projectedVerificationStatus `json:"verification,omitempty"`
+	EvidenceMode  string     `json:"evidence_mode,omitempty"`
+	EvidenceError string     `json:"evidence_error,omitempty"`
+	Mode          string     `json:"mode"`
+	Reason        string     `json:"reason,omitempty"`
+	LastCycleAt   *time.Time `json:"last_cycle_at,omitempty"`
+	Behind        bool       `json:"behind"`
+	// ProofSince is when requests started failing because a renewed
+	// credential could not be proved; set only with a proof reason.
+	ProofSince   *time.Time                   `json:"proof_since,omitempty"`
+	Verification *projectedVerificationStatus `json:"verification,omitempty"`
 	// HistorySave is present only on pages served from saved history, and only
 	// while the published capture has not reached it: the cluster was read, so
 	// live pages stay current, but saved history ends at the last checkpoint.
@@ -77,42 +81,68 @@ func historySaveRejectionKey(scope Scope) string {
 	return "kubernetes/history-save/" + logIdentity(scope.OrgID+"\x00"+scope.ClusterID+"\x00"+scope.CredentialID)
 }
 
+// historySaveNoteReadTimeout bounds the read of the stored refusal note a
+// history page makes; the page's own history read has a bound of the same
+// size.
+var historySaveNoteReadTimeout = persistedHistoryReadTimeout
+
 type historySaveRejection struct {
 	Batch string `json:"batch"`
+	// Expected is the saved checkpoint the refused capture was to follow.
+	// Older notes carry none.
+	Expected string `json:"expected,omitempty"`
 }
 
 // recordHistorySaveRejection stores which published capture the history store
-// refused. A store outage usually fails this write as well; readers then fall
-// back to reporting a delay, which is the honest answer for an outage.
-func (service *Service) recordHistorySaveRejection(batchID string) {
+// refused, and the saved checkpoint it was to follow. A store outage usually
+// fails this write as well; readers then fall back to reporting a delay,
+// which is the honest answer for an outage.
+func (service *Service) recordHistorySaveRejection(batchID, expected string) {
 	service.changes.mu.Lock()
 	provider := service.changes.provider
 	service.changes.mu.Unlock()
 	if provider == nil {
 		return
 	}
-	payload, err := json.Marshal(historySaveRejection{Batch: batchID})
+	payload, err := json.Marshal(historySaveRejection{Batch: batchID, Expected: expected})
 	if err == nil {
 		err = provider.WriteBlob(historySaveRejectionKey(service.scope), payload)
 	}
 	if err != nil {
-		log.Printf("kubernetes: history save rejection note deferred")
+		logging.Debugf("kubernetes: history save rejection note deferred")
 	}
 }
 
-func (service *Service) historySaveWasRejected(batchID string) bool {
+// historySaveWasRejected reports whether the store refused the published
+// capture pending, or refused a capture that was to follow the checkpoint
+// still saved. The note names only the latest refusal, and a replica's
+// published capture can lag the owner's: while the saved checkpoint is the one
+// the refused capture expected, history is stuck behind it, and every replica
+// with an unsaved capture reports it alike. No clock of another replica is
+// compared; once the checkpoint moves on, the note no longer applies to other
+// captures.
+func (service *Service) historySaveWasRejected(ctx context.Context, pending storage.EvidenceBatch, checkpointID string) bool {
 	service.changes.mu.Lock()
 	provider := service.changes.provider
 	service.changes.mu.Unlock()
 	if provider == nil {
 		return false
 	}
-	raw, err := provider.ReadBlob(historySaveRejectionKey(service.scope))
+	// A history page asks this on every read, under the page's own request.
+	// The note is read within a short bound too: a store that cannot answer
+	// in time, such as one whose connections all wait on another table,
+	// reads as no refusal, so the page reports a delay and keeps answering.
+	ctx, cancel := context.WithTimeout(ctx, historySaveNoteReadTimeout)
+	defer cancel()
+	raw, err := storage.ReadBlobContext(ctx, provider, historySaveRejectionKey(service.scope))
 	if err != nil || len(raw) == 0 {
 		return false
 	}
 	var note historySaveRejection
-	return json.Unmarshal(raw, &note) == nil && note.Batch == batchID
+	if json.Unmarshal(raw, &note) != nil {
+		return false
+	}
+	return note.Batch == pending.ID || note.Expected != "" && note.Expected == checkpointID
 }
 
 type captureLoop struct {
@@ -131,6 +161,55 @@ type captureLoop struct {
 	gapFrom       map[string]time.Time
 	leaseTTL      time.Duration
 	renewInterval time.Duration
+	// retries counts, per kind, the capture passes in a row that found the
+	// kind's inventory not moved: still warming, never listed, or not listed
+	// again since its last capture. Such a kind is asked again after a delay
+	// that doubles up to its cadence, instead of on every pass.
+	retries map[string]int
+	// heldAt is the published inventory revision a retrying kind last saw. A
+	// capture pass reads only published inventory, so nothing can move for
+	// the kind until a new publication; one cuts its delay short.
+	heldAt map[string]string
+	// now reads the loop's clock; nil reads the real clock. Tests set it to
+	// run many capture passes without waiting for them.
+	now func() time.Time
+}
+
+// captureRetryBase is the first delay before a kind whose inventory did not
+// move is captured again.
+const captureRetryBase = time.Second
+
+// retryLocked schedules the next capture of a kind whose inventory did not
+// move, doubling the delay on each pass in a row up to the kind's cadence.
+// The caller holds loop.mu.
+func (loop *captureLoop) retryLocked(kind string, now time.Time, cadence time.Duration) {
+	if loop.retries == nil {
+		loop.retries = map[string]int{}
+	}
+	delay := min(captureRetryBase, cadence)
+	for range loop.retries[kind] {
+		if delay >= cadence {
+			break
+		}
+		delay *= 2
+	}
+	loop.retries[kind]++
+	loop.next[kind] = now.Add(min(delay, cadence))
+}
+
+// settledLocked ends the retry delay of a kind whose inventory moved, or
+// whose state is a settled one with its own cadence. The caller holds
+// loop.mu.
+func (loop *captureLoop) settledLocked(kind string) {
+	delete(loop.retries, kind)
+	delete(loop.heldAt, kind)
+}
+
+func (loop *captureLoop) clock() time.Time {
+	if loop == nil || loop.now == nil {
+		return time.Now().UTC()
+	}
+	return loop.now().UTC()
 }
 
 var captureCadences = map[string]time.Duration{
@@ -166,11 +245,19 @@ func (service *Service) CaptureStatus() CaptureStatus {
 		return service.withEvidenceStatus(service.effectiveCaptureStatus())
 	}
 	loop.mu.Lock()
-	defer loop.mu.Unlock()
 	status := loop.status
+	loop.mu.Unlock()
 	if status.LastCycleAt != nil {
 		at := *status.LastCycleAt
 		status.LastCycleAt = &at
+	}
+	// A proof outage pauses requests while the loop runs; the status names
+	// it, and since when, unless the loop already has a reason of its own.
+	if reason, since := service.proofStatus(); reason != "" && status.Reason == "" {
+		status.Reason, status.ProofSince = reason, nil
+		if !since.IsZero() {
+			status.ProofSince = &since
+		}
 	}
 	return service.withEvidenceStatus(status)
 }
@@ -214,7 +301,7 @@ func (service *Service) StartCapture(parent context.Context) {
 			close(loop.done)
 		}
 		if effective.Reason != "" {
-			log.Printf("kubernetes: capture using demand mode: %s", effective.Reason)
+			service.logDemandCapture(effective.Reason)
 		}
 		return
 	}
@@ -227,16 +314,19 @@ func (service *Service) effectiveCaptureStatus() CaptureStatus {
 	}
 	rotating := false
 	if service.client != nil {
-		switch service.client.credentials.(type) {
-		case *expiringBearerSource, *tokenFileSource:
-			rotating = true
+		if source, ok := service.client.credentials.(interface{ rotating() bool }); ok {
+			rotating = source.rotating()
 		}
 	}
 	service.identity.mu.Lock()
 	known := service.identity.known
 	service.identity.mu.Unlock()
+	proofReason, proofSince := service.proofStatus()
 	if rotating && !known {
 		status := CaptureStatus{Mode: "demand", Reason: "stable_principal_unverified"}
+		if proofReason != "" {
+			status.Reason = proofReason
+		}
 		if source, ok := service.client.credentials.(*tokenFileSource); ok && source.verifier != nil {
 			verification := source.verifier.verificationStatus()
 			status.Verification = &verification
@@ -249,7 +339,29 @@ func (service *Service) effectiveCaptureStatus() CaptureStatus {
 	if !atomicStorage {
 		return CaptureStatus{Mode: "demand", Reason: "atomic_storage_unavailable"}
 	}
-	return CaptureStatus{Mode: "continuous", Behind: true}
+	status := CaptureStatus{Mode: "continuous", Behind: true}
+	if proofReason != "" {
+		// A proof outage pauses requests without changing the mode; the
+		// status names the proof as the cause, and since when.
+		status.Reason = proofReason
+		if !proofSince.IsZero() {
+			since := proofSince
+			status.ProofSince = &since
+		}
+	}
+	return status
+}
+
+// logDemandCapture says why a cluster saves history only on demand. Storage
+// without atomic writes is a setting to fix and warns; a rotating credential
+// whose identity is not verified yet is the normal start of such a credential,
+// so it stays at debug.
+func (service *Service) logDemandCapture(reason string) {
+	if reason != "atomic_storage_unavailable" {
+		logging.Debugf("kubernetes: capture using demand mode: %s", reason)
+		return
+	}
+	problems().Fail(slog.LevelWarn, problemKey(service.scope.OrgID, service.scope.ClusterID, "capture_mode"), reason, "kubernetes: cluster %q saves history only on demand reason=%s (storage without atomic writes); set STORAGE_TYPE to postgres or file to save history continuously", service.scope.ClusterID, reason)
 }
 
 func (service *Service) StopCapture() {
@@ -333,7 +445,7 @@ func (registry *ServiceRegistry) StartCapture(ctx context.Context) {
 		services = append(services, entry.Service)
 		r := entry.Service.recovery
 		if r == nil {
-			r = &clusterRecovery{}
+			r = &clusterRecovery{cluster: entry.Info.ID}
 			entry.Service.recovery = r
 			registry.recoveries[entry.Info.ID] = r
 		}
@@ -341,10 +453,13 @@ func (registry *ServiceRegistry) StartCapture(ctx context.Context) {
 		r.cancel, r.done = cancel, make(chan struct{})
 		go registry.superviseCluster(child, entry.Info.ID, r)
 	}
+	sweep, stopSweep := context.WithCancel(ctx)
+	registry.stopSweep = stopSweep
 	registry.mu.Unlock()
 	for _, service := range services {
 		service.StartCapture(ctx)
 	}
+	go registry.sweepRemovedClusters(sweep, removedClusterSweepEvery)
 }
 
 func (registry *ServiceRegistry) Close() {
@@ -359,6 +474,28 @@ func (registry *ServiceRegistry) CloseContext(ctx context.Context) error {
 	if registry.closeDone == nil {
 		registry.closed = true
 		registry.closeDone = make(chan struct{})
+		// Stop the background resolves and token refreshes, and record no
+		// failure from anything still finishing.
+		if registry.stopLifetime != nil {
+			registry.stopLifetime()
+		}
+		if registry.stopSweep != nil {
+			registry.stopSweep()
+		}
+		for _, r := range registry.recoveries {
+			r.close()
+		}
+		for _, entry := range registry.entries {
+			if entry.Service == nil {
+				continue
+			}
+			entry.Service.recovery.close()
+			if entry.Service.client != nil {
+				if source, ok := entry.Service.client.credentials.(interface{ closeSource() }); ok {
+					source.closeSource()
+				}
+			}
+		}
 		recoveryDone := []chan struct{}{}
 		for _, r := range registry.recoveries {
 			if r.cancel != nil {
@@ -434,8 +571,12 @@ func (service *Service) capture(loop *captureLoop) {
 	defer close(loop.done)
 	store := service.changeStore()
 	defer func() {
-		if err := store.ReleaseLease(loop.owner); err != nil {
-			log.Printf("kubernetes: capture lease release unavailable")
+		// The loop has ended, so the release runs past its context. It is
+		// not fenced: a stopped service admits no commit, and the release
+		// only clears a lease this owner holds, so it never touches another
+		// holder's.
+		if err := store.ReleaseLeaseContext(context.WithoutCancel(loop.ctx), loop.owner); err != nil {
+			logging.Debugf("kubernetes: capture lease release unavailable")
 		}
 	}()
 	ticker := time.NewTicker(time.Second)
@@ -449,20 +590,21 @@ func (service *Service) capture(loop *captureLoop) {
 	}
 	for loop.ctx.Err() == nil {
 		var leaseExpires time.Time
-		if err := service.commitCredential(loop.ctx, func() error {
+		if err := service.commitCredential(loop.ctx, func(ctx context.Context) error {
 			now := time.Now().UTC()
 			leaseExpires = now.Add(leaseTTL)
-			return store.ClaimLease(loop.owner, now, leaseTTL)
+			return store.ClaimLeaseContext(ctx, loop.owner, now, leaseTTL)
 		}); err == nil {
 			service.captureOwned(loop, store, leaseTTL, renewInterval, leaseExpires, ticker.C)
-			if err := store.ReleaseLease(loop.owner); err != nil {
-				log.Printf("kubernetes: capture lease release unavailable")
+			if err := service.releaseCaptureLease(loop.ctx, store, loop.owner); err != nil {
+				logging.Debugf("kubernetes: capture lease release unavailable")
 			}
 			loop.mu.Lock()
 			loop.owner = uuid.NewString()
 			loop.next = map[string]time.Time{}
 			loop.success = map[string]time.Time{}
 			loop.completed = map[string]time.Time{}
+			loop.retries, loop.heldAt = nil, nil
 			loop.mu.Unlock()
 		}
 		select {
@@ -471,6 +613,19 @@ func (service *Service) capture(loop *captureLoop) {
 		case <-ticker.C:
 		}
 	}
+}
+
+// releaseCaptureLease releases this loop's capture lease under the credential
+// epoch fence while the loop runs. A release refused or cancelled because the
+// epoch was retired leaves the lease to expire, the safe side. The release
+// only ever clears a lease this owner holds, never another holder's.
+func (service *Service) releaseCaptureLease(ctx context.Context, store *kubechanges.Store, owner string) error {
+	if ctx.Err() != nil {
+		// The loop is shutting down, not retired: release now so a successor
+		// need not wait out the lease. It still clears only this owner's.
+		return store.ReleaseLeaseContext(context.WithoutCancel(ctx), owner)
+	}
+	return service.commitCredential(ctx, func(ctx context.Context) error { return store.ReleaseLeaseContext(ctx, owner) })
 }
 
 func (service *Service) captureOwned(loop *captureLoop, store *kubechanges.Store, leaseTTL, renewInterval time.Duration, leaseExpires time.Time, ticks <-chan time.Time) {
@@ -503,11 +658,11 @@ func (service *Service) captureOwned(loop *captureLoop, store *kubechanges.Store
 				return
 			case <-renew.C:
 				attemptedRenewal := false
-				if err := service.commitCredential(ownedContext, func() error {
+				if err := service.commitCredential(ownedContext, func(ctx context.Context) error {
 					attemptedRenewal = true
 					now := time.Now().UTC()
 					leaseExpires = now.Add(leaseTTL)
-					return store.RenewLease(loop.owner, now, leaseTTL)
+					return store.RenewLeaseContext(ctx, loop.owner, now, leaseTTL)
 				}); err != nil {
 					loop.mu.Lock()
 					loop.status.Behind = true
@@ -537,31 +692,72 @@ func (service *Service) captureOwned(loop *captureLoop, store *kubechanges.Store
 		loop.mu.Unlock()
 	}()
 	for {
-		now := time.Now().UTC()
-		loop.mu.Lock()
-		due := []string{}
-		if !now.Before(loop.backoff) {
-			for kind := range captureCadences {
-				if !now.Before(loop.next[kind]) {
-					due = append(due, kind)
-				}
-			}
-		}
-		loop.mu.Unlock()
-		if len(due) > 0 {
+		service.captureTick(loop, func(due []string) {
 			_, _, err := service.IndexSnapshot(context.WithValue(ownedContext, cachedCaptureContextKey{}, true), due...)
 			if err != nil && !errors.Is(err, context.Canceled) {
 				loop.mu.Lock()
 				loop.status.Behind = true
 				loop.mu.Unlock()
 			}
-		}
+		})
 		select {
 		case <-ownedContext.Done():
 			return
 		case <-ticks:
 		}
 	}
+}
+
+// captureTick runs one pass of the capture loop: it captures the kinds that
+// are due, if any, and reports whether it ran a capture cycle. A kind waiting
+// out a retry delay is due early once the inventory publishes again.
+func (service *Service) captureTick(loop *captureLoop, capture func(due []string)) bool {
+	revision := service.publishedInventoryRevision()
+	now := loop.clock()
+	loop.mu.Lock()
+	due := []string{}
+	if !now.Before(loop.backoff) {
+		for kind := range captureCadences {
+			held, waiting := loop.heldAt[kind]
+			if !now.Before(loop.next[kind]) || waiting && held != revision {
+				due = append(due, kind)
+			}
+		}
+	}
+	loop.mu.Unlock()
+	if len(due) == 0 {
+		return false
+	}
+	capture(due)
+	// Stamp the kinds still retrying with the revision read before the pass:
+	// a publication made during the pass then still counts as new.
+	loop.mu.Lock()
+	for _, kind := range due {
+		if loop.retries[kind] == 0 {
+			delete(loop.heldAt, kind)
+			continue
+		}
+		if loop.heldAt == nil {
+			loop.heldAt = map[string]string{}
+		}
+		loop.heldAt[kind] = revision
+	}
+	loop.mu.Unlock()
+	return true
+}
+
+// publishedInventoryRevision is the revision of the inventory generation this
+// scope serves, or "" before the first one.
+func (service *Service) publishedInventoryRevision() string {
+	service.changes.mu.Lock()
+	cache := service.changes.inventories[service.indexScope()]
+	service.changes.mu.Unlock()
+	if cache == nil {
+		return ""
+	}
+	cache.mu.RLock()
+	defer cache.mu.RUnlock()
+	return cache.generation.Revision
 }
 
 func (service *Service) captureState() *captureLoop {
@@ -575,8 +771,14 @@ func (service *Service) captureCycle(store *kubechanges.Store, deltas <-chan kub
 }
 
 func (service *Service) captureCycleWithCrashes(store *kubechanges.Store, deltas <-chan kubeindex.Delta, snapshot kubeindex.Snapshot, kinds []string, started time.Time, crashes *crashCaptureBatch, expectedOwner ...string) error {
-	now := time.Now().UTC()
+	return service.captureCycleWithCrashesContext(context.Background(), store, deltas, snapshot, kinds, started, crashes, expectedOwner...)
+}
+
+// captureCycleWithCrashesContext is captureCycleWithCrashes with its store
+// writes stopping when ctx ends, as a commit's do when its epoch is retired.
+func (service *Service) captureCycleWithCrashesContext(ctx context.Context, store *kubechanges.Store, deltas <-chan kubeindex.Delta, snapshot kubeindex.Snapshot, kinds []string, started time.Time, crashes *crashCaptureBatch, expectedOwner ...string) error {
 	loop := service.captureState()
+	now := loop.clock()
 	continuous := loop != nil && loop.status.Mode == "continuous"
 	if continuous {
 		loop.mu.Lock()
@@ -619,7 +821,7 @@ func (service *Service) captureCycleWithCrashes(store *kubechanges.Store, deltas
 			}
 			loop.mu.Unlock()
 		}
-		if err := service.commitLegacyCapture(store, collected, gaps, nil, owner, now, events, crashGaps, podRead); err != nil {
+		if err := service.commitLegacyCapture(ctx, store, collected, gaps, nil, owner, now, events, crashGaps, podRead); err != nil {
 			return err
 		}
 		service.rememberBreaks(broken, "", now, partial, deferredRoots...)
@@ -660,9 +862,11 @@ func (service *Service) captureCycleWithCrashes(store *kubechanges.Store, deltas
 			if !(kind == "Secret" && state.Error == "forbidden" || kind == "ControllerRevision" && (state.Error == "forbidden" || state.Error == "not_found")) {
 				behind = true
 			}
-			loop.next[kind] = now.Add(service.collectionCadence(cadence))
 			if state.Error == "syncing" || state.State == "" || state.State == "warming" {
-				loop.next[kind] = now.Add(250 * time.Millisecond)
+				loop.retryLocked(kind, now, service.collectionCadence(cadence))
+			} else {
+				loop.next[kind] = now.Add(service.collectionCadence(cadence))
+				loop.settledLocked(kind)
 			}
 			continue
 		}
@@ -676,10 +880,16 @@ func (service *Service) captureCycleWithCrashes(store *kubechanges.Store, deltas
 			if previous.IsZero() || checkpoint.After(previous) {
 				success[kind] = checkpoint
 				loop.next[kind] = now.Add(service.collectionCadence(cadence))
+				loop.settledLocked(kind)
+			} else {
+				// Not listed again since its last capture: nothing new to
+				// save until the inventory lists it again.
+				loop.retryLocked(kind, now, service.collectionCadence(cadence))
 			}
 			continue
 		}
 		loop.next[kind] = now.Add(service.collectionCadence(cadence))
+		loop.settledLocked(kind)
 		if previous.IsZero() {
 			coverage[kind] = kubechanges.Gap{From: observed, To: observed}
 			if old := loop.gapFrom[kind]; !old.IsZero() {
@@ -694,12 +904,12 @@ func (service *Service) captureCycleWithCrashes(store *kubechanges.Store, deltas
 		}
 		success[kind] = observed
 	}
-	if err := service.commitLegacyCapture(store, collected, gaps, coverage, loop.owner, now, events, crashGaps, podRead); err != nil {
+	if err := service.commitLegacyCapture(ctx, store, collected, gaps, coverage, loop.owner, now, events, crashGaps, podRead); err != nil {
 		loop.status.Behind = true
 		return err
 	}
 	service.rememberBreaks(broken, "", now, partial, deferredRoots...)
-	service.evaluateIssueAlertsWithDeferred(broken, deferredRoots, loop.owner, now, partial)
+	service.evaluateIssueAlertsWithDeferred(broken, deferredRoots, loop.owner, now, alertBaselinePartial(snapshot), alertKindsSettled(snapshot), alertListedKinds(snapshot))
 	service.enqueueBreakLogs(snapshot, loop.owner, loop.ownedContext)
 	for kind, at := range success {
 		loop.success[kind] = at
@@ -746,11 +956,11 @@ func drainIndexChanges(cluster string, deltas <-chan kubeindex.Delta, started, n
 	return result, gaps
 }
 
-func (service *Service) commitLegacyCapture(store *kubechanges.Store, collected []Change, gaps []kubechanges.Gap, coverage map[string]kubechanges.Gap, owner string, now time.Time, events []kubechanges.CrashEvent, crashGaps []kubechanges.Gap, podRead bool) error {
+func (service *Service) commitLegacyCapture(ctx context.Context, store *kubechanges.Store, collected []Change, gaps []kubechanges.Gap, coverage map[string]kubechanges.Gap, owner string, now time.Time, events []kubechanges.CrashEvent, crashGaps []kubechanges.Gap, podRead bool) error {
 	if service.evidenceStore() != nil {
 		return nil
 	}
-	return store.CommitCapture(collected, gaps, coverage, owner, now, events, crashGaps, podRead)
+	return store.CommitCaptureContext(ctx, collected, gaps, coverage, owner, now, events, crashGaps, podRead)
 }
 
 func (service *Service) withEvidenceStatus(status CaptureStatus) CaptureStatus {
@@ -775,11 +985,19 @@ func (service *Service) withEvidenceStatus(status CaptureStatus) CaptureStatus {
 }
 
 // historyCapture is the capture status for a page served from saved history.
-// Whether history is behind is decided from stored state only: the published
-// generation names the capture waiting to be saved, and the checkpoint the page
-// was read against names the last one saved. Every replica reads the same two,
-// so the owner and the others give the same answer.
+// Whether history is behind is decided from shared state only: the published
+// generation names the cluster's latest listing and the capture waiting to be
+// saved, and the checkpoint the page was read against names the last one
+// saved. Every replica reads the same two, so the lease holder and the others
+// give the same answer, and a save by any holder clears it on all of them. A
+// replica that cannot read the checkpoint fails the page itself.
 func (service *Service) historyCapture(checkpoint storage.EvidenceCheckpoint) *CaptureStatus {
+	return service.historyCaptureContext(context.Background(), checkpoint)
+}
+
+// historyCaptureContext is historyCapture for a page's request: the stored
+// refusal note it may read is read under ctx.
+func (service *Service) historyCaptureContext(ctx context.Context, checkpoint storage.EvidenceCheckpoint) *CaptureStatus {
 	status := service.CaptureStatus()
 	service.changes.mu.Lock()
 	cache := service.changes.inventories[service.indexScope()]
@@ -793,6 +1011,7 @@ func (service *Service) historyCapture(checkpoint storage.EvidenceCheckpoint) *C
 		pending = storage.EvidenceBatch{ID: batch.ID, At: batch.At, Generation: batch.Generation}
 	}
 	failure := cache.generation.EvidenceFailure
+	listedAt := captureMoment(cache.generation.View)
 	cache.mu.RUnlock()
 	// The capture could not be prepared for saving at all, whatever the reason,
 	// so the published capture carries no save and history stops at the
@@ -807,13 +1026,47 @@ func (service *Service) historyCapture(checkpoint storage.EvidenceCheckpoint) *C
 	if grace <= 0 {
 		grace = defaultHistorySaveGrace
 	}
-	// A capture fenced by an explicit journal deletion is never saved, and one
-	// no newer than the checkpoint has nothing left to add.
-	if pending.ID == "" || pending.ID == checkpoint.ID || pending.Generation != checkpoint.Generation ||
-		!pending.At.After(checkpoint.At) || time.Since(pending.At) < grace {
+	// A capture fenced by an explicit journal deletion is never saved, and is
+	// not measured against the checkpoint it no longer follows; a capture the
+	// checkpoint names is already saved.
+	if pending.ID != "" && pending.Generation != checkpoint.Generation || pending.ID != "" && pending.ID == checkpoint.ID {
+		return &status
+	}
+	if checkpoint.At.IsZero() {
+		// Nothing is saved yet: the first capture is late once it has waited
+		// past the grace.
+		if pending.ID == "" || time.Since(pending.At) < grace {
+			return &status
+		}
+		status.Behind = true
+		status.HistorySave = historySaveStatus(service.historySaveWasRejected(ctx, pending, checkpoint.ID), checkpoint.At)
+		return &status
+	}
+	// History is behind once the cluster has been read well past the last
+	// saved capture, by one measure on every replica: saves are failing or
+	// held back, whichever replica holds the lease and whether or not the
+	// published generation carries a capture right now. A cluster that is not
+	// being read leaves nothing new to save, so it never reads as behind.
+	if pending.At.After(listedAt) {
+		listedAt = pending.At
+	}
+	// The store refused the published capture for good, as the stored
+	// rejection note says: it is never saved, so history is behind now. The
+	// same holds with no capture published right now, on a replica that read
+	// the cluster past the checkpoint a refused capture was to follow.
+	rejected := (pending.ID == "" || pending.At.After(checkpoint.At)) && listedAt.After(checkpoint.At) && service.historySaveWasRejected(ctx, pending, checkpoint.ID)
+	if !rejected && listedAt.Sub(checkpoint.At) <= grace+service.historySaveCadence() {
 		return &status
 	}
 	status.Behind = true
-	status.HistorySave = historySaveStatus(service.historySaveWasRejected(pending.ID), checkpoint.At)
+	status.HistorySave = historySaveStatus(rejected, checkpoint.At)
 	return &status
+}
+
+// historySaveCadence is the longest a healthy scope goes between saved
+// captures: a capture is prepared each time the most frequently listed kinds
+// are published, and one publication is skipped while the previous save
+// still runs.
+func (service *Service) historySaveCadence() time.Duration {
+	return 2 * service.collectionCadence(captureCadences["Pod"])
 }

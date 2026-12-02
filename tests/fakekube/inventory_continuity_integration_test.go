@@ -252,8 +252,8 @@ func continuityStores(t *testing.T) []continuityStore {
 		meta: func(t *testing.T, org string) map[string]any {
 			db := continuityDB(t, dsn, admin)
 			var count int
-			_ = db.QueryRow("SELECT count(*) FROM vs_blobs WHERE name LIKE 'kubernetes/inventory/%'").Scan(&count)
-			return map[string]any{"inventory_blobs": count}
+			_ = db.QueryRow("SELECT count(*) FROM kubernetes_inventory_objects WHERE org_id=$1", org).Scan(&count)
+			return map[string]any{"inventory_rows": count}
 		},
 	})
 	return stores
@@ -287,7 +287,7 @@ func startContinuityProcess(t *testing.T, cluster *continuityCluster, provider s
 	if err != nil {
 		t.Fatal(err)
 	}
-	service := kubernetes.NewService(client, scope, time.Minute)
+	service := kubernetes.NewService(client, scope, time.Minute, kubernetes.WithCaptureCadenceDivisor(fixtureCadenceDivisor))
 	service.SetChangeStorage(provider)
 	service.SetScrubber(continuityScrubber{})
 	registry := kubernetes.NewServiceRegistry(service)

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -24,23 +23,20 @@ type authorityObservedStore struct {
 	storage.Provider
 	storage.BlobCAS
 	storage.EvidenceStore
+	storage.KubernetesInventoryStore
 	t    *testing.T
 	mode *atomic.Int32
 }
 
-func (p *authorityObservedStore) CompareAndSwapBlob(key string, old, next []byte) (bool, error) {
-	won, err := p.BlobCAS.CompareAndSwapBlob(key, old, next)
-	if won && err == nil {
-		var a, b inventoryLeaseRecord
-		if json.Unmarshal(old, &a) == nil && json.Unmarshal(next, &b) == nil && b.Revision != "" && b.Revision != a.Revision {
-			raw, readErr := p.ReadBlob(key + "/data/" + b.DataOwner + "/" + strconv.Itoa(b.Slot))
-			var generation inventoryGeneration
-			if readErr == nil && json.Unmarshal(raw, &generation) == nil {
-				p.t.Logf("durable head mode=%d revision=%s pod=%+v deployment=%+v", p.mode.Load(), b.Revision, generation.View.Kinds["Pod"], generation.View.Kinds["Deployment"])
-			}
+func (p *authorityObservedStore) PublishKubernetesInventory(ctx context.Context, publish storage.KubernetesInventoryPublish) (int64, error) {
+	seq, err := p.KubernetesInventoryStore.PublishKubernetesInventory(ctx, publish)
+	if err == nil {
+		var header inventoryGeneration
+		if json.Unmarshal(publish.Header, &header) == nil {
+			p.t.Logf("durable head mode=%d revision=%s pod=%+v deployment=%+v", p.mode.Load(), publish.Revision, header.View.Kinds["Pod"], header.View.Kinds["Deployment"])
 		}
 	}
-	return won, err
+	return seq, err
 }
 
 func (p *authorityObservedStore) CommitEvidence(ctx context.Context, scope storage.EvidenceScope, batch storage.EvidenceBatch) error {
@@ -123,7 +119,7 @@ func TestAutonomousCachedCatalogClassifiesCurrentMaterialAuthority(t *testing.T)
 						t.Fatal(err)
 					}
 				}
-				provider = &authorityObservedStore{Provider: provider, BlobCAS: provider.(storage.BlobCAS), EvidenceStore: provider.(storage.EvidenceStore), t: t, mode: &mode}
+				provider = &authorityObservedStore{Provider: provider, BlobCAS: provider.(storage.BlobCAS), EvidenceStore: provider.(storage.EvidenceStore), KubernetesInventoryStore: provider.(storage.KubernetesInventoryStore), t: t, mode: &mode}
 				service.SetChangeStorage(provider)
 				registry := NewServiceRegistry(service)
 				defer registry.Close()
@@ -135,7 +131,7 @@ func TestAutonomousCachedCatalogClassifiesCurrentMaterialAuthority(t *testing.T)
 					}
 					return report, err
 				}
-				waitUntil(t, 20*time.Second, "complete initial natural publication", func() bool {
+				eventually(t, "complete initial natural publication", func() bool {
 					report, err := health()
 					return err == nil && report.State == "ready" && report.PendingKinds == 0 && !report.FirstReadyAt.IsZero()
 				})
@@ -167,9 +163,9 @@ func TestAutonomousCachedCatalogClassifiesCurrentMaterialAuthority(t *testing.T)
 				// checkpoint belonging to this exact head before revoking permission;
 				// an authorized baseline commit is not a denied-cycle publication.
 				var checkpoint storage.EvidenceCheckpoint
-				waitUntil(t, 8*time.Second, "baseline data-head journal committed", func() bool {
+				eventually(t, "baseline data-head journal committed", func() bool {
 					checkpoint, err = store.EvidenceCheckpoint(t.Context(), evidenceScope)
-					return err == nil && before.EvidenceBatch != nil && checkpoint.ID == before.EvidenceBatch.ID
+					return err == nil && before.CaptureID != "" && checkpoint.ID == before.CaptureID
 				})
 				catalogs := catalogReads.Load()
 				t.Logf("baseline checkpoint=%s at=%s revision=%s revoke_at=%s", checkpoint.ID, checkpoint.At.Format(time.RFC3339Nano), record.Revision, time.Now().UTC().Format(time.RFC3339Nano))
@@ -185,7 +181,7 @@ func TestAutonomousCachedCatalogClassifiesCurrentMaterialAuthority(t *testing.T)
 					t.Fatal("normal material cadence never observed the changed permissions")
 				}
 				if scenario == "multiple-kinds" {
-					waitUntil(t, 8*time.Second, "partial-permission candidate publication", func() bool {
+					eventually(t, "partial-permission candidate publication", func() bool {
 						report, err := health()
 						return err == nil && report.Kinds["Pod"].Error == "forbidden" && report.Kinds["Deployment"].Error == "forbidden"
 					})
@@ -210,7 +206,7 @@ func TestAutonomousCachedCatalogClassifiesCurrentMaterialAuthority(t *testing.T)
 				// Admit a current producer proof or the old incorrect publication, not an
 				// arbitrary delay. No cache invalidation or cadence override is used.
 				var release chan struct{}
-				waitUntil(t, 8*time.Second, "current proof or a forbidden candidate checkpoint", func() bool {
+				eventually(t, "current proof or a forbidden candidate checkpoint", func() bool {
 					select {
 					case release = <-proofSeen:
 						return true
@@ -232,7 +228,7 @@ func TestAutonomousCachedCatalogClassifiesCurrentMaterialAuthority(t *testing.T)
 					t.Error("an unverified current authority probe claimed ready")
 				}
 				close(release)
-				waitUntil(t, 8*time.Second, "confirmed whole-authority failure", func() bool {
+				eventually(t, "confirmed whole-authority failure", func() bool {
 					report, _ := health()
 					return report.State == "error" && report.FailingKinds > 0 && report.Kinds["Pod"].Error == "forbidden" && report.Kinds["Pod"].CycleFailure
 				})
@@ -272,7 +268,7 @@ func TestAutonomousCachedCatalogClassifiesCurrentMaterialAuthority(t *testing.T)
 					t.Fatal("proof depended on catalog refresh, credential rotation or scope replacement")
 				}
 				mode.Store(0)
-				waitUntil(t, 15*time.Second, "same-scope authorized recovery", func() bool {
+				eventually(t, "same-scope authorized recovery", func() bool {
 					report, err := health()
 					if err != nil || report.State != "ready" || report.FailingKinds != 0 {
 						return false

@@ -23,6 +23,7 @@ import (
 type enduranceStore struct {
 	storage.Provider
 	storage.EvidenceStore
+	storage.KubernetesInventoryStore
 	storage.BlobCAS
 	reads, writes, swaps, commits, failures, bytes, latencyNS atomic.Int64
 	fail                                                      atomic.Bool
@@ -98,7 +99,7 @@ func TestDurableEvidenceEndurance(t *testing.T) {
 		t.Fatal("real provider initialization failed")
 	}
 	defer base.Close()
-	observed := &enduranceStore{Provider: base, EvidenceStore: base.(storage.EvidenceStore), BlobCAS: base.(storage.BlobCAS)}
+	observed := &enduranceStore{Provider: base, EvidenceStore: base.(storage.EvidenceStore), KubernetesInventoryStore: inventoryStoreOf(base), BlobCAS: base.(storage.BlobCAS)}
 	fixture := newFakeCluster(t, "initially-unaccepted")
 	var authorityDeny atomic.Bool
 	var authorityMaterialDenials, authorityProofs, authorityCatalogReads atomic.Int64
@@ -179,7 +180,7 @@ func TestDurableEvidenceEndurance(t *testing.T) {
 		defer service.recovery.mu.Unlock()
 		return service.recovery.revision, service.recovery.lastCommitted, service.recovery.workers
 	}
-	waitUntil(t, 45*time.Second, "autonomous nonempty initial publication", func() bool {
+	eventually(t, "autonomous nonempty initial publication", func() bool {
 		rev, _, _ := revision(current("rotating"))
 		healthyRev, _, _ := revision(current("healthy"))
 		return rev != "" && healthyRev != "" && observed.commits.Load() > 0
@@ -395,7 +396,7 @@ func TestDurableEvidenceEndurance(t *testing.T) {
 	if !authorityObserved || !authorityRecovered || authorityProofs.Load() < 2 {
 		t.Fatal("required same-scope current-authority denial/retry/recovery did not complete")
 	}
-	waitUntil(t, 45*time.Second, "autonomous final recovery", func() bool {
+	eventually(t, "autonomous final recovery", func() bool {
 		_, at, workers := revision(current("rotating"))
 		return workers == 1 && time.Since(at) < 30*time.Second
 	})

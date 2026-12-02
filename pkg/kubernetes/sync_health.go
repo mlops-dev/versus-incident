@@ -46,6 +46,12 @@ type SyncHealth struct {
 	// ever been published, because zero seconds would claim the empty screen is
 	// current data.
 	AgeSeconds *float64 `json:"age_s,omitempty"`
+	// StaleInSeconds is how many seconds from now the first collected kind
+	// turns stale if nothing new is collected: across the kinds being
+	// collected, the least time left before a kind's age passes its own stale
+	// limit, and zero once one has passed it. It is absent when no kind has
+	// been collected, because no kind has an age to run out.
+	StaleInSeconds *int `json:"stale_in_s,omitempty"`
 	// Kinds carries one entry per known kind. A kind the cluster does not serve is
 	// present with Absent set, so it is never confused with a missing kind.
 	Kinds map[string]kubeindex.KindStatus `json:"kinds"`
@@ -67,16 +73,33 @@ type SyncHealth struct {
 	Truncated       bool `json:"truncated"`
 	// OmittedKinds names the kinds the bound dropped, bounded itself.
 	OmittedKinds []string `json:"omitted_kinds,omitempty"`
+	// ClusterWide is false when the connector identity reads namespaced kinds
+	// only inside some namespaces, and ReadableNamespaces then lists them,
+	// sorted. Both are set whenever a generation was read; a report that could
+	// not read one leaves them out.
+	ClusterWide        *bool    `json:"cluster_wide,omitempty"`
+	ReadableNamespaces []string `json:"readable_namespaces,omitempty"`
+	// NotCollected names, sorted, the kinds the connector is configured never
+	// to list. They are a choice, not a fault: never failing, never unreadable.
+	NotCollected []string `json:"not_collected,omitempty"`
+	// NamespaceScoped lists the kinds this identity may not list cluster-wide
+	// but reads inside the namespaces it may read. Like Unreadable it is a
+	// capability limit: these kinds count as ready and never as failing.
+	NamespaceScoped      []SyncKindProblem `json:"namespace_scoped"`
+	NamespaceScopedKinds int               `json:"namespace_scoped_kinds"`
 }
 
 // SyncKindProblem is one failing kind in plain terms. Since is when the failing
 // attempt started, so a surface can say how long the kind has been failing.
 type SyncKindProblem struct {
-	Kind    string `json:"kind"`
-	State   string `json:"state"`
-	Class   string `json:"class,omitempty"`
-	Skipped int    `json:"skipped,omitempty"`
-	Records int    `json:"records"`
+	Kind  string `json:"kind"`
+	State string `json:"state"`
+	Class string `json:"class,omitempty"`
+	// Namespace names the namespace a kind read only inside namespaces failed
+	// in, when that is where the failure is.
+	Namespace string `json:"namespace,omitempty"`
+	Skipped   int    `json:"skipped,omitempty"`
+	Records   int    `json:"records"`
 	// Since is when this failure began, kept until the kind recovers. A zero time
 	// is omitted rather than rendered as a date.
 	Since time.Time `json:"since,omitzero"`
@@ -95,21 +118,88 @@ type SyncKindProblem struct {
 // keep using err.
 func (service *Service) SyncHealth(ctx context.Context) (SyncHealth, error) {
 	generation, err := service.readInventory(ctx)
+	if isRestoreCheckPending(err) {
+		// The stored generation awaits its restore check: the cluster is
+		// warming, so the report is the collection this process runs, which
+		// says pending, and never the stored rows.
+		service.changes.mu.Lock()
+		cache := service.changes.inventories[service.indexScope()]
+		service.changes.mu.Unlock()
+		generation, err = service.collectingGeneration(cache), nil
+	}
 	if err != nil {
 		if !reportableSyncFailure(ctx, err) {
 			return SyncHealth{}, err
 		}
-		return SyncHealth{}, &syncHealthFailure{Report: service.failedSyncHealth(err), cause: err}
+		return SyncHealth{}, &syncHealthFailure{Report: service.failedSyncHealth(ctx, err), cause: err}
 	}
 	// The publication fact outlives credentials, unlike the inventory itself.
-	if at := service.recordedFirstReadyAt(); !at.IsZero() {
+	// The generation already answered, so a store that does not answer this
+	// read leaves the generation's own moment in place.
+	if at, _ := service.recordedFirstReadyAtContext(ctx); !at.IsZero() {
 		generation.FirstReadyAt = at
 	}
-	report := buildSyncHealth(syncHealthKinds(generation), generation.FirstReadyAt)
+	kinds := syncHealthKinds(generation)
+	markAuthorityPending(kinds, service.authorityPendingKinds())
+	freshFloor := service.inventoryFreshFloor()
+	report := buildSyncHealthAt(kinds, generation.FirstReadyAt, freshFloor, service.syncClock())
 	if generation.FirstReadyAt.IsZero() {
 		report.Progress = service.coldSyncProgress()
 	}
+	clusterWide, readable := readableNamespaceScope(generation)
+	report.ClusterWide, report.ReadableNamespaces = &clusterWide, readable
+	if kinds := service.notCollectedKinds(); len(kinds) > 0 {
+		report.NotCollected = kinds
+	}
 	return report, nil
+}
+
+// authorityPendingClass marks a kind whose listing was just denied although
+// the same identity read it before. Whether the identity lost its access or
+// only this kind is denied is not known until the authority check that
+// follows ends, so the kind is pending, never ready and never failing.
+const authorityPendingClass = "authority_pending"
+
+// authorityPendingKinds lists the kinds held back while an authority check
+// runs after a new denial: cluster-wide kinds, and kinds denied inside a
+// namespace. A failed cycle or an authority that could not be verified is
+// reported as such instead.
+func (service *Service) authorityPendingKinds() map[string]bool {
+	service.changes.mu.Lock()
+	cache := service.changes.inventories[service.indexScope()]
+	service.changes.mu.Unlock()
+	if cache == nil {
+		return nil
+	}
+	cache.mu.RLock()
+	defer cache.mu.RUnlock()
+	if cache.failed || cache.authorityFailure != nil || cache.authorityQuestioned.empty() {
+		return nil
+	}
+	kinds := map[string]bool{}
+	for kind := range cache.authorityQuestioned.kinds {
+		kinds[kind] = true
+	}
+	for _, scoped := range cache.authorityQuestioned.scoped {
+		for kind := range scoped {
+			kinds[kind] = true
+		}
+	}
+	return kinds
+}
+
+// markAuthorityPending reports each kind waiting on an authority check as
+// pending with its own class, so the cluster is not called ready before the
+// check confirms access. Readers keep withholding the kind's data meanwhile.
+func markAuthorityPending(kinds map[string]kubeindex.KindStatus, pending map[string]bool) {
+	for kind := range pending {
+		state, ok := kinds[kind]
+		if !ok || state.Absent || state.CycleFailure {
+			continue
+		}
+		state.State, state.Partial, state.Error = "pending", false, authorityPendingClass
+		kinds[kind] = state
+	}
 }
 
 // syncHealthFailure reports a health read that could not reach the cluster while
@@ -156,9 +246,9 @@ func reportableSyncFailure(ctx context.Context, err error) bool {
 // the last data on screen can say how old it is. A cluster that never published
 // a snapshot has no age to give, and the field is left out — zero seconds would
 // present an empty screen as current.
-func (service *Service) failedSyncHealth(err error) SyncHealth {
+func (service *Service) failedSyncHealth(ctx context.Context, err error) SyncHealth {
 	class := syncFailureClass(err)
-	observedAt := service.recordedSnapshotObservedAt()
+	observedAt := service.recordedSnapshotObservedAt(ctx)
 	kinds := cycleFailureKinds(class)
 	if !observedAt.IsZero() {
 		for kind, state := range kinds {
@@ -166,7 +256,8 @@ func (service *Service) failedSyncHealth(err error) SyncHealth {
 			kinds[kind] = state
 		}
 	}
-	report := buildSyncHealth(kinds, service.recordedFirstReadyAt())
+	firstReady, _ := service.recordedFirstReadyAtContext(ctx)
+	report := buildSyncHealthAt(kinds, firstReady, time.Time{}, service.syncClock())
 	if observedAt.IsZero() {
 		report.AgeSeconds = nil
 	}
@@ -181,6 +272,18 @@ func syncFailureClass(err error) string {
 	var throttled *ErrThrottled
 	class := "unavailable"
 	switch {
+	case IsCredentialProofFailure(err):
+		// The credential may be fine: the proof that vouches for its renewal
+		// could not be completed, never a rejected credential.
+		class = "proof_unreachable"
+		var proof *proofError
+		if errors.As(err, &proof) {
+			class = proof.syncClass()
+		}
+	case errors.Is(err, ErrTokenEndpointUnavailable):
+		// The cloud token host gave no answer: the credential may be fine,
+		// and Versus keeps retrying, so it is never a rejected credential.
+		class = "token_endpoint_unreachable"
 	case errors.Is(err, ErrCredentialUnavailable), errors.Is(err, ErrUnauthorized):
 		// A credential that expired, was revoked, or was rejected is one fault
 		// with one remedy, whichever layer noticed it.
@@ -189,6 +292,10 @@ func syncFailureClass(err error) string {
 		class = "forbidden"
 	case errors.As(err, &throttled):
 		class = "throttled"
+	case errors.Is(err, errHistoryTimeout), errors.Is(err, errHistoryUnavailable), isStoreFailure(err):
+		// The stored inventory could not be read: a store fault, never a
+		// cluster read that timed out.
+		class = "storage_unavailable"
 	case errors.Is(err, context.DeadlineExceeded):
 		class = "timeout"
 	case errors.Is(err, ErrOperationBudget):
@@ -238,13 +345,22 @@ func (generation *inventoryGeneration) markFirstReady(now time.Time) {
 }
 
 // buildSyncHealth aggregates a complete kind set into the health surface.
-func buildSyncHealth(all map[string]kubeindex.KindStatus, firstReadyAt time.Time) SyncHealth {
+// freshFloor is the earliest observation time the stale rule uses (see
+// inventoryFreshFloor); zero applies the rule to the kinds' own times.
+func buildSyncHealth(all map[string]kubeindex.KindStatus, firstReadyAt, freshFloor time.Time) SyncHealth {
+	return buildSyncHealthAt(all, firstReadyAt, freshFloor, time.Now().UTC())
+}
+
+// buildSyncHealthAt is buildSyncHealth with every age in the report measured
+// at now, so the stale state and the time left before it agree on one clock.
+func buildSyncHealthAt(all map[string]kubeindex.KindStatus, firstReadyAt, freshFloor, now time.Time) SyncHealth {
 	names := make([]string, 0, len(all))
 	for kind := range all {
 		names = append(names, kind)
 	}
 	sort.Strings(names)
 	result := SyncHealth{FirstReadyAt: firstReadyAt, TotalKinds: len(all), Failing: []SyncKindProblem{}, Unreadable: []SyncKindProblem{}}
+	result.NamespaceScoped, result.NamespaceScopedKinds = syncNamespaceScopedKinds(names, all)
 	result.Failing, result.FailingKinds = syncKindProblems(names, all)
 	result.Unreadable, result.UnreadableKinds = syncUnreadableKinds(names, all)
 	kept, omitted := boundedSyncKinds(names, all)
@@ -253,18 +369,62 @@ func buildSyncHealth(all map[string]kubeindex.KindStatus, firstReadyAt time.Time
 		result.Truncated = true
 		result.OmittedKinds = omitted
 	}
-	state, partial, ageSeconds, ready, pending := summarizeSyncHealth(all)
+	state, partial, ageSeconds, ready, pending := summarizeSyncHealthAt(all, freshFloor, now)
 	result.State, result.Partial, result.AgeSeconds = state, partial, &ageSeconds
 	result.ReadyKinds, result.PendingKinds = ready, pending
+	result.StaleInSeconds = syncStaleIn(all, freshFloor, now)
 	return result
+}
+
+// syncStaleIn is the time left, at now, before the first collected kind turns
+// stale: per kind, its stale limit less its age, counted from the same moment
+// the stale rule counts from, and never below zero. A kind the cluster does not
+// serve, one the identity may not read, and one never collected have no age to
+// run out and are left out; with none left the answer is nil.
+func syncStaleIn(kinds map[string]kubeindex.KindStatus, freshFloor, now time.Time) *int {
+	var least *time.Duration
+	for kind, state := range kinds {
+		if state.Absent || isUnreadableSyncKind(state) || state.ObservedAt.IsZero() {
+			continue
+		}
+		limit := syncKindStaleLimit(kind)
+		left := max(0, limit-now.Sub(restartAge(state.ObservedAt, freshFloor, limit)))
+		if least == nil || left < *least {
+			least = &left
+		}
+	}
+	if least == nil {
+		return nil
+	}
+	// Rounded up, so the report reads zero only once a kind is at or past its
+	// limit, never a second before its stale state flips.
+	seconds := int((*least + time.Second - 1) / time.Second)
+	return &seconds
 }
 
 // summarizeSyncHealth aggregates every known kind. A kind the cluster does not
 // serve cannot hold the aggregate back, and any failing kind keeps it out of
 // ready — that is the whole point of a cluster-wide answer. Ready also requires
 // at least one kind to be ready, so an empty published set is loading.
+//
+// A failure is scoped to what failed. One kind that failed on its own, while
+// others are ready, makes the cluster partial, not failed. The whole cluster
+// is an error only when the failure is the cluster's own: a cycle that failed
+// as a whole, a credential the cluster rejects, or nothing readable at all.
 func summarizeSyncHealth(kinds map[string]kubeindex.KindStatus) (string, bool, float64, int, int) {
-	failed, degraded, stale, loading := false, false, false, false
+	return summarizeSyncHealthFrom(kinds, time.Time{})
+}
+
+// summarizeSyncHealthFrom is summarizeSyncHealth with the stale rule counting
+// ages from no earlier than freshFloor. The reported age stays the age of the
+// oldest observation.
+func summarizeSyncHealthFrom(kinds map[string]kubeindex.KindStatus, freshFloor time.Time) (string, bool, float64, int, int) {
+	return summarizeSyncHealthAt(kinds, freshFloor, time.Now().UTC())
+}
+
+// summarizeSyncHealthAt is summarizeSyncHealthFrom with ages measured at now.
+func summarizeSyncHealthAt(kinds map[string]kubeindex.KindStatus, freshFloor, now time.Time) (string, bool, float64, int, int) {
+	failed, clusterFailed, degraded, stale, loading := false, false, false, false, false
 	ready, pending, unreadable := 0, 0, 0
 	oldest := time.Time{}
 	for kind, state := range kinds {
@@ -285,11 +445,22 @@ func summarizeSyncHealth(kinds map[string]kubeindex.KindStatus) (string, bool, f
 			unreadable++
 			continue
 		}
+		if isNamespaceScopedSyncKind(state) {
+			// Read in full inside every namespace the identity may read: a
+			// capability limit too, and its data is as current as any ready
+			// kind's.
+			ready++
+			if syncKindStaleAt(kind, state, freshFloor, now) {
+				stale = true
+			}
+			continue
+		}
 		// One rule decides what failing means, for the aggregate and for the
 		// problem list alike, so the two can never disagree.
 		if isFailingSyncKind(state) {
 			if state.State == "error" {
 				failed = true
+				clusterFailed = clusterFailed || state.CycleFailure || state.Error == "unauthorized"
 			} else {
 				degraded = true
 			}
@@ -300,20 +471,20 @@ func summarizeSyncHealth(kinds map[string]kubeindex.KindStatus) (string, bool, f
 			continue
 		}
 		ready++
-		if syncKindStale(kind, state) {
+		if syncKindStaleAt(kind, state, freshFloor, now) {
 			stale = true
 		}
 	}
 	ageSeconds := 0.0
 	if !oldest.IsZero() {
-		if age := time.Since(oldest).Seconds(); age > 0 {
+		if age := now.Sub(oldest).Seconds(); age > 0 {
 			ageSeconds = age
 		}
 	}
 	switch {
-	case failed:
+	case clusterFailed || failed && ready == 0:
 		return "error", true, ageSeconds, ready, pending
-	case degraded:
+	case failed || degraded:
 		return "partial", true, ageSeconds, ready, pending
 	case stale:
 		return "stale", true, ageSeconds, ready, pending
@@ -336,9 +507,48 @@ func summarizeSyncHealth(kinds map[string]kubeindex.KindStatus) (string, bool, f
 	return "ready", false, ageSeconds, ready, pending
 }
 
-// syncKindStale applies the same freshness rule a view uses for a listed kind.
-func syncKindStale(kind string, state kubeindex.KindStatus) bool {
-	return time.Since(state.ObservedAt) > max(3*time.Minute, 2*inventoryCadence(kind))
+// syncKindStale applies the same freshness rule a view uses for a listed kind,
+// counting its age from no earlier than freshFloor.
+func syncKindStale(kind string, state kubeindex.KindStatus, freshFloor time.Time) bool {
+	return syncKindStaleAt(kind, state, freshFloor, time.Now().UTC())
+}
+
+// syncKindStaleAt is syncKindStale with the age measured at now. A kind is
+// stale once its age passes its limit, the moment syncStaleIn reaches zero.
+func syncKindStaleAt(kind string, state kubeindex.KindStatus, freshFloor, now time.Time) bool {
+	limit := syncKindStaleLimit(kind)
+	return now.Sub(restartAge(state.ObservedAt, freshFloor, limit)) > limit
+}
+
+// syncClock is the time a sync report measures ages at: the cluster client's
+// clock, so a test that moves it moves the report with it.
+func (service *Service) syncClock() time.Time {
+	var client *Client
+	if service != nil {
+		client = service.client
+	}
+	return client.clock().UTC()
+}
+
+// syncStaleFloor is the shortest age any kind may reach before it is stale.
+const syncStaleFloor = 3 * time.Minute
+
+// syncKindStaleLimit is how old a kind's observation may grow before it is
+// stale: twice its collection cadence, and never under the floor.
+func syncKindStaleLimit(kind string) time.Duration {
+	return max(syncStaleFloor, 2*inventoryCadence(kind))
+}
+
+// restartAge is the time a freshness rule with the given limit counts an
+// observation's age from. The restart floor applies only to an observation
+// that was still fresh when the process started: one already older than the
+// limit then belongs to an outage that began before the restart, and the
+// restart must not hide it.
+func restartAge(observed, freshFloor time.Time, limit time.Duration) time.Time {
+	if freshFloor.IsZero() || freshFloor.Sub(observed) > limit {
+		return observed
+	}
+	return maxTime(observed, freshFloor)
 }
 
 // syncKindProblems lists every failing kind, most recent failure first.
@@ -379,7 +589,11 @@ func syncProblemRow(kind string, state kubeindex.KindStatus) SyncKindProblem {
 	if observed.IsZero() {
 		observed = time.Time{}
 	}
-	return SyncKindProblem{Kind: kind, State: state.State, Class: state.Error, Skipped: state.Skipped, Records: state.Records, Since: since, ObservedAt: observed}
+	class := state.Error
+	if state.ScopeError != "" {
+		class = state.ScopeError
+	}
+	return SyncKindProblem{Kind: kind, State: state.State, Class: class, Namespace: state.ScopeNamespace, Skipped: state.Skipped, Records: state.Records, Since: since, ObservedAt: observed}
 }
 
 // syncUnreadableKinds lists the kinds this identity may not read: a capability
@@ -410,6 +624,35 @@ func isUnreadableSyncKind(state kubeindex.KindStatus) bool {
 		return false
 	}
 	return state.State == "error" && state.Error == "forbidden"
+}
+
+// isNamespaceScopedSyncKind reports a kind the identity may not list
+// cluster-wide but read inside the namespaces it may read. It is a capability
+// limit of the role, never a sync fault, so it neither degrades the report nor
+// holds back the cluster's first ready moment.
+func isNamespaceScopedSyncKind(state kubeindex.KindStatus) bool {
+	if state.Absent || state.CycleFailure || state.ObservedAt.IsZero() {
+		return false
+	}
+	return state.Error == "namespace_scope" && state.State != "error" && state.ScopeError == ""
+}
+
+// syncNamespaceScopedKinds lists the kinds read only inside namespaces.
+func syncNamespaceScopedKinds(names []string, all map[string]kubeindex.KindStatus) ([]SyncKindProblem, int) {
+	rows := []SyncKindProblem{}
+	total := 0
+	for _, kind := range names {
+		state := all[kind]
+		if !isNamespaceScopedSyncKind(state) {
+			continue
+		}
+		total++
+		if len(rows) >= maxSyncHealthProblems {
+			continue
+		}
+		rows = append(rows, syncProblemRow(kind, state))
+	}
+	return rows, total
 }
 
 // boundedSyncKinds keeps every failing kind first and then fills up to the
@@ -456,7 +699,7 @@ func boundedSyncKinds(names []string, all map[string]kubeindex.KindStatus) (map[
 // cleanly. Loading, and a kind the cluster does not serve, are not failures. A
 // loading kind also never reports partial, so the wire shape cannot be misread.
 func isFailingSyncKind(state kubeindex.KindStatus) bool {
-	if state.Absent || isUnreadableSyncKind(state) {
+	if state.Absent || isUnreadableSyncKind(state) || isNamespaceScopedSyncKind(state) {
 		return false
 	}
 	switch state.State {

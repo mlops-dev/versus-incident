@@ -10,6 +10,7 @@ import {
   type ReactNode,
 } from "react";
 import { notifyManager, useQueries, useQuery, useQueryClient, type Query } from "@tanstack/react-query";
+import { scrollRailMask, useScrollRail } from "@/lib/useScrollRail";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { KubernetesFirstReadyContext, useBrokenIssues, useKubernetesCluster, useKubernetesCursorReset, useKubernetesQuery, useKubernetesCommitEvents } from "@/lib/useKubernetesCluster";
 import { KubernetesClusterProvider } from "@/components/KubernetesClusterProvider";
@@ -50,12 +51,16 @@ import { PeekPanel } from "@/components/PeekPanel";
 import { RetryableError } from "@/components/RetryableError";
 import { SkCard } from "@/components/Skeleton";
 import { KubernetesSyncHealthSurface } from "@/components/KubernetesSyncHealth";
-import { KubernetesUnreadableNote } from "@/components/KubernetesUnreadableNote";
 import { KubernetesPreparingPanel } from "@/components/KubernetesPreparingPanel";
 import { KubernetesSyncStateIndicator } from "@/components/KubernetesSyncStateIndicator";
-import { kubernetesAccessLost, incompleteKubernetesSnapshot, kubernetesReadNeedsRecovery, kubernetesReportAuthorityLost, kubernetesQueryUsesKinds, kubernetesInventoryNotReady, kubernetesFailureCode } from "@/lib/kubernetesContinuity";
-import { clusterSyncEnvelope, firstReadyAt, isZeroTime, reportSyncHealth, syncFailureReport, syncHealth, syncPollIntervalMs, syncReportPollIntervalMs } from "@/lib/kubernetesSyncHealth";
+import { datedClockTime } from "@/lib/kubernetesClock";
+import { kubernetesReconnecting, listRefreshNote, reconnectingMessage, syncStatusRefreshNote, usageRefreshNote } from "@/lib/kubernetesLiveFailure";
+import { kubernetesFailureRefetchInterval } from "@/lib/kubernetesFailureBackoff";
+import { kubernetesAccessLost, kubernetesReadNeedsRecovery, kubernetesReportAuthorityLost, kubernetesQueryUsesKinds, kubernetesInventoryNotReady, kubernetesFailureCode } from "@/lib/kubernetesContinuity";
+import { clusterSyncEnvelope, firstReadyAt, isZeroTime, reportSyncHealth, syncDataTime, syncFailureLabel, syncFailureReport, syncHealth, syncPollIntervalMs, syncReportPollIntervalMs, syncReportStaleAt, syncStatusUnloadedAfterMs } from "@/lib/kubernetesSyncHealth";
 import { isNotConfiguredAnswer, reportProvesConfigured } from "@/lib/kubernetesConnector";
+import { KubernetesMetricsServerNotice } from "@/components/KubernetesAccessNotices";
+import { connectorSetupDetail, countsKnown, metricsApiMissing, metricsState, KubernetesNamespaceAccessContext, kubernetesQuickstartUrl, namespaceAccess, namespaceAccessLabel, notCollectedKinds } from "@/lib/kubernetesNamespaceAccess";
 import { TopBar } from "@/components/TopBar";
 import { useCursorPagination, type CursorPaginationState } from "@/lib/pagination";
 import { ResourceEvents, ResourceFacts, ResourceHeader, ResourceRelations, ResourceTimeline, ResourceYaml } from "./KubernetesResourceDetail";
@@ -277,6 +282,21 @@ function usageAggregate(usage?: KubernetesUsage, overview?: KubernetesOverview) 
   };
 }
 
+/**
+ * The cadence the cluster sync report is read at; the cluster query wraps it in
+ * the shared failure backoff. A denial or a missing route is not asked again
+ * on its own. After a failure that carried Retry-After, the cadence is that
+ * wait rather than the slower poll, so the backoff (never shorter than
+ * Retry-After) asks again when "try again in Ns" says.
+ */
+function syncReportCadence(query: Query<KubernetesSyncHealthReport>): number | false {
+  const error = query.state.error;
+  if (isNotConfiguredAnswer(error) || error instanceof ApiError && [401, 403, 404].includes(error.status)) return false;
+  const normal = syncReportPollIntervalMs(clusterSyncEnvelope(query.state.data));
+  const hint = query.state.status === "error" && error instanceof ApiError ? error.retryAfterMs : undefined;
+  return hint !== undefined && hint > 0 ? Math.min(normal, hint) : normal;
+}
+
 export function KubernetesPage() {
   const [params, setParams] = useSearchParams();
   const [notice, setNotice] = useState("");
@@ -376,6 +396,12 @@ function KubernetesDashboard() {
     namespace: string;
     snapshots: UsageSnapshot[];
   }>({ namespace: "", snapshots: [] });
+  // The overview decides whether its answer is a publication from what the
+  // sync report says about this cluster, so a cluster that has published
+  // before shows its overview from the first answer, even mid-failure.
+  const reportState = queryClient.getQueryState<KubernetesSyncHealthReport>(key("kubernetes-sync-health"));
+  const overviewPublishedAt = firstReadyAt(reportState?.data)
+    ?? (reportState?.error instanceof ApiError ? syncFailureReport(reportState.error.body).firstReadyAt : undefined);
   const overview = useQuery({
     queryKey: ["kubernetes-overview"],
     queryFn: api.kubernetesOverview,
@@ -383,13 +409,14 @@ function KubernetesDashboard() {
       && !kubernetesAccessLost(queryClient.getQueryState(key("kubernetes-sync-health"))?.error),
     retry: false,
     // Follow the first sync closely, and keep asking while the sync cannot
-    // finish so the blocking surface and its Retry clear on their own.
+    // finish so the blocking surface and its Retry clear on their own. A
+    // failing read backs off from this cadence (see useKubernetesQuery).
     refetchInterval: (query) => {
       const error = query.state.error;
       if (isNotConfiguredAnswer(error) || error instanceof ApiError && [401, 403, 404].includes(error.status)) return false;
       return query.state.status === "error" ? 5000 : syncPollIntervalMs(query.state.data?.sync);
     },
-  });
+  }, overviewPublishedAt);
   const overviewWarming = kubernetesInventoryNotReady(overview.error);
   const overviewNotConfigured = isNotConfiguredAnswer(overview.error);
   const overviewAccessDenied = overview.error instanceof ApiError && [401, 403].includes(overview.error.status);
@@ -412,12 +439,7 @@ function KubernetesDashboard() {
     // when the concurrently fetched overview is forbidden. Inventory stays fenced.
     enabled: (query) => !clusterUnavailable && (!overviewAccessDenied || kubernetesReportAuthorityLost(query.state.data)),
     retry: false,
-    refetchInterval: (query) => {
-      const error = query.state.error;
-      // A denial/missing route from the app itself is not an upstream recovery signal.
-      if (isNotConfiguredAnswer(error) || error instanceof ApiError && [401, 403, 404].includes(error.status)) return false;
-      return syncReportPollIntervalMs(clusterSyncEnvelope(query.state.data));
-    },
+    refetchInterval: syncReportCadence,
   });
   /**
    * A cluster is configured when its report answers. So the setup card is owed
@@ -445,9 +467,50 @@ function KubernetesDashboard() {
     () => syncFailureReport(syncReport.isError && syncReport.error instanceof ApiError ? syncReport.error.body : undefined),
     [syncReport.isError, syncReport.error],
   );
+  // A report route that answers "reconnecting" has not learned anything new
+  // about the sync: the last report it gave stays the authority meanwhile.
+  const reportReconnecting = kubernetesReconnecting(syncReport.error);
+  // A status read that timed out, or found the history database silent, says
+  // nothing about the cluster sync: the last report stays the authority and a
+  // neutral line says why it is not newer. Only a report that says the sync
+  // failed shows a failed sync.
+  // The note's "try again in Ns" is the wait the status read is scheduled for.
+  const statusQuery = queryClient.getQueryCache().find<KubernetesSyncHealthReport>({ queryKey: key("kubernetes-sync-health"), exact: true });
+  const statusWait = statusQuery ? kubernetesFailureRefetchInterval(statusQuery, syncReportCadence(statusQuery)) : undefined;
+  const reportRefresh = syncReport.isError ? syncStatusRefreshNote(syncReport.error) : undefined;
+  const reportPassing = Boolean(reportRefresh);
+  // The countdown runs to the read the backoff has scheduled.
+  const statusRetryAt = reportRefresh?.retries && statusQuery && typeof statusWait === "number" ? statusQuery.state.errorUpdatedAt + statusWait : undefined;
+  // How long status reads have been failing with no report to fall back on.
+  const statusFailingSince = useRef<number | undefined>(undefined);
+  if (!syncReport.isError || syncReport.data) statusFailingSince.current = undefined;
+  else statusFailingSince.current ??= syncReport.errorUpdatedAt || Date.now();
+  // The last report stays in charge until the moment it said its first kind
+  // would go stale, counted from when it was received. Only failing status
+  // reads can get there; a report that names no such moment never does.
+  const reportStaleAt = reportPassing ? syncReportStaleAt(syncReport.data, syncReport.dataUpdatedAt) : undefined;
+  const unloadedAt = reportPassing && !syncReport.data && statusFailingSince.current !== undefined ? statusFailingSince.current + syncStatusUnloadedAfterMs : undefined;
+  // Either moment can pass between reads, which back off to a minute; one
+  // render is scheduled for it.
+  const [, setStatusClock] = useState(0);
+  useEffect(() => {
+    const at = Math.min(reportStaleAt ?? Infinity, unloadedAt ?? Infinity);
+    if (!Number.isFinite(at) || at <= Date.now()) return;
+    const timer = window.setTimeout(() => setStatusClock((tick) => tick + 1), at - Date.now());
+    return () => window.clearTimeout(timer);
+  }, [reportStaleAt, unloadedAt]);
+  const grownAge = reportPassing && syncReport.data ? syncReport.data.age_s + Math.max(0, (Date.now() - syncReport.dataUpdatedAt) / 1000) : undefined;
+  // The age the status names is the snapshot the page shows, the one Cluster
+  // health dates, so the top bar and the card never give two ages at once. It
+  // grows by itself while reads fail. The report's age (its oldest
+  // observation) is used only when no snapshot time is on screen.
+  const shownObservedAt = overview.data && !isZeroTime(overview.data.observed_at) ? Date.parse(overview.data.observed_at) : NaN;
+  const snapshotAge = Number.isFinite(shownObservedAt) ? Math.max(0, (Date.now() - shownObservedAt) / 1000) : undefined;
+  const statusStaleSeconds = reportStaleAt !== undefined && Date.now() >= reportStaleAt ? snapshotAge ?? grownAge : undefined;
+  const statusUnavailable = unloadedAt !== undefined && Date.now() >= unloadedAt;
   const classifiedHealth = useMemo(
     () => {
-      if (syncReport.isError) {
+      if (syncReport.isError && !reportPassing && !(reportReconnecting && syncReport.data)) {
         const age = reportFailure.ageSeconds ?? syncReport.data?.age_s ?? 0;
         return syncHealth({
           sync: { state: "error", age_s: age, partial: true },
@@ -466,8 +529,23 @@ function KubernetesDashboard() {
       // Read progress and aggregate readiness from the same authoritative report.
       return reportSyncHealth(syncReport.data);
     },
-    [clusterReachable, reportFailure, syncReport.data, syncReport.isError],
+    [clusterReachable, reportFailure, reportPassing, reportReconnecting, syncReport.data, syncReport.isError],
   );
+  // Which namespaces the identity reads. The report decides; the overview
+  // carries the same fact for the moment before the report answers.
+  const scopeKey = JSON.stringify(namespaceAccess(syncReport.isError && !reportPassing ? undefined : syncReport.data, overview.data));
+  const readerScope = useMemo(() => JSON.parse(scopeKey) as ReturnType<typeof namespaceAccess>, [scopeKey]);
+  const connectorDetail = connectorSetupDetail(syncReport.error, overview.error);
+  // History reads that answered "off" are not refreshed on their own, so a
+  // change of reader scope asks them again.
+  const priorScope = useRef(scopeKey);
+  useEffect(() => {
+    if (priorScope.current === scopeKey) return;
+    priorScope.current = scopeKey;
+    for (const family of ["kubernetes-changes", "kubernetes-timeline", "kubernetes-crashes", "resource-detail-timeline"]) {
+      void queryClient.invalidateQueries({ queryKey: key(family) }, { cancelRefetch: false });
+    }
+  }, [scopeKey, key, queryClient]);
   const published = useRef<string | undefined>(undefined);
   published.current = classifiedHealth.firstReadyAt ?? published.current;
   const health = { ...classifiedHealth, firstReadyAt: published.current };
@@ -579,7 +657,18 @@ function KubernetesDashboard() {
       clearTimeout(timer);
     };
   }, [clusterQueriesEnabled, health.firstReadyAt, key, queryClient]);
+  // Page-level warnings a view reports for the top bar (the Issues view's
+  // saved-history notice), shown alongside the overview's own warnings.
+  const [issuesPageWarnings, setIssuesPageWarnings] = useState<string[]>([]);
   const brokenIssues = useBrokenIssues(view === "overview" && clusterQueriesEnabled && !overviewAccessDenied);
+  // The warnings chip opens Issues, so it counts what Issues counts: the same
+  // current-counts read the Issues view makes, shared through the cache.
+  const issueCounts = useQuery({
+    queryKey: ["kubernetes-issues", "current-counts", "", ""],
+    queryFn: () => api.kubernetesIssues({ namespace: "", severity: "", limit: 1 }),
+    enabled: view === "overview" && clusterQueriesEnabled && !overviewAccessDenied,
+    retry: false,
+  });
   const overviewChangesKey = useMemo(() => key("kubernetes-changes", "overview", overview.data?.cluster_id), [key, overview.data?.cluster_id]);
   const subscribeOverviewChanges = useCallback((notify: () => void) => {
     let active = true;
@@ -595,6 +684,19 @@ function KubernetesDashboard() {
   }, [queryClient]);
   const getOverviewChanges = useCallback(() => queryClient.getQueryData<KubernetesChangesPage>(overviewChangesKey), [queryClient, overviewChangesKey]);
   const overviewChanges = useSyncExternalStore(subscribeOverviewChanges, getOverviewChanges, getOverviewChanges);
+  // Whether the open view (other than Overview) has loaded anything of its
+  // own. Reads the page makes for every view, and the namespace list a view
+  // offers as a filter, are not that view's content.
+  const getViewDataOnScreen = useCallback(() => view !== "overview" && queryClient.getQueryCache().findAll({
+    queryKey: key(),
+    predicate: query => {
+      const family = String(query.queryKey[2]);
+      if (["kubernetes-overview", "kubernetes-sync-health", "kubernetes-usage", "kubernetes-namespaces", "issue-alerts", "kubernetes-authority-fence"].includes(family)) return false;
+      if (family === "kubernetes-workloads" && view !== "resources" || family === "kubernetes-nodes" && view !== "nodes") return false;
+      return query.isActive() && query.state.data !== undefined && !kubernetesAccessLost(query.state.error);
+    },
+  }).length > 0, [queryClient, key, view]);
+  const viewDataOnScreen = useSyncExternalStore(subscribeOverviewChanges, getViewDataOnScreen, getViewDataOnScreen);
 
   useEffect(() => {
     if (!clusterUnavailable) return;
@@ -660,6 +762,19 @@ function KubernetesDashboard() {
     enabled: clusterQueriesEnabled && selected !== null,
     retry: false,
   });
+  // The drawer only renders panels for a resource it actually has. A describe
+  // answer without a resource, or a plain 404, means the object is gone
+  // (deleted, or replaced by a new instance). A 404 the server labels
+  // resource_unavailable can be a deleted object or a kind this connector does
+  // not read, so it is worded as unavailable. A refusal (401, 403, or the
+  // cluster not being visible to the caller) is an access problem, not a
+  // missing object. None of these is retried.
+  const detailResource = detail.isError ? undefined : detail.data?.resource ?? undefined;
+  const detailFailure = detail.error instanceof ApiError ? { status: detail.error.status, code: kubernetesFailureCode(detail.error) } : undefined;
+  const detailDenied = Boolean(detailFailure && ([401, 403].includes(detailFailure.status) || detailFailure.code === "cluster_not_found"));
+  const detailUnavailable = !detailDenied && detailFailure?.status === 404 && detailFailure.code === "resource_unavailable";
+  const detailGone = !detailDenied && !detailUnavailable && (detailFailure?.status === 404 || detail.isSuccess && !detail.data?.resource);
+  const detailMissing = detailDenied || detailUnavailable || detailGone;
   const workloadDetailEnabled =
     clusterQueriesEnabled && selected !== null && workloadKinds.has(selected.kind);
   const workloadDetail = useQuery({
@@ -763,7 +878,12 @@ function KubernetesDashboard() {
     return () => window.removeEventListener("keydown", dismiss, true);
   }, [paletteOpen]);
 
-  const { streamState, sync: commitSync } = useKubernetesCommitEvents(clusterReachable && !authorityLost);
+  const { streamState, sync: commitSync } = useKubernetesCommitEvents(
+    // The feed waits for the report, which says whether this identity reads
+    // only inside namespaces and so whether a refused feed is by design.
+    clusterReachable && !authorityLost && !syncReport.isPending,
+    !readerScope.clusterWide,
+  );
   const reportedSyncReason = syncReport.isError ? kubernetesFailureCode(syncReport.error) ?? reportFailure.class
     ?? (syncReport.error instanceof ApiError && syncReport.error.status === 504 ? "request_timeout" : undefined)
     : health.state === "failed" || health.state === "degraded" ? health.problems.map(problem => problem.error).join(" ") || syncReport.data?.class
@@ -891,24 +1011,48 @@ function KubernetesDashboard() {
     : undefined;
   const usageAccessDenied = usage.error instanceof ApiError && [401, 403].includes(usage.error.status);
   const workloadsAccessDenied = overviewAccessDenied || workloads.error instanceof ApiError && [401, 403].includes(workloads.error.status);
+  const workloadsRefreshFailed = Boolean(workloads.data) && workloads.isError && !workloadsAccessDenied && !workloadCursorExpired && !workloadCursorReset;
   const nodesAccessDenied = overviewAccessDenied || nodes.error instanceof ApiError && [401, 403].includes(nodes.error.status);
   const aggregateUsage = usageAggregate(usageAccessDenied ? undefined : usage.data, overview.data);
-  // The sync strip's age sentence describes the data in front of the reader. A
-  // cold reload has none — every read fails at once — so the page says whether
-  // anything was actually loaded for that sentence to be about.
+  const metricsMissing = !usage.isError && metricsApiMissing(usage.data);
+  const metricsSyncing = !usage.isError && metricsState(usage.data) === "syncing";
+  // A connector that may not read the Metrics API is a permission gap like any
+  // other kind, named calmly in the top-bar details.
+  const metricsRefused = !usage.isError && metricsState(usage.data) === "forbidden"
+    ? [{ kind: "CPU and memory usage", error: "forbidden", reason: "permission denied" }] : [];
+  // The top-bar sync status dates the data in front of the reader. A cold
+  // reload has none — every read fails at once — so the page says whether
+  // anything was actually loaded for that date to be about.
   const dataOnScreen = !authorityLost && overview.data !== undefined;
+  // A published cluster with nothing on screen once the reads have settled —
+  // access lost, or the overview answered with nothing — gets the full failure
+  // panel in place of the overview skeleton, which would otherwise never end.
+  // Any other view reads its own data and names its own failures, so a failed
+  // overview read never replaces what that view has loaded.
+  const syncPanelDataOnScreen = !authorityLost
+    && (overview.isPending || overview.data !== undefined || clusterQueriesEnabled && viewDataOnScreen);
+  // A reconnect in progress keeps the page as it is and says so calmly.
+  const reconnecting = kubernetesReconnecting(overview.error) || reportReconnecting;
+  const syncPanelShown = !syncReport.isPending && !reconnecting && (health.state === "failed" || health.state === "degraded")
+    && (health.firstReadyAt === undefined || !syncPanelDataOnScreen);
   // The coverage marker explains data that is on screen. While the sync is not
   // healthy nothing is on screen, and the blocking surface names the failures.
   // A refused broken-issues read degrades only the broken count. Cluster-wide
   // denial is the overview's own failure and keeps its blocking state.
   const brokenIssuesDenial = !overviewAccessDenied && brokenIssues.error instanceof ApiError && [401, 403].includes(brokenIssues.error.status)
-    ? [{ scope: "Broken issues", class: brokenIssues.error.status === 401 ? "unauthorized" : "forbidden" }]
+    ? [{ scope: "Broken issues", class: brokenIssues.error.status === 401 ? "unauthorized" : "forbidden", message: brokenIssues.error.status === 401 ? "Broken issues could not be read because the cluster rejected the connector's credential." : "Broken issues are not readable with this connector's permissions." }]
     : [];
+  const notCollected = notCollectedKinds(syncReport.isError && !reportPassing ? undefined : syncReport.data?.not_collected);
+  const notCollectedKey = notCollected.join("\u0000");
+  const partialByDesign = !readerScope.clusterWide || Boolean(health.namespaceScoped?.length);
+  // What the views read about this identity's reach: the namespaces, whether a
+  // partial answer is by design, and the kinds never collected.
+  const readerView = useMemo(() => ({ ...readerScope, partialByDesign, notCollected: notCollectedKey ? notCollectedKey.split("\u0000") : [] }), [readerScope, partialByDesign, notCollectedKey]);
   const overviewWarningMessages = view === "overview" && clusterQueriesEnabled ? [
     ...failureWarnings(overview.data?.partial_failures).map((warning) => warning.content),
     ...timelineWarnings(overviewAccessDenied ? undefined : brokenIssues.data, overviewAccessDenied ? undefined : overviewChanges).map((warning) => warning.content),
     ...failureWarnings(brokenIssuesDenial).map((warning) => warning.content),
-  ] : [];
+  ] : view === "issues" && clusterQueriesEnabled ? issuesPageWarnings : [];
   if (clusterUnavailable) return <p role="status" className="p-4 text-sm text-sev-warning">This cluster is no longer available.</p>;
   if (connectorUndecided) {
     return (
@@ -928,8 +1072,14 @@ function KubernetesDashboard() {
             <div className="min-w-0 flex-1">
               <h1 id="kubernetes-connector-title" className="text-base font-semibold text-ink-50">Kubernetes connector</h1>
               <StateBadge state="needs_integration" />
-              <p className="mt-3 text-sm text-ink-300">Kubernetes connector is not configured.</p>
+              {connectorDetail
+                ? <div data-connector-detail={connectorDetail.code} className="mt-3 space-y-1 text-sm">
+                  <p className="text-ink-200">{connectorDetail.message}</p>
+                  {connectorDetail.action && <p className="text-ink-300">{connectorDetail.action}</p>}
+                </div>
+                : <p className="mt-3 text-sm text-ink-300">Kubernetes connector is not configured.</p>}
               <div className="mt-4 flex flex-wrap gap-2">
+                <a className="btn" href={kubernetesQuickstartUrl} target="_blank" rel="noopener noreferrer">Quickstart <ExternalLink size={13} aria-hidden="true" /></a>
                 <a className="btn" href="https://docs.versusincident.com/#/agent/connectors/kubernetes" target="_blank" rel="noopener noreferrer">Documentation <ExternalLink size={13} aria-hidden="true" /></a>
                 <button type="button" className="btn" onClick={refreshAll} disabled={overview.isFetching}><RefreshCw size={13} aria-hidden="true" className={overview.isFetching ? "animate-spin" : undefined} />Check connection</button>
               </div>
@@ -941,12 +1091,17 @@ function KubernetesDashboard() {
   }
   return (
     <KubernetesFirstReadyContext.Provider value={health.firstReadyAt}>
+    <KubernetesNamespaceAccessContext.Provider value={readerView}>
     <CrashLogNavigationContext.Provider value={crashLogNavigation}>
     <main className="relative min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto">
       <TopBar
         title="Kubernetes"
         actions={
-          <div className="flex items-center gap-1">
+          // Below sm the top bar stacks its actions on their own row. This
+          // group takes the room the row has left instead of its text width,
+          // so a long sync status truncates in place and never pushes the
+          // theme button to another line or moves the page.
+          <div data-kubernetes-topbar-status className="flex min-w-0 flex-1 basis-0 items-center justify-end gap-1 sm:flex-none sm:basis-auto">
             {multiple && <><Link to="/agent/kubernetes" className="btn">Clusters</Link><select aria-label="Cluster" className="input h-8 w-32 min-w-0 py-0 text-xs sm:w-48" value={cluster} onChange={(event) => {
               const next = new URLSearchParams(window.location.search);
               next.set("cluster", event.target.value);
@@ -959,8 +1114,21 @@ function KubernetesDashboard() {
               streamState={streamState}
               syncReason={reportedSyncReason}
               syncState={commitSync?.state}
-              ageSeconds={syncReport.isError ? reportFailure.ageSeconds : indexStatus?.age_s}
+              ageSeconds={snapshotAge ?? grownAge ?? (syncReport.isError ? reportFailure.ageSeconds : indexStatus?.age_s)}
+              refreshNote={reportRefresh?.text}
+              refreshRetryAt={statusRetryAt}
+              statusStaleSeconds={statusStaleSeconds}
+              statusUnavailable={statusUnavailable}
               lastSyncedAt={overview.data?.observed_at}
+              dataOnScreen={dataOnScreen}
+              problems={health.problems}
+              staleSeconds={health.staleSeconds}
+              onRetry={refreshAll}
+              retrying={overview.isRefetching}
+              readableNamespaces={health.readableNamespaces}
+              unreadable={syncReport.isPending ? [] : [...health.unreadable, ...metricsRefused]}
+              notCollected={notCollected}
+              namespaceScoped={syncReport.isPending ? [] : health.namespaceScoped}
               title={syncReport.data && !syncReport.isError ? `Cluster sync ${health.state} across ${syncReport.data.total_kinds} resource types` : "Kubernetes index status unavailable"}
             />
             <CoverageMarker reasons={overviewWarningMessages} />
@@ -970,7 +1138,7 @@ function KubernetesDashboard() {
               disabled={overview.isRefetching}
               aria-label="Refresh Kubernetes data"
               title="Refresh Kubernetes data"
-              className="inline-flex size-9 items-center justify-center rounded-control text-ink-300 hover:bg-ink-700 hover:text-ink-100 disabled:opacity-50"
+              className="inline-flex size-9 shrink-0 items-center justify-center rounded-control text-ink-300 hover:bg-ink-700 hover:text-ink-100 disabled:opacity-50"
             >
               <RefreshCw
                 size={15}
@@ -982,28 +1150,9 @@ function KubernetesDashboard() {
       />
       <div className="kubernetes-explorer-content mx-auto min-w-0 max-w-7xl space-y-3 overflow-x-hidden p-3 sm:space-y-5 sm:p-6" data-drawer={clusterReachable && selected !== null ? "open" : undefined}>
         {multiple && <nav aria-label="Cluster breadcrumb" className="flex min-w-0 items-center gap-2 text-xs text-ink-400"><Link to="/agent/kubernetes" className="text-link">Clusters</Link><ChevronRight size={12} className="shrink-0" /><span className="truncate text-ink-200">{clusters.find((entry) => entry.id === cluster)?.display_name || cluster}</span></nav>}
-        <nav role="tablist" aria-label="Kubernetes views" className="flex min-w-0 gap-1 overflow-x-auto rounded-card border border-ink-500/60 bg-surface p-1 shadow-card" onKeyDown={(event) => {
-          if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
-          event.preventDefault();
-          const current = kubernetesExplorerTabs.findIndex((item) => item.id === view);
-          const offset = event.key === "ArrowRight" ? 1 : -1;
-          const next = kubernetesExplorerTabs[(current + offset + kubernetesExplorerTabs.length) % kubernetesExplorerTabs.length];
-          selectView(next.id);
-          window.requestAnimationFrame(() => document.getElementById(`kubernetes-tab-${next.id}`)?.focus());
-        }}>
-          {kubernetesExplorerTabs.map((item) => {
-            const TabIcon = explorerTabIcons[item.id];
-            const active = view === item.id;
-            return (
-              <button type="button" id={`kubernetes-tab-${item.id}`} role="tab" aria-controls="kubernetes-view-panel" aria-selected={active} tabIndex={active ? 0 : -1} onClick={() => selectView(item.id)} key={item.id} className={`inline-flex shrink-0 items-center gap-1.5 rounded-control px-3 py-1.5 text-xs font-medium transition-colors duration-150 ${active ? "bg-accent-subtle text-ink-50 shadow-card ring-1 ring-inset ring-accent/40" : "text-ink-300 hover:bg-ink-600/50 hover:text-ink-100"}`}>
-                <TabIcon size={13} aria-hidden="true" className={active ? "text-link" : "text-ink-400"} />
-                {item.label}
-              </button>
-            );
-          })}
-        </nav>
+        <KubernetesViewTabs view={view} onSelect={selectView} />
         <div role="tabpanel" id="kubernetes-view-panel" aria-labelledby={`kubernetes-tab-${view}`} className="space-y-3 sm:space-y-5">
-        {(overview.isPending || overviewWarming && !overview.data && Boolean(health.firstReadyAt)) && (
+        {!syncPanelShown && (overview.isPending || overviewWarming && !overview.data && Boolean(health.firstReadyAt)) && (
           <div aria-label="Loading Kubernetes overview">
             <SkCard lines={4} />
           </div>
@@ -1012,15 +1161,18 @@ function KubernetesDashboard() {
             without an overview: a read that cannot answer must never leave the
             tab blank. */}
         {!overview.isPending && syncReport.isPending && <div role="status" aria-label="Loading cluster sync status"><SkCard lines={4} /></div>}
-        {!overview.isPending && <KubernetesUnreadableNote kinds={health.unreadable} />}
-        {(!overview.isPending || authorityLost) && !syncReport.isPending && <KubernetesSyncHealthSurface
+        {(!overview.isPending || authorityLost || syncPanelShown) && !syncReport.isPending && <KubernetesSyncHealthSurface
           health={health}
           onRetry={refreshAll}
           retrying={overview.isRefetching}
-          dataOnScreen={dataOnScreen}
+          dataOnScreen={syncPanelDataOnScreen || reconnecting}
+          connectorDetail={connectorDetail}
           cluster={clusters.find((entry) => entry.id === cluster)?.display_name || cluster || overview.data?.cluster_id}
         />}
-        {view === "overview" && overview.isError && !overviewWarming && (!overview.data || overviewAccessDenied) && (
+        {reconnecting && <p role="status" data-kubernetes-reconnecting className="flex items-center gap-2 rounded-card border border-ink-600 bg-ink-800/60 px-3 py-2 text-xs text-ink-300">
+          <RefreshCw size={12} aria-hidden="true" className="animate-spin motion-reduce:animate-none" />{reconnectingMessage}
+        </p>}
+        {view === "overview" && !syncPanelShown && !reconnecting && overview.isError && !overviewWarming && (!overview.data || overviewAccessDenied) && (
           <RetryableError
             error={overview.error}
             onRetry={() => overview.refetch()}
@@ -1038,8 +1190,10 @@ function KubernetesDashboard() {
               <span aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 h-0.5 bg-gradient-to-r from-accent via-accent/40 to-transparent" />
               <ClusterHealthHeader
                 overview={overview.data}
-                broken={brokenIssues.data && !incompleteKubernetesSnapshot(brokenIssues.data) ? brokenIssues.data.broken?.total : brokenIssues.data?.items.length ? brokenIssues.data.broken?.total : undefined}
+                broken={countsKnown(readerView, brokenIssues.data) ? brokenIssues.data?.broken?.total : brokenIssues.data?.items.length ? brokenIssues.data.broken?.total : undefined}
+                readableNamespaces={readerScope.clusterWide ? undefined : readerScope.namespaces}
                 countCapped={brokenIssues.data?.count_capped}
+                issueWarnings={issueCounts.data && (issueCounts.data.items.length > 0 || countsKnown(readerView, issueCounts.data, issueCounts.isError)) ? issueCounts.data.totals?.warning ?? 0 : undefined}
                 sync={{ state: health.state, age_s: health.ageSeconds ?? NaN, partial: health.state !== "ready" }}
                 onOpenIssues={() => selectView("issues")}
               />
@@ -1110,7 +1264,11 @@ function KubernetesDashboard() {
               />
             </div>
 
-            <div className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-card border border-ink-500/50 bg-surface/70 px-4 py-2.5 text-xs text-ink-300">
+            {/* A cluster with no Metrics API gets one calm setup line in place
+                of a strip of "unavailable" values. */}
+            {metricsMissing
+              ? <div className="rounded-card border border-ink-500/50 bg-surface/70 px-4 py-2.5"><KubernetesMetricsServerNotice /></div>
+              : <div className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-card border border-ink-500/50 bg-surface/70 px-4 py-2.5 text-xs text-ink-300">
               <span className="inline-flex items-center gap-1.5">
                 <Activity size={13} className={aggregateUsage.fresh ? "text-sev-ok" : "text-ink-400"} aria-hidden="true" />
                 Metrics {aggregateUsage.availability}
@@ -1121,10 +1279,10 @@ function KubernetesDashboard() {
               </span>
               <span>Aggregate {formatCPU(aggregateUsage.cpu)} CPU, {formatMemory(aggregateUsage.memory)} memory</span>
               <span role="status">
-                {usage.isPending
+                {usage.isPending || metricsSyncing
                   ? "Loading usage snapshot"
                   : usage.isError
-                    ? aggregateUsage.fromOverview ? "Usage snapshot unavailable; using overview snapshot" : "Usage snapshot unavailable"
+                    ? usageRefreshNote(usage.error, { kept: Boolean(usage.data) && !usageAccessDenied, fromOverview: Boolean(aggregateUsage.fromOverview) })
                     : `Usage ${aggregateUsage.availability === "unavailable" ? "unavailable" : aggregateUsage.fresh ? "fresh" : "stale"}; ${usage.data?.pod_metrics?.complete === true ? usage.data.pod_metrics.total : "Unavailable"} pod metrics; ${usage.data?.node_metrics?.complete === true ? usage.data.node_metrics.total : "Unavailable"} node metrics${usage.data?.truncated ? "; sample list partial" : ""}${aggregateUsage.incomplete ? aggregateUsage.fromOverview ? "; latest metrics source incomplete; using overview snapshot" : "; metrics source incomplete; aggregate unavailable" : ""}`}
               </span>
               {aggregateUsage.observedAt && (
@@ -1133,7 +1291,7 @@ function KubernetesDashboard() {
                   {new Date(aggregateUsage.observedAt).toLocaleString()}
                 </span>
               )}
-            </div>
+            </div>}
 
           </>
         )}
@@ -1147,7 +1305,11 @@ function KubernetesDashboard() {
             title="Workloads"
             icon={<Boxes size={16} />}
             trailing={
-              <span className="text-xs text-ink-400">
+              workloadsRefreshFailed
+                // A failed refresh is named in place of the total, on the
+                // header's one line, so the list below never moves.
+                ? <span role="status" data-workloads-refresh-note title={listRefreshNote(workloads.error)} className="min-w-0 truncate text-xs text-ink-300">{listRefreshNote(workloads.error)}</span>
+                : <span className="text-xs text-ink-400">
                 {workloadsAccessDenied ? "Inventory unavailable" : !workloads.data ? workloads.isPending || workloadWarming ? "Loading inventory" : "Inventory unavailable" : workloads.data.counts && !unknownWorkloadCounts.length ? `${workloadTotal} total` : "Count unavailable"}
               </span>
             }
@@ -1176,7 +1338,6 @@ function KubernetesDashboard() {
             <KindTabs label="Workload kind" kinds={workloadKindOptions} counts={workloadsAccessDenied ? {} : workloadCounts} allKnown={!unknownWorkloadCounts.length} selected={workloadKind} onSelect={setWorkloadKind} />
             {workloadCursorExpired && <p role="status" className="px-4 py-2 text-xs text-sev-warning">This inventory page expired or its filters changed. Restart paging.<button type="button" className="ml-2 text-link" onClick={workloadPaging.resetPage}>Restart inventory paging</button></p>}
             {workloadCursorReset === "notice" && <ListChangedNotice onBack={workloadPaging.resetPage} />}
-            {workloads.data && workloads.isError && !workloadsAccessDenied && !workloadCursorExpired && !workloadCursorReset && <p role="status" className="px-4 py-2 text-xs text-sev-warning">Resource inventory refresh is unavailable. Showing the last authorized observation.</p>}
             {(workloads.isPending || workloadWarming && !workloads.data) && (
               <div className="p-4">
                 <SkCard lines={4} />
@@ -1305,7 +1466,7 @@ function KubernetesDashboard() {
         </SectionFrame>
         )}
         {!["overview", "resources", "nodes"].includes(view) && clusterQueriesEnabled && (
-          <KubernetesExplorerTabContent tab={view} onSelectResource={selectResource} clusterId={overview.data?.cluster_id} />
+          <KubernetesExplorerTabContent tab={view} onSelectResource={selectResource} clusterId={overview.data?.cluster_id} onPageWarnings={setIssuesPageWarnings} />
         )}
         </div>
       </div>
@@ -1317,12 +1478,12 @@ function KubernetesDashboard() {
         appearance="resource"
         expandable
         headingLabel={selected ? `${selected.kind} ${selected.namespace ? `${selected.namespace}/` : ""}${selected.name}` : undefined}
-        headerActions={clusterQueriesEnabled && selected && (
+        headerActions={clusterQueriesEnabled && selected && !detailMissing && (
           <button type="button" aria-label="Investigate" title="Investigate" className="btn btn-primary" onClick={() => {
             if (!selected) return;
             const query = new URLSearchParams({ provider: "kubernetes", cluster: cluster ?? overview.data?.cluster_id ?? "", resource_id: selected.resource_id, name: selected.name, include_changes: "true" });
             if (selected.namespace) query.set("namespace", selected.namespace);
-            const uid = detail.data?.resource.uid ?? selected.uid;
+            const uid = detailResource?.uid ?? selected.uid;
             if (uid) query.set("uid", uid);
             navigate(`/agent/chat?${query}`);
           }}>
@@ -1331,7 +1492,7 @@ function KubernetesDashboard() {
         )}
         title={
           selected && clusterQueriesEnabled
-            ? <ResourceHeader resource={!detail.isError && detail.data?.resource || selected} workload={!workloadDetail.isError ? workloadDetail.data : undefined} />
+            ? <ResourceHeader resource={detailResource || selected} workload={!workloadDetail.isError ? workloadDetail.data : undefined} />
             : "Resource detail"
         }
       >
@@ -1339,7 +1500,8 @@ function KubernetesDashboard() {
           health={health}
           onRetry={refreshAll}
           retrying={overview.isRefetching}
-          dataOnScreen={dataOnScreen}
+          dataOnScreen={syncPanelDataOnScreen || reconnecting}
+          connectorDetail={connectorDetail}
           cluster={clusters.find((entry) => entry.id === cluster)?.display_name || cluster || overview.data?.cluster_id}
         /></div>}
         {clusterQueriesEnabled && selected && <div className="resource-detail-content" data-workload={["Deployment", "StatefulSet"].includes(selected.kind)}>
@@ -1369,20 +1531,23 @@ function KubernetesDashboard() {
           </div>
           <div role="tabpanel" className="resource-tabpanel" data-view={drawerTab} id="kubernetes-drawer-panel" aria-labelledby={`kubernetes-drawer-tab-${drawerTab}`}>
           {(detail.isPending || (workloadDetailEnabled && workloadDetail.isPending)) && <ResourcePreparing resource={selected} readingRelated={!detail.isPending} />}
-          {detail.isError && <RetryableError error={detail.error} onRetry={() => detail.refetch()} retrying={detail.isRefetching} context="Couldn't load resource detail" />}
-          {detail.data && !detail.isError && <>
+          {detailGone && <p role="status" className="p-4 text-sm text-ink-300">This {selected.kind} no longer exists in the cluster. It may have been deleted or replaced.</p>}
+          {detailUnavailable && <p role="status" className="p-4 text-sm text-ink-300">This {selected.kind} is unavailable. It may have been deleted, or its kind is not read by this connector.</p>}
+          {detailDenied && <p role="status" className="p-4 text-sm text-ink-300">This {selected.kind} can't be read with the current access to this cluster.</p>}
+          {detail.isError && !detailMissing && <RetryableError error={detail.error} onRetry={() => detail.refetch()} retrying={detail.isRefetching} context="Couldn't load resource detail" />}
+          {detail.data && detailResource && <>
             <div hidden={drawerTab !== "overview"} className="resource-overview space-y-4">
-              <ResourceMetrics resource={detail.data.resource} workload={workloadDetail.isError ? undefined : workloadDetail.data} liveSamples={liveMetrics} onCrash={openCrashLogs} />
-              <ResourceFacts resource={detail.data.resource} workload={workloadDetail.isError ? undefined : workloadDetail.data} onOpen={selectResource} />
+              <ResourceMetrics resource={detailResource} workload={workloadDetail.isError ? undefined : workloadDetail.data} liveSamples={liveMetrics} onCrash={openCrashLogs} />
+              <ResourceFacts resource={detailResource} workload={workloadDetail.isError ? undefined : workloadDetail.data} onOpen={selectResource} />
             </div>
             {drawerTab === "events" && <ResourceEvents events={detail.data.events ?? []} />}
-            {drawerTab === "yaml" && <ResourceYaml resource={detail.data.resource} />}
-            {drawerTab === "related" && <ResourceRelations resource={detail.data.resource} related={detail.data.related_resources} onOpen={selectResource} />}
-            {drawerTab === "timeline" && <ResourceTimeline resource={detail.data.resource} onCrash={openCrashLogs} />}
+            {drawerTab === "yaml" && <ResourceYaml resource={detailResource} />}
+            {drawerTab === "related" && <ResourceRelations resource={detailResource} related={detail.data.related_resources} onOpen={selectResource} />}
+            {drawerTab === "timeline" && <ResourceTimeline resource={detailResource} onCrash={openCrashLogs} />}
           </>}
           {/* Logs read straight from the list row, so the tab paints without
               waiting for the describe call to finish. */}
-          {canStreamLogs(selected) ? <div hidden={drawerTab !== "overview" && drawerTab !== "logs"} className="resource-log-slot" data-full={drawerTab === "logs"}><PodLogViewer key={`${cluster}:${selected.resource_id}/${selected.namespace}/${selected.name}/${selected.uid ?? ""}`} resource={logViewResource(selected, detail.data?.resource)} compact={drawerTab !== "logs"} onOpenFull={() => selectDrawerTab("logs")} previousRequest={previousLogRequest} /></div> : drawerTab === "logs" && <p className="text-xs text-ink-400">Live logs are available for Pods, Deployments and StatefulSets.</p>}
+          {!detailMissing && (canStreamLogs(selected) ? <div hidden={drawerTab !== "overview" && drawerTab !== "logs"} className="resource-log-slot" data-full={drawerTab === "logs"}><PodLogViewer key={`${cluster}:${selected.resource_id}/${selected.namespace}/${selected.name}/${selected.uid ?? ""}`} resource={logViewResource(selected, detailResource)} compact={drawerTab !== "logs"} onOpenFull={() => selectDrawerTab("logs")} previousRequest={previousLogRequest} resourcePending={detail.isLoading} /></div> : drawerTab === "logs" && <p className="text-xs text-ink-400">Live logs are available for Pods, Deployments and StatefulSets.</p>)}
           </div>
         </div>}
       </PeekPanel>
@@ -1401,8 +1566,41 @@ function KubernetesDashboard() {
       />}
     </main>
     </CrashLogNavigationContext.Provider>
+    </KubernetesNamespaceAccessContext.Provider>
     </KubernetesFirstReadyContext.Provider>
   );
+}
+
+/**
+ * The explorer's view tabs. On a narrow screen the rail scrolls sideways: the
+ * active tab is kept in view and an edge that still hides tabs fades out, so a
+ * label cut by the edge always reads as "more this way".
+ */
+function KubernetesViewTabs({ view, onSelect }: { view: KubernetesExplorerTab; onSelect: (next: KubernetesExplorerTab) => void }) {
+  const rail = useScrollRail<HTMLElement>(view);
+  const mask = scrollRailMask(rail.edges);
+  return <div className="min-w-0 rounded-card border border-ink-500/60 bg-surface shadow-card">
+    <nav ref={rail.ref} role="tablist" aria-label="Kubernetes views" data-overflow-start={rail.edges.start || undefined} data-overflow-end={rail.edges.end || undefined} className="flex min-w-0 gap-1 overflow-x-auto p-1" style={mask ? { maskImage: mask, WebkitMaskImage: mask } : undefined} onKeyDown={(event) => {
+      if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
+      event.preventDefault();
+      const current = kubernetesExplorerTabs.findIndex((item) => item.id === view);
+      const offset = event.key === "ArrowRight" ? 1 : -1;
+      const next = kubernetesExplorerTabs[(current + offset + kubernetesExplorerTabs.length) % kubernetesExplorerTabs.length];
+      onSelect(next.id);
+      window.requestAnimationFrame(() => document.getElementById(`kubernetes-tab-${next.id}`)?.focus());
+    }}>
+      {kubernetesExplorerTabs.map((item) => {
+        const TabIcon = explorerTabIcons[item.id];
+        const active = view === item.id;
+        return (
+          <button type="button" id={`kubernetes-tab-${item.id}`} role="tab" aria-controls="kubernetes-view-panel" aria-selected={active} tabIndex={active ? 0 : -1} onClick={() => onSelect(item.id)} key={item.id} className={`inline-flex shrink-0 items-center gap-1.5 rounded-control px-3 py-1.5 text-xs font-medium transition-colors duration-150 ${active ? "bg-accent-subtle text-ink-50 shadow-card ring-1 ring-inset ring-accent/40" : "text-ink-300 hover:bg-ink-600/50 hover:text-ink-100"}`}>
+            <TabIcon size={13} aria-hidden="true" className={active ? "text-link" : "text-ink-400"} />
+            {item.label}
+          </button>
+        );
+      })}
+    </nav>
+  </div>;
 }
 
 function CommandPalette({
@@ -1436,9 +1634,9 @@ function CommandPalette({
       <div id="kubernetes-palette-results" role="listbox" className="max-h-[65vh] overflow-y-auto">
         {matchingTabs.length > 0 && <div className="border-b border-ink-700 p-2"><p className="px-2 py-1 text-2xs uppercase text-ink-400">Views</p>{matchingTabs.map((tab) => <button type="button" role="option" aria-selected="false" className="block w-full rounded-control px-3 py-2 text-left text-sm text-ink-200 hover:bg-ink-800" onClick={() => onSelectView(tab.id)} key={tab.id}>{tab.label}</button>)}</div>}
         {!query.trim() && recent.length > 0 && <div className="border-b border-ink-700 p-2"><p className="px-2 py-1 text-2xs uppercase text-ink-400">Recent resources</p>{recent.map((item) => <button type="button" role="option" aria-selected="false" className="block w-full truncate rounded-control px-3 py-2 text-left text-xs text-ink-200 hover:bg-ink-800" onClick={() => onRecent(item)} key={item}>{item}</button>)}</div>}
-        {loading && <p role="status" className="p-4 text-xs text-ink-400">Searching discovered resources.</p>}
+        {loading && <p role="status" className="p-4 text-xs text-ink-300">Searching discovered resources.</p>}
         {results.map((resource) => <button type="button" role="option" aria-selected="false" className="flex w-full items-center justify-between gap-3 border-b border-ink-700 px-4 py-3 text-left hover:bg-ink-800" onClick={() => onSelectResource(resource)} key={`${resource.resource_id}:${resource.namespace}:${resource.name}`}><span className="min-w-0"><span className="block truncate text-sm text-ink-100">{resource.name}</span><span className="block truncate text-2xs text-ink-400">{resource.kind} {resource.namespace || "Cluster scope"}</span></span><span className="pill">Open</span></button>)}
-        {query.trim() && !loading && results.length === 0 && <p role="status" className="p-4 text-xs text-ink-400">No matching resources found.</p>}
+        {query.trim() && !loading && results.length === 0 && <p role="status" className="p-4 text-xs text-ink-300">No matching resources found.</p>}
       </div>
       <p className="border-t border-ink-700 px-4 py-2 text-2xs text-ink-400">Search uses projected names and metadata only.</p>
     </section>
@@ -1643,6 +1841,8 @@ function ClusterHealthHeader({
   countCapped,
   sync,
   onOpenIssues,
+  readableNamespaces,
+  issueWarnings,
 }: {
   overview: {
     observed_at: string;
@@ -1657,9 +1857,16 @@ function ClusterHealthHeader({
   broken?: number;
   countCapped?: boolean;
   sync?: { state: string; age_s: number; partial: boolean };
+  /** Present for a namespace-only identity: the namespaces this overview covers. */
+  readableNamespaces?: string[];
+  /** Warning issues as the Issues view counts them; undefined while unknown. */
+  issueWarnings?: number;
 }) {
-  const partial = Boolean(failureWarnings(overview.partial_failures).length) || Boolean(sync?.partial);
-  const syncLabel = sync?.state === "failed" ? "Sync failed" : sync?.state === "degraded" ? "Sync degraded" : !isZeroTime(overview.observed_at) ? `Snapshot ${Math.max(0, Math.round((Date.now() - Date.parse(overview.observed_at)) / 1000))}s ago` : "Snapshot unavailable";
+  const namespaceOnly = readableNamespaces !== undefined;
+  // A namespace-only identity cannot read cluster-scoped kinds by design, so
+  // that gap alone does not mark the overview as partial.
+  const partial = Boolean(failureWarnings(overview.partial_failures?.filter((failure) => !namespaceOnly || !["namespace_scope", "forbidden"].includes(failure.class))).length) || Boolean(sync?.partial);
+  const syncLabel = sync?.state === "failed" || sync?.state === "degraded" ? syncFailureLabel(sync.state === "failed" ? "failed" : "degraded", { onScreen: true, time: syncDataTime(overview.observed_at, sync.age_s) }) : namespaceOnly ? namespaceAccessLabel(readableNamespaces) : !isZeroTime(overview.observed_at) ? `Snapshot ${Math.max(0, Math.round((Date.now() - Date.parse(overview.observed_at)) / 1000))}s ago` : "Snapshot unavailable";
   const observed = Date.parse(overview.observed_at);
   return (
     <header className="relative grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2 px-3 py-2 sm:flex sm:flex-wrap sm:justify-between sm:px-4 sm:py-3">
@@ -1668,24 +1875,28 @@ function ClusterHealthHeader({
           <ShipWheel size={18} aria-hidden="true" />
         </span>
         <div className="min-w-0">
-          <h2 className="flex flex-wrap items-center gap-1 text-xs font-semibold text-ink-50 sm:gap-2 sm:text-sm">
-            Cluster health
-            <span className={`pill ${!partial && sync?.state === "ready" ? "pill-good" : "text-ink-300"}`}>
-              {syncLabel}
+          <h2 className="flex min-w-0 items-center gap-1 text-xs font-semibold text-ink-50 sm:gap-2 sm:text-sm">
+            <span className="shrink-0">Cluster health</span>
+            {/* One line at every width: a long state truncates, with the full
+                words in its title, instead of wrapping and moving the cards. */}
+            <span data-cluster-health-state title={syncLabel} className={`pill min-w-0 max-w-full ${!partial && sync?.state === "ready" ? "pill-good" : "text-ink-300"}`}>
+              <span className="truncate">{syncLabel}</span>
             </span>
           </h2>
           <p className="mt-0.5 text-2xs text-ink-400">
             {Number.isFinite(observed)
-              ? isZeroTime(overview.observed_at) ? "Snapshot unavailable" : `Snapshot ${new Date(observed).toLocaleTimeString([], { hour12: false })}`
+              ? isZeroTime(overview.observed_at) ? "Snapshot unavailable" : `Snapshot ${datedClockTime(new Date(observed), Date.now(), { hour12: false })}`
               : "Snapshot time not reported"}
           </p>
         </div>
       </div>
       <div className="grid grid-cols-[auto_auto] items-center gap-x-2 gap-y-1 sm:flex sm:flex-wrap sm:gap-2">
-      <button type="button" className={`pill ${broken ? "pill-bad" : ""}`} onClick={onOpenIssues}>{broken === undefined ? "Broken unknown" : `${historyCount(broken, countCapped)} broken`}</button>
-      <button type="button" className="pill pill-warn col-start-1 row-start-2" onClick={onOpenIssues}>{overview.warnings} warnings</button>
+      {/* A namespace-only identity has no cluster-wide count to call unknown:
+          its count covers the namespaces it reads, or is left out. */}
+      {(broken !== undefined || !namespaceOnly) && <button type="button" className={`pill ${broken ? "pill-bad" : ""}`} onClick={onOpenIssues}>{broken === undefined ? "Broken unknown" : `${historyCount(broken, countCapped)} broken`}</button>}
+      {issueWarnings !== undefined && <button type="button" data-warnings-chip className={`pill col-start-1 row-start-2 ${issueWarnings > 0 ? "pill-warn" : ""}`} onClick={onOpenIssues}>{issueWarnings} {issueWarnings === 1 ? "warning" : "warnings"}</button>}
       <button type="button" className="col-start-2 row-span-2 row-start-1 inline-flex size-8 items-center justify-center rounded-control hover:bg-ink-600 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent sm:btn sm:w-auto" aria-label="Review issues" title="Review issues" onClick={onOpenIssues}>
-        <AlertTriangle size={13} aria-hidden="true" className="text-sev-warning" />
+        <AlertTriangle size={13} aria-hidden="true" className={issueWarnings || broken ? "text-sev-warning" : "text-ink-400"} />
         <span className="hidden sm:inline">Review issues</span>
         <ChevronRight size={13} aria-hidden="true" className="hidden sm:block" />
       </button>

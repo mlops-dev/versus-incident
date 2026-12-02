@@ -2,6 +2,9 @@ package kubernetes
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
 	"math"
 	"math/big"
 	"sort"
@@ -11,6 +14,8 @@ import (
 	"github.com/VersusControl/versus-incident/pkg/kubernetes/breaklogs"
 	kubebreaks "github.com/VersusControl/versus-incident/pkg/kubernetes/breaks"
 	kubechanges "github.com/VersusControl/versus-incident/pkg/kubernetes/changes"
+	"github.com/VersusControl/versus-incident/pkg/logging"
+	"github.com/VersusControl/versus-incident/pkg/storage"
 )
 
 type SyncStatus struct {
@@ -26,8 +31,11 @@ type SyncStatus struct {
 }
 
 type IssueOptions struct {
-	unpaged        bool
-	captureOnly    bool
+	unpaged     bool
+	captureOnly bool
+	// itemsOnly reads stored issues without their totals; Totals and Broken
+	// of the page are then not filled. For lookups by root only.
+	itemsOnly      bool
 	Since, Until   time.Time
 	Namespace      string
 	Severity       string
@@ -93,14 +101,31 @@ type IssuePage struct {
 	Sync               SyncStatus            `json:"sync"`
 	Broken             BrokenTotals          `json:"broken"`
 	// Total and Limit size the pager: Total counts every item the filters
-	// match, and a non-zero Limit marks Total as present.
-	Total int `json:"total,omitempty"`
-	Limit int `json:"limit,omitempty"`
+	// match, and a non-zero Limit marks Total as present, except on a page
+	// with CountUnknown: a saved-history cursor page is not recounted, so it
+	// carries no Total, Totals or Broken and the client keeps the first page's.
+	Total        int  `json:"total,omitempty"`
+	Limit        int  `json:"limit,omitempty"`
+	CountUnknown bool `json:"count_unknown,omitempty"`
 
 	// Capture is present on pages served from saved history.
 	Capture *CaptureStatus `json:"capture,omitempty"`
 	// resume mints cursors inside the page for callers that show fewer rows.
 	resume snapshotResume
+}
+
+// MarshalJSON leaves the totals out of a page that was not counted, so a
+// client never reads zero totals over a list of occurrences.
+func (page IssuePage) MarshalJSON() ([]byte, error) {
+	type plain IssuePage
+	if !page.CountUnknown {
+		return json.Marshal(plain(page))
+	}
+	return json.Marshal(struct {
+		plain
+		Totals map[string]int `json:"totals,omitempty"`
+		Broken *BrokenTotals  `json:"broken,omitempty"`
+	}{plain: plain(page)})
 }
 
 // ResumeAfter returns the cursor that continues this list after the first
@@ -137,6 +162,8 @@ type TopPage struct {
 	Fresh        bool             `json:"fresh"`
 	Partial      []PartialFailure `json:"partial_failures,omitempty"`
 	Sync         SyncStatus       `json:"sync"`
+	// Metrics is the same one-word Metrics API state the usage answer carries.
+	Metrics string `json:"metrics"`
 }
 
 // Issues returns bounded findings from projected cluster resources.
@@ -172,7 +199,13 @@ func (service *Service) Issues(ctx context.Context, options IssueOptions) (Issue
 	page, err := service.issuesSnapshot(ctx, options)
 	if err == nil && !options.captureOnly {
 		if err = service.pinOpenOccurrences(ctx, &page); err != nil {
-			return IssuePage{}, err
+			if !service.historyOffForNamespaceAccess(ctx, err) {
+				return IssuePage{}, err
+			}
+			// No history is kept for an identity that reads only inside
+			// namespaces, so there is no saved occurrence to pin; the live
+			// issues stand on their own.
+			err = nil
 		}
 	}
 	return page, err
@@ -181,6 +214,13 @@ func (service *Service) Issues(ctx context.Context, options IssueOptions) (Issue
 // pinOpenOccurrences makes live broken items carry the identity and break time
 // of their persisted open occurrence, so a selection built from the live list
 // keeps resolving after the live condition time moves.
+//
+// A history store that is slow or unavailable does not fail the page: the
+// live items stay, unpinned and marked partial, and the page carries one
+// historical_evidence_unavailable entry. After the first such lookup the rest
+// are skipped, so many slow roots cost about one lookup timeout. A caller whose
+// own context ended still gets that error, and authority denials keep failing
+// the page for the caller to decide.
 func (service *Service) pinOpenOccurrences(ctx context.Context, page *IssuePage) error {
 	if service.evidenceStore() == nil {
 		return nil
@@ -191,26 +231,89 @@ func (service *Service) pinOpenOccurrences(ctx context.Context, page *IssuePage)
 			need[issue.Root.UID] = append(need[issue.Root.UID], position)
 		}
 	}
-	for rootUID, positions := range need {
-		lookup, stop := context.WithTimeout(ctx, 500*time.Millisecond)
-		stored, err := service.historicalIssues(lookup, IssueOptions{RootUID: rootUID, Namespace: page.Items[positions[0]].Root.Namespace, Since: time.Now().UTC().Add(-breaklogs.Retention), Until: time.Now().UTC(), Limit: 100})
+	reported, storeDown := false, false
+	markPartial := func() {
+		page.Sync.Partial = true
+		if !reported {
+			reported = true
+			page.Partial = append(page.Partial, PartialFailure{ResourceID: "kubernetes.history", Class: "historical_evidence_unavailable"})
+		}
+	}
+	// Unavailable history cannot authorize a live condition time as an
+	// occurrence selector. Only a decoded open record can.
+	unpin := func(positions []int) {
+		for _, position := range positions {
+			live := &page.Items[position]
+			live.OccurrenceID, live.BrokeAt, live.BrokeAtSource = "", nil, ""
+			live.Partial = true
+		}
+	}
+	// Every root is looked up in one history read, each as its own read of
+	// the last window would answer it.
+	roots := make([]string, 0, len(need))
+	for rootUID := range need {
+		roots = append(roots, rootUID)
+	}
+	sort.Strings(roots)
+	subjects := make([]storage.EvidenceSubject, len(roots))
+	for i, rootUID := range roots {
+		subjects[i] = storage.EvidenceSubject{RootUID: rootUID, Namespace: page.Items[need[rootUID][0]].Root.Namespace}
+	}
+	var pages []IssuePage
+	var failures []error
+	var readErr error
+	// outOfTime is set when the lookup's own bound ran out before the read
+	// finished. That says nothing about the store: the time may have gone to
+	// waiting for a connection in this process.
+	outOfTime := false
+	if len(roots) > 0 {
+		lookup, stop := context.WithTimeout(ctx, openOccurrenceLookupTimeout)
+		now := time.Now().UTC()
+		pages, failures, readErr = service.historicalOpenIssues(lookup, subjects, now.Add(-breaklogs.Retention), now, 100)
+		outOfTime = errors.Is(lookup.Err(), context.DeadlineExceeded)
 		stop()
-		if err != nil {
+	}
+	for index, rootUID := range roots {
+		positions := need[rootUID]
+		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if storeDown {
+			unpin(positions)
+			continue
+		}
+		err := readErr
+		var stored IssuePage
+		if err == nil {
+			stored, err = pages[index], failures[index]
+		}
+		if err != nil {
+			if callerErr := ctx.Err(); callerErr != nil {
+				return callerErr
+			}
+			ranOut := outOfTime && (errors.Is(err, context.DeadlineExceeded) || occurrenceLookupUnavailable(err))
+			if !ranOut && !occurrenceLookupUnavailable(err) {
+				return err
+			}
+			storeDown = true
+			if ranOut {
+				// The live issues stand without their saved occurrences for
+				// this page; only a fault the store reported is a warning.
+				logging.Debugf("kubernetes: cluster %q occurrence lookup ran out of time after %s; live issues listed without their saved occurrences", service.scope.ClusterID, openOccurrenceLookupTimeout)
+			} else {
+				service.logOccurrenceLookupUnavailable()
+			}
+			markPartial()
+			unpin(positions)
+			continue
 		}
 		incomplete := stored.Sync.Partial || stored.Next != ""
 		if incomplete {
-			page.Sync.Partial = true
-			page.Partial = append(page.Partial, PartialFailure{ResourceID: "kubernetes.history", Class: "historical_evidence_unavailable"})
+			markPartial()
+			unpin(positions)
 		}
 		for _, position := range positions {
 			live := &page.Items[position]
-			if incomplete {
-				// Unavailable history cannot authorize a live condition time as
-				// an occurrence selector. A decoded open record below can.
-				live.OccurrenceID, live.BrokeAt, live.BrokeAtSource = "", nil, ""
-				live.Partial = true
-			}
 			for _, item := range stored.Items {
 				if item.Rule == live.Rule && item.Broken && item.ClosedAt == nil && item.BrokeAt != nil && item.OccurrenceID != "" {
 					live.OccurrenceID, live.BrokeAt = item.OccurrenceID, item.BrokeAt
@@ -222,7 +325,30 @@ func (service *Service) pinOpenOccurrences(ctx context.Context, page *IssuePage)
 			}
 		}
 	}
+	if len(need) > 0 && !storeDown {
+		problems().Clear(problemKey(service.scope.OrgID, service.scope.ClusterID, "issue_occurrence_lookup"), "kubernetes: cluster %q saved occurrence lookups answer again", service.scope.ClusterID)
+	}
 	return nil
+}
+
+// occurrenceLookupUnavailable reports whether a failed open-occurrence lookup
+// means the history store could not answer in time (slow, unreachable, or
+// converting its read models), the same store failures issue alerts pause on.
+// An authority denial or an unestablished history is not an availability
+// failure and keeps failing the lookup.
+func occurrenceLookupUnavailable(err error) bool {
+	if errors.Is(err, errHistoryAuthority) || errors.Is(err, errHistoryNotEstablished) || errors.Is(err, errHistoryMismatch) || errors.Is(err, ErrForbidden) || errors.Is(err, ErrUnauthorized) {
+		return false
+	}
+	return isHistoryStoreError(err)
+}
+
+// logOccurrenceLookupUnavailable warns, at most once per throttle window, that
+// live issues are listed without their saved occurrences. A slow, unreachable
+// or converting store shares one cause, so a store flipping between them does
+// not log again at each flip.
+func (service *Service) logOccurrenceLookupUnavailable() {
+	problems().Fail(slog.LevelWarn, problemKey(service.scope.OrgID, service.scope.ClusterID, "issue_occurrence_lookup"), "storage unavailable", "kubernetes: cluster %q live issues are listed without their saved occurrences (storage unavailable); check that the history storage backend is reachable and answering quickly", service.scope.ClusterID)
 }
 
 // Top returns the highest-usage pods or nodes from the Metrics API.
@@ -249,7 +375,7 @@ func (service *Service) Top(ctx context.Context, options TopOptions) (TopPage, e
 		items = usage.Nodes
 		status = usage.NodeMetrics
 	}
-	result := TopPage{Availability: status.Availability, Fresh: status.Fresh, Partial: append([]PartialFailure(nil), usage.Partial...), Sync: SyncStatus{State: "direct", Partial: !status.Fresh || len(usage.Partial) > 0}}
+	result := TopPage{Availability: status.Availability, Fresh: status.Fresh, Partial: append([]PartialFailure(nil), usage.Partial...), Sync: SyncStatus{State: "direct", Partial: !status.Fresh || len(usage.Partial) > 0}, Metrics: usage.Metrics}
 	if usage.Availability == "syncing" {
 		result.Availability, result.Sync = "syncing", service.withSyncProgress(SyncStatus{State: "syncing"})
 		return result, nil

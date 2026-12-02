@@ -20,8 +20,6 @@ import (
 // implement them and register via agent.RegisterTypedBrain. OSS ships the LOG
 // brain (drain-miner catalog Learner + frequency-novelty Detector) as the
 // built-in default; OSS never imports the enterprise implementations.
-//
-// See plans/productization/sre/phase-8-per-type-ai-flow.md §2 for the design.
 // -----------------------------------------------------------------------------
 
 // Observation is one keyed unit a typed pipeline learns/scores for a tick.
@@ -45,6 +43,12 @@ type Observation struct {
 	// only for discovery logging and never affects classification. (Additive
 	// to the design-doc struct.)
 	IsNew bool
+	// Window is how much source time this observation's own signals span,
+	// measured on their timestamps. A learner that turns Frequency into a
+	// rate divides by it when it is longer than one poll (a catch-up read
+	// after a fresh start, a lost cursor or a capped page). Zero means
+	// unknown: use the poll interval.
+	Window time.Duration
 }
 
 // TypedVerdict is the per-type classification of one observation.

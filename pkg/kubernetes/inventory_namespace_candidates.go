@@ -51,7 +51,7 @@ func (service *Service) editNamespaceCandidates(ctx context.Context, cache *inve
 	if !ok {
 		return "namespace_hint_unavailable", ErrInvalidArguments
 	}
-	key := inventoryKey(service.scope) + "/namespace-candidates"
+	key := namespaceCandidatesKey(service.scope)
 	for attempt := 0; attempt < 8; attempt++ {
 		raw, err := provider.ReadBlob(key)
 		if err != nil {
@@ -76,7 +76,11 @@ func (service *Service) editNamespaceCandidates(ctx context.Context, cache *inve
 			return status, nil
 		}
 		won := false
-		err = service.commitCredential(ctx, func() error { var err error; won, err = cas.CompareAndSwapBlob(key, raw, replacement); return err })
+		err = service.commitCredential(ctx, func(ctx context.Context) error {
+			var err error
+			won, err = storage.CompareAndSwapBlobContext(ctx, cas, key, raw, replacement)
+			return err
+		})
 		if err != nil {
 			return "namespace_hint_unavailable", err
 		}
@@ -292,4 +296,10 @@ func recordNamespaceProofs(generation *inventoryGeneration) {
 		}
 	}
 	generation.NamespaceProof = proofs
+}
+
+// namespaceCandidatesKey addresses the namespaces a credential was asked to
+// read, kept so a restart probes them again.
+func namespaceCandidatesKey(scope Scope) string {
+	return "kubernetes/namespace-candidates/" + logIdentity(scope.OrgID+"\x00"+scope.ClusterID+"\x00"+scope.CredentialID)
 }

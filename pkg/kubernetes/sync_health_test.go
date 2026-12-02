@@ -16,6 +16,7 @@ import (
 
 	kubeindex "github.com/VersusControl/versus-incident/pkg/kubernetes/index"
 	"github.com/VersusControl/versus-incident/pkg/storage"
+	"github.com/VersusControl/versus-incident/pkg/tenancy"
 )
 
 // publishInventoryKinds installs one published generation for the service's
@@ -159,6 +160,60 @@ func TestSyncHealthPermissionGapDoesNotBlock(t *testing.T) {
 	}
 	if encoded, err := json.Marshal(health); err == nil {
 		t.Logf("permission gap payload: %s", encoded)
+	}
+}
+
+// A kind the same identity read before and that is denied now waits on an
+// authority check. Until the check ends the cluster is not ready: the kind is
+// pending under its own class, not failing and not a steady permission gap,
+// while every other kind, a steady gap included, keeps its state.
+func TestSyncHealthWaitsOnAPendingAuthorityCheck(t *testing.T) {
+	now := time.Now().UTC()
+	service := NewService(nil, Scope{OrgID: "default", ClusterID: "cluster"}, 0)
+	kinds := fullySyncedKinds(now)
+	kinds["Secret"] = kubeindex.KindStatus{State: "error", Partial: true, Error: "forbidden", LastAttemptAt: now}
+	publishInventoryKinds(t, service, kinds, nil)
+	cache := service.changes.inventories[service.indexScope()]
+	questionInventoryAuthority(cache, inventoryQuestionedKinds{kinds: map[string]bool{"Pod": true}, scoped: map[string]map[string]bool{"shop": {"Deployment": true}}})
+
+	health, err := service.SyncHealth(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if health.State == "ready" || health.State == "error" || health.FailingKinds != 0 {
+		t.Fatalf("a pending authority check reported state=%s failing=%d", health.State, health.FailingKinds)
+	}
+	for _, kind := range []string{"Pod", "Deployment"} {
+		if entry := health.Kinds[kind]; entry.State != "pending" || entry.Error != authorityPendingClass || entry.Partial {
+			t.Fatalf("%s during the check = %+v", kind, entry)
+		}
+	}
+	if health.UnreadableKinds != 1 || health.Unreadable[0].Kind != "Secret" || health.Kinds["Node"].State != "ready" {
+		t.Fatalf("the check changed other kinds: unreadable=%+v node=%+v", health.Unreadable, health.Kinds["Node"])
+	}
+	// Readers still withhold the questioned kind's data while the check runs.
+	if generation, err := service.readInventory(t.Context()); err != nil || generation.View.Kinds["Pod"].Error != "forbidden" {
+		t.Fatalf("questioned kind served during the check: %+v %v", generation.View.Kinds["Pod"], err)
+	}
+
+	// The check ended: a failed cycle is reported as the failure it is.
+	cache.mu.Lock()
+	cache.failed, cache.failedClass = true, "forbidden"
+	cache.mu.Unlock()
+	failed, err := service.SyncHealth(t.Context())
+	if carried, ok := SyncHealthReport(err); ok {
+		failed = carried
+	}
+	if failed.Kinds["Pod"].Error == authorityPendingClass {
+		t.Fatalf("a failed cycle still reports the check as pending: %+v", failed.Kinds["Pod"])
+	}
+
+	// The next publication clears the question and the cluster is ready again.
+	cache.mu.Lock()
+	cache.failed, cache.failedClass, cache.authorityQuestioned = false, "", inventoryQuestionedKinds{}
+	cache.mu.Unlock()
+	if ready, err := service.SyncHealth(t.Context()); err != nil || ready.State != "ready" {
+		t.Fatalf("after the publication state=%s err=%v", ready.State, err)
 	}
 }
 
@@ -438,7 +493,7 @@ func TestSyncHealthKeepsTheFailureClassAndAge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{`"state":"error"`, `"failing_kinds":1`, `"class":"budget_exhausted"`, `"since":"`, `"kinds":{`} {
+	for _, want := range []string{`"state":"partial"`, `"failing_kinds":1`, `"class":"budget_exhausted"`, `"since":"`, `"kinds":{`} {
 		if !strings.Contains(string(encoded), want) {
 			t.Fatalf("payload %s lacks %s", encoded, want)
 		}
@@ -719,7 +774,7 @@ func TestSyncHealthFirstReadySurvivesDegradedReports(t *testing.T) {
 				kinds[kind] = kubeindex.KindStatus{State: "ready", ObservedAt: now.Add(-2 * time.Hour), CompletedAt: now.Add(-2 * time.Hour)}
 			}
 		}},
-		{name: "error", want: "error", with: func(kinds map[string]kubeindex.KindStatus) {
+		{name: "one failing kind", want: "partial", with: func(kinds map[string]kubeindex.KindStatus) {
 			kinds["StatefulSet"] = kubeindex.KindStatus{State: "error", Partial: true, Error: "timeout", LastAttemptAt: now, FailingSince: now}
 		}},
 		{name: "unreadable credential", want: "error", with: func(kinds map[string]kubeindex.KindStatus) {
@@ -782,8 +837,8 @@ func TestSyncHealthFirstReadySurvivesRestart(t *testing.T) {
 		t.Fatalf("the stored generation carries first ready %s, want %s", persisted.FirstReadyAt, stamped)
 	}
 	health := cluster.report(t)
-	if health.State != "error" || !health.FirstReadyAt.Equal(stamped) {
-		t.Fatalf("after restart state = %q first ready = %s, want error at %s", health.State, health.FirstReadyAt, stamped)
+	if health.State != "partial" || !health.FirstReadyAt.Equal(stamped) {
+		t.Fatalf("after restart state = %q first ready = %s, want partial at %s", health.State, health.FirstReadyAt, stamped)
 	}
 }
 
@@ -843,27 +898,7 @@ func TestSyncHealthFirstReadyNeverMovesBackwards(t *testing.T) {
 // metadata carried it looks.
 func stripStoredFirstReady(t *testing.T, provider storage.Provider, scope Scope) {
 	t.Helper()
-	record := leaseRecord(t, provider, scope)
-	key, err := inventoryDataKey(scope, record)
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw, err := provider.ReadBlob(key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	payload := map[string]json.RawMessage{}
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		t.Fatal(err)
-	}
-	delete(payload, "FirstReadyAt")
-	replacement, err := json.Marshal(payload)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := provider.WriteBlob(key, replacement); err != nil {
-		t.Fatal(err)
-	}
+	rewriteStoredHeader(t, provider, scope, func(header map[string]json.RawMessage) { delete(header, "FirstReadyAt") })
 }
 
 // A stored generation can be older than the cluster's own memory of being ready:
@@ -904,8 +939,7 @@ func TestSyncHealthFirstReadySurvivesRestartWithTheWorkerRunning(t *testing.T) {
 	t.Cleanup(cancel)
 	go restarted.inventoryWorker(ctx, cache)
 
-	deadline := time.Now().Add(5 * time.Second)
-	for {
+	for wait := polling(t, "the restarted process never read the cluster's first ready moment"); ; wait.next() {
 		health, err := restarted.SyncHealth(ctx)
 		if err != nil {
 			t.Fatal(err)
@@ -918,10 +952,6 @@ func TestSyncHealthFirstReadySurvivesRestartWithTheWorkerRunning(t *testing.T) {
 		if health.State == "ready" && health.FirstReadyAt.Equal(stamped) {
 			return
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("the restarted process never read the cluster's first ready moment: %+v", health)
-		}
-		time.Sleep(5 * time.Millisecond)
 	}
 }
 
@@ -1037,16 +1067,8 @@ func TestSyncHealthDeadCredentialNeverFabricatesFirstReady(t *testing.T) {
 	if strings.Contains(string(encoded), "first_ready_at") {
 		t.Fatalf("a never ready cluster rendered a first ready time: %s", encoded)
 	}
-	raw, err := cluster.provider.ReadBlob(inventoryKey(cluster.scope))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var record inventoryLeaseRecord
-	if err := json.Unmarshal(raw, &record); err != nil {
-		t.Fatal(err)
-	}
-	if !record.FirstReadyAt.IsZero() {
-		t.Fatalf("the failed read stamped the cluster record at %s", record.FirstReadyAt)
+	if recorded, err := readFirstPublication(cluster.provider, cluster.scope); err != nil || !recorded.IsZero() {
+		t.Fatalf("the failed read stamped the cluster record at %s (%v)", recorded, err)
 	}
 }
 
@@ -1221,10 +1243,15 @@ func TestSyncHealthFirstReadySurvivesCredentialRenewal(t *testing.T) {
 		if !ok || !report.FirstReadyAt.Equal(stamped) || report.State != "error" {
 			t.Fatalf("renewed unavailable credential lost publication or fault: %+v", report)
 		}
-		generation, _, err := readInventoryGeneration(cluster.provider, scope, "")
+		// The stored rows are the cluster's, but a renewed credential without
+		// a restore proof is not served what another credential published.
+		generation, err := reader.readInventory(t.Context())
 		if err != nil || generation.Revision != "" || !generation.FirstReadyAt.IsZero() {
 			t.Fatalf("renewal broadened inventory access: revision=%q err=%v", generation.Revision, err)
 		}
+		// The cluster's lease is shared by every credential; the earlier
+		// epoch has stopped and given it up.
+		expireInventoryLease(t, cluster.provider, cluster.scope)
 		published := publishDurableGeneration(t, cluster.provider, reader, "renewed-owner", inventoryGeneration{View: kubeindex.Snapshot{Kinds: fullySyncedKinds(time.Now().UTC())}})
 		if !published.FirstReadyAt.Equal(stamped) {
 			t.Fatalf("renewed publication reset original time: %s, want %s", published.FirstReadyAt, stamped)
@@ -1265,45 +1292,8 @@ func TestFirstPublicationStorageIsSetOnceAndNeverInvented(t *testing.T) {
 	}
 }
 
-func TestSyncHealthMigratesExistingPublicationMetadata(t *testing.T) {
-	cluster := newDurableSyncCluster(t)
-	original := time.Now().UTC().Add(-time.Hour)
-	// Model an existing installation using only the old credential-scoped record.
-	raw, err := json.Marshal(inventoryLeaseRecord{FirstReadyAt: original})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cluster.provider.WriteBlob(inventoryKey(cluster.scope), raw); err != nil {
-		t.Fatal(err)
-	}
-	revoked := revokedCredentialService(t, cluster.scope)
-	revoked.SetChangeStorage(cluster.provider)
-	_, failure := revoked.SyncHealth(t.Context())
-	if report, ok := SyncHealthReport(failure); !ok || !report.FirstReadyAt.Equal(original) {
-		t.Fatal("existing publication was lost during credential resolution failure")
-	}
-	renewedScope := cluster.scope
-	renewedScope.CredentialID = "renewed-before-successful-read"
-	renewed := NewService(nil, renewedScope, 0)
-	renewed.SetChangeStorage(cluster.provider)
-	if got := renewed.recordedFirstReadyAt(); !got.Equal(original) {
-		t.Fatalf("failed legacy read did not preserve publication for renewal: %s", got)
-	}
-	health := cluster.report(t)
-	if !health.FirstReadyAt.Equal(original) {
-		t.Fatalf("existing timestamp reset: %+v", health)
-	}
-	scope := cluster.scope
-	scope.CredentialID = "renewed"
-	reader := NewService(nil, scope, 0)
-	reader.SetChangeStorage(cluster.provider)
-	if got := reader.recordedFirstReadyAt(); !got.Equal(original) {
-		t.Fatalf("migration lost existing publication after renewal: %s", got)
-	}
-}
-
 func TestFirstPublicationResolvesEachOrgBeforeFallback(t *testing.T) {
-	for _, layout := range []string{"new", "cache", "legacy", "fallback"} {
+	for _, layout := range []string{"new", "cache", "fallback"} {
 		t.Run(layout, func(t *testing.T) {
 			provider := storage.NewMemory()
 			scope := Scope{OrgID: "active", ClusterID: "cluster", CredentialID: "credential"}
@@ -1325,14 +1315,6 @@ func TestFirstPublicationResolvesEachOrgBeforeFallback(t *testing.T) {
 			case "cache":
 				publishInventoryKinds(t, service, nil, nil)
 				service.changes.inventories[service.indexScope()].generation.FirstReadyAt = original
-			case "legacy":
-				raw, err := json.Marshal(inventoryLeaseRecord{FirstReadyAt: original})
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := provider.WriteBlob(inventoryKey(scope), raw); err != nil {
-					t.Fatal(err)
-				}
 			}
 			want := original
 			if layout == "fallback" {
@@ -1394,5 +1376,255 @@ func TestFirstPublicationConcurrentWritersAgree(t *testing.T) {
 		if !at.Equal(winner) {
 			t.Fatalf("writer returned %s, persisted winner %s", at, winner)
 		}
+	}
+}
+
+// A failure is scoped to what failed: one kind that failed on its own, among
+// ready kinds, makes the cluster partial. Only a failure of the cluster's own
+// (nothing readable, a rejected credential, a failed cycle) is an error.
+func TestSyncHealthOneFailingKindIsPartialNotAClusterError(t *testing.T) {
+	now := time.Now().UTC()
+	for _, test := range []struct {
+		name string
+		want string
+		with func(map[string]kubeindex.KindStatus)
+	}{
+		{name: "optional kind timed out", want: "partial", with: func(kinds map[string]kubeindex.KindStatus) {
+			kinds["Gateway"] = kubeindex.KindStatus{State: "error", Partial: true, Error: "timeout", LastAttemptAt: now, FailingSince: now}
+			kinds["HTTPRoute"] = kubeindex.KindStatus{State: "error", Partial: true, Error: "unsupported", LastAttemptAt: now, FailingSince: now}
+		}},
+		{name: "denied kind beside a timed out kind", want: "partial", with: func(kinds map[string]kubeindex.KindStatus) {
+			kinds["Secret"] = kubeindex.KindStatus{State: "error", Partial: true, Error: "forbidden", LastAttemptAt: now, FailingSince: now}
+			kinds["Event"] = kubeindex.KindStatus{State: "error", Partial: true, Error: "timeout", LastAttemptAt: now, FailingSince: now}
+		}},
+		{name: "rejected credential", want: "error", with: func(kinds map[string]kubeindex.KindStatus) {
+			kinds["Pod"] = kubeindex.KindStatus{State: "error", Partial: true, Error: "unauthorized", LastAttemptAt: now, FailingSince: now}
+		}},
+		{name: "failed cycle", want: "error", with: func(kinds map[string]kubeindex.KindStatus) {
+			kinds["Pod"] = kubeindex.KindStatus{State: "error", Partial: true, Error: "timeout", CycleFailure: true, LastAttemptAt: now, FailingSince: now}
+		}},
+		{name: "nothing ready", want: "error", with: func(kinds map[string]kubeindex.KindStatus) {
+			for kind := range kinds {
+				kinds[kind] = kubeindex.KindStatus{State: "error", Partial: true, Error: "timeout", LastAttemptAt: now, FailingSince: now}
+			}
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			kinds := fullySyncedKinds(now)
+			test.with(kinds)
+			health := buildSyncHealth(kinds, time.Time{}, time.Time{})
+			if health.State != test.want || !health.Partial {
+				t.Fatalf("state = %q partial=%t, want %q: failing=%+v", health.State, health.Partial, test.want, health.Failing)
+			}
+			if secret := health.Kinds["Secret"]; secret.Error == "forbidden" && health.UnreadableKinds != 1 {
+				t.Fatalf("the denied kind is not reported as not readable: %+v", health.Unreadable)
+			}
+		})
+	}
+}
+
+// The sync report says how long until it turns stale, so a surface can mark
+// the last sync at the same moment the server would: across the collected
+// kinds, the least time left before a kind's age passes its own stale limit,
+// never below zero. A kind the cluster does not serve, one the identity may not
+// read, and one never collected have no age to run out; with none left the
+// report carries no deadline at all.
+func TestSyncReportSaysHowLongUntilTheFirstCollectedKindTurnsStale(t *testing.T) {
+	now := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
+	at := func(age time.Duration) kubeindex.KindStatus {
+		return kubeindex.KindStatus{State: "ready", ObservedAt: now.Add(-age), CompletedAt: now.Add(-age)}
+	}
+	forbidden := kubeindex.KindStatus{State: "error", Partial: true, Error: "forbidden", ObservedAt: now.Add(-400 * time.Second), LastAttemptAt: now, FailingSince: now}
+	absent := kubeindex.KindStatus{Absent: true, ObservedAt: now.Add(-400 * time.Second)}
+	for _, test := range []struct {
+		name  string
+		kinds map[string]kubeindex.KindStatus
+		// startedAgo, when set, is how long ago this process started
+		// collecting, with nothing published since.
+		startedAgo time.Duration
+		want       any
+	}{
+		// ConfigMap collects every 5 minutes, so it is stale after 10.
+		{name: "slow kind past three minutes is still within its own limit", kinds: map[string]kubeindex.KindStatus{"ConfigMap": at(270 * time.Second)}, want: float64(330)},
+		// Pod collects every 30 seconds, so it is stale after the 3-minute floor.
+		{name: "least time left across a fast and a slow kind", kinds: map[string]kubeindex.KindStatus{"ConfigMap": at(270 * time.Second), "Pod": at(100 * time.Second)}, want: float64(80)},
+		// 0.6 s left reads as 1, never 0 while the kind is still fresh.
+		{name: "a fraction of a second left rounds up", kinds: map[string]kubeindex.KindStatus{"Pod": at(179400 * time.Millisecond)}, want: float64(1)},
+		{name: "a kind already past its limit gives zero", kinds: map[string]kubeindex.KindStatus{"ConfigMap": at(10 * time.Second), "Pod": at(400 * time.Second)}, want: float64(0)},
+		{name: "kinds not served or not readable are left out", kinds: map[string]kubeindex.KindStatus{"ConfigMap": at(270 * time.Second), "Pod": absent, "Node": forbidden}, want: float64(330)},
+		// Observed 500 s ago, still fresh when collection restarted 100 s
+		// ago: its age counts from the restart, as the stale state does.
+		{name: "after a restart the age counts from when collection started", kinds: map[string]kubeindex.KindStatus{"ConfigMap": at(500 * time.Second)}, startedAgo: 100 * time.Second, want: float64(500)},
+		{name: "no collected kind carries no deadline", kinds: map[string]kubeindex.KindStatus{"Pod": absent, "Node": forbidden, "Deployment": {State: "pending"}}, want: nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			service := NewService(nil, Scope{OrgID: "default", ClusterID: "cluster"}, 0)
+			service.client = &Client{now: func() time.Time { return now }}
+			publishInventoryKinds(t, service, test.kinds, nil)
+			if test.startedAgo > 0 {
+				service.changes.inventories[service.indexScope()].startedAt = now.Add(-test.startedAgo)
+			}
+			health, err := service.SyncHealth(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := json.Marshal(health)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var report map[string]any
+			if err := json.Unmarshal(raw, &report); err != nil {
+				t.Fatal(err)
+			}
+			if test.want == nil {
+				for key, value := range report {
+					if strings.HasPrefix(key, "stale_") {
+						t.Fatalf("a report with no collected kind carries %s=%v", key, value)
+					}
+				}
+				return
+			}
+			if report["stale_in_s"] != test.want {
+				t.Fatalf("stale_in_s = %v, want %v", report["stale_in_s"], test.want)
+			}
+		})
+	}
+}
+
+// syncReportJSON reads the service's sync report, the failed-cycle report
+// included, as the JSON the route serves.
+func syncReportJSON(t *testing.T, service *Service) map[string]any {
+	t.Helper()
+	health, err := service.SyncHealth(t.Context())
+	if carried, ok := SyncHealthReport(err); ok {
+		health, err = carried, nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(health)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var report map[string]any
+	if err := json.Unmarshal(raw, &report); err != nil {
+		t.Fatal(err)
+	}
+	return report
+}
+
+// The report's stale state and its time left are read on one clock: moving
+// the cluster client's clock past a kind's limit turns the report stale at
+// the moment the time left reaches zero, whatever the wall clock says.
+func TestSyncReportTurnsStaleWhenItsTimeLeftRunsOut(t *testing.T) {
+	// Far from the wall clock, so a report that reads the wall clock anywhere
+	// disagrees with this one.
+	observed := time.Now().UTC().Add(48 * time.Hour).Truncate(time.Second)
+	now := observed
+	service := NewService(nil, Scope{OrgID: "default", ClusterID: "cluster"}, 0)
+	service.client = &Client{now: func() time.Time { return now }}
+	// Every kind is observed at once; the fastest, Pod among them, go stale
+	// at the 3-minute floor.
+	publishInventoryKinds(t, service, fullySyncedKinds(observed), nil)
+
+	for _, step := range []struct {
+		age    time.Duration
+		state  string
+		left   float64
+		ageNow float64
+	}{
+		{age: 170 * time.Second, state: "ready", left: 10, ageNow: 170},
+		{age: 180 * time.Second, state: "ready", left: 0, ageNow: 180},
+		{age: 181 * time.Second, state: "stale", left: 0, ageNow: 181},
+	} {
+		now = observed.Add(step.age)
+		report := syncReportJSON(t, service)
+		if report["state"] != step.state || report["stale_in_s"] != step.left || report["age_s"] != step.ageNow {
+			t.Fatalf("at age %s: state=%v stale_in_s=%v age_s=%v, want %s, %v, %v", step.age, report["state"], report["stale_in_s"], report["age_s"], step.state, step.left, step.ageNow)
+		}
+	}
+}
+
+// A failed cycle answers with the report a surface keeps on screen, so it says
+// how long the last good snapshot has before it turns stale, by the same rule
+// and on the same clock as a healthy report.
+func TestFailedSyncReportSaysHowLongUntilTheSnapshotTurnsStale(t *testing.T) {
+	observed := time.Now().UTC().Add(48 * time.Hour).Truncate(time.Second)
+	now := observed.Add(100 * time.Second)
+	service := NewService(nil, Scope{OrgID: "default", ClusterID: "cluster"}, 0)
+	service.client = &Client{now: func() time.Time { return now }}
+	publishFailedInventory(t, service, fullySyncedKinds(observed), "timeout")
+
+	report := syncReportJSON(t, service)
+	// Every known kind stands behind the failed report; the fastest ones go
+	// stale at the 3-minute floor.
+	if report["state"] != "error" || report["stale_in_s"] != float64(80) || report["age_s"] != float64(100) {
+		t.Fatalf("failed report: state=%v stale_in_s=%v age_s=%v, want error, 80, 100", report["state"], report["stale_in_s"], report["age_s"])
+	}
+	now = observed.Add(200 * time.Second)
+	if report = syncReportJSON(t, service); report["stale_in_s"] != float64(0) {
+		t.Fatalf("failed report past the limit: stale_in_s=%v, want 0", report["stale_in_s"])
+	}
+}
+
+// The first ready moment read back from a stored generation's header repairs
+// the missing publication record only under the reader's own org. A service
+// that writes under a licensed org and reads the default org as a fallback
+// returns the default org's moment but writes no record under either org; a
+// service reading its own org still writes its record.
+func TestFirstReadyFromAnotherOrgsHeaderWritesNoRecord(t *testing.T) {
+	stamped := time.Date(2026, 10, 20, 9, 30, 0, 0, time.UTC)
+	for _, test := range []struct {
+		name       string
+		writeOrg   string
+		readOrgs   []string
+		wantRecord []string
+	}{
+		{name: "licensed org reading the default org", writeOrg: "licensed", readOrgs: []string{"licensed", "default"}},
+		{name: "default org reading its own", writeOrg: "default", wantRecord: []string{"default"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			provider := storage.NewMemory()
+			t.Cleanup(func() { _ = provider.Close() })
+			header, err := json.Marshal(inventoryGeneration{FirstReadyAt: stamped})
+			if err != nil {
+				t.Fatal(err)
+			}
+			lease, err := json.Marshal(inventoryLeaseRecord{Owner: "seed", Expires: time.Now().Add(time.Minute)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := provider.WriteBlob("seed/lease", lease); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := provider.(storage.KubernetesInventoryStore).PublishKubernetesInventory(t.Context(), storage.KubernetesInventoryPublish{
+				Scope: storage.KubernetesInventoryScope{OrgID: "default", ClusterID: "cluster"}, LeaseKey: "seed/lease", Owner: "seed", Revision: "seeded", Header: header,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			service := NewService(nil, Scope{OrgID: test.writeOrg, ClusterID: "cluster", CredentialID: "credential"}, 0)
+			service.SetChangeStorage(provider)
+			if test.readOrgs != nil {
+				registry := NewClusterRegistryWithScope(false, []ClusterEntry{{Info: ClusterInfo{ID: "cluster"}, Service: service}}, tenancy.NewOrgScope(test.readOrgs[0], test.readOrgs[1:]...))
+				service = registry.ResolveOrg(test.writeOrg)
+			}
+			at, err := service.recordedFirstReadyAtContext(t.Context())
+			if err != nil || !at.Equal(stamped) {
+				t.Fatalf("first ready = %v (err %v), want %s from the default org's header", at, err, stamped)
+			}
+			for _, org := range []string{"default", "licensed"} {
+				raw, err := provider.ReadBlob(publicationKey(Scope{OrgID: org, ClusterID: "cluster"}))
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := false
+				for _, recorded := range test.wantRecord {
+					want = want || recorded == org
+				}
+				if written := len(raw) > 0; written != want {
+					t.Fatalf("publication record under org %q written=%t, want %t", org, written, want)
+				}
+			}
+		})
 	}
 }

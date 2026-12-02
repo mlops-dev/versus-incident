@@ -7,9 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"strconv"
 	"time"
 
+	"github.com/VersusControl/versus-incident/pkg/logging"
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
@@ -35,17 +36,17 @@ func (p *postgresProvider) CommitEvidence(parent context.Context, scope Evidence
 // errEvidenceAlreadySaved ends a save whose capture an earlier attempt saved.
 var errEvidenceAlreadySaved = errors.New("storage: capture already saved")
 
-// errEvidenceSaveSplit reports that a capture's journal records, lifecycle
-// records included, do not fit one save part.
+// errEvidenceSaveSplit reports that a capture's own journal records do not
+// fit one save part.
 var errEvidenceSaveSplit = errors.New("storage: capture is saved in parts")
 
 // saveEvidence saves a capture in transactions that each write at most one
 // part: the save chunk in records and the part byte bound in payload.
 //
 // A capture whose journal records fit one part is saved in one transaction.
-// A larger one writes its journal records part by part, each in its own
-// transaction, and then a final transaction that holds only the read models
-// and the checkpoint. Readers pin to the checkpoint's sequence, so they never
+// A larger one writes the producer's journal records part by part, each in its
+// own transaction, and then a final transaction that holds the issue records
+// it derives, the read models and the checkpoint. Readers pin to the checkpoint's sequence, so they never
 // see a partly saved capture. Each record write is idempotent by event and
 // content: a failed part is retried alone, a later retry of the capture
 // appends nothing twice, and a part that times out is retried at half the
@@ -58,11 +59,50 @@ func (p *postgresProvider) saveEvidence(parent context.Context, key string, scop
 	size := max(1, p.evidenceSaveChunk)
 	stats := evidenceWriteStats{Offered: len(batch.Records)}
 	part := 0
-	written, records, err := p.commitEvidenceFinal(parent, key, scope, batch, nil, 0, size, part, cutoff)
+	// A capture saved before, such as the one a process restores at start
+	// and offers again in case its predecessor never saved it, ends here,
+	// without a save transaction.
+	if done, err := p.evidenceCaptureSaved(parent, key, batch); done || err != nil {
+		return err
+	}
+	started := p.evidenceSaveNow()
+	batch.catchUpBatch = p.catchUpBatchFor(key)
+	var written evidenceWriteStats
+	var records []EvidenceRecord
+	var err error
+	catchUps := 0
+	// The final and its retries together take at most twice one save's time
+	// limit, and never past the caller's own.
+	attempts, stopAttempts := context.WithTimeout(parent, 2*p.evidenceSaveLimit())
+	for {
+		written, records, catchUps, err = p.commitEvidenceFinal(attempts, key, scope, batch, nil, 0, size, part, cutoff)
+		if !evidenceSaveTimedOut(err) {
+			break
+		}
+		// A final that timed out once its catch-up read had started (it
+		// read catch-up candidates, or ran out of time while reading them)
+		// halves the scope's catch-up batch, and runs again with the smaller
+		// batch while the batch can shrink and time is left; its journal is
+		// not split into parts for a slow catch-up. A final that ran out of
+		// time before that read (waiting for a connection, the partition
+		// lock or the lease guard) was not slowed by catching up: the batch
+		// stays and the final does not run again.
+		if catchUps != catchUpReadUnfinished && catchUps <= 0 {
+			break
+		}
+		shrinkable := batch.catchUpBatch > minCatchUpBatch
+		batch.catchUpBatch = p.shrinkCatchUpBatch(key, batch.catchUpLimit(), started)
+		if !shrinkable || attempts.Err() != nil {
+			break
+		}
+		logging.Debugf("storage: evidence save timed out; running it again with a catch-up batch of %d", batch.catchUpBatch)
+	}
+	stopAttempts()
 	if errors.Is(err, errEvidenceAlreadySaved) {
 		return nil
 	}
 	if err == nil {
+		p.noteCatchUpRead(key, batch, catchUps, started)
 		stats.add(written)
 		p.noteEvidenceWrite(stats)
 		return nil
@@ -70,12 +110,33 @@ func (p *postgresProvider) saveEvidence(parent context.Context, key string, scop
 	if records == nil || !errors.Is(err, errEvidenceSaveSplit) && !evidenceSaveTimedOut(err) {
 		return err
 	}
+	// A final transaction that timed out is not run again for this capture:
+	// its journal records are saved in parts, which is lasting progress the
+	// next capture's final transaction adopts, and the timeout is returned,
+	// marked as saved in parts, so the caller backs off before that capture
+	// and knows none of its changes is lost.
+	//
+	// The parts hold only the producer's records whose identities stay the
+	// same in the next capture. Records named after this capture are written
+	// only by the final transaction that commits it, so a final that fails
+	// leaves none behind for the next capture to write again under its own
+	// name: the issue records a save derives (openings, observations and
+	// resolutions), and the producer's coverage gaps, which the next capture
+	// reports again over the longer stretch.
+	records = make([]EvidenceRecord, 0, len(batch.Records))
+	for _, record := range batch.Records {
+		if record.Type != "coverage_gap" {
+			records = append(records, record)
+		}
+	}
+	finalTimeout := error(nil)
 	if evidenceSaveTimedOut(err) {
 		if parent.Err() != nil || size <= minEvidenceSaveChunk {
 			return err
 		}
+		finalTimeout = err
 		size = max(minEvidenceSaveChunk, size/2)
-		log.Printf("storage: evidence save timed out in one transaction; saving it in parts of %d records", size)
+		logging.Debugf("storage: evidence save timed out in one transaction; saving its journal records in parts of %d records and the rest with a later capture", size)
 	}
 	saved := map[string]bool{}
 	for start := 0; start < len(records); {
@@ -89,7 +150,7 @@ func (p *postgresProvider) saveEvidence(parent context.Context, key string, scop
 				return err
 			}
 			size = max(minEvidenceSaveChunk, size/2)
-			log.Printf("storage: evidence save part timed out; retrying it alone at %d records", size)
+			logging.Debugf("storage: evidence save part timed out; retrying it alone at %d records", size)
 			continue
 		}
 		if err != nil {
@@ -106,16 +167,71 @@ func (p *postgresProvider) saveEvidence(parent context.Context, key string, scop
 		}
 		start = end
 	}
-	written, _, err = p.commitEvidenceFinal(parent, key, scope, batch, saved, stats.High, size, part+1, cutoff)
+	if finalTimeout != nil {
+		return fmt.Errorf("%w: %w", ErrEvidenceSavedInParts, finalTimeout)
+	}
+	written, _, catchUps, err = p.commitEvidenceFinal(parent, key, scope, batch, saved, stats.High, size, part+1, cutoff)
 	if errors.Is(err, errEvidenceAlreadySaved) {
 		return nil
 	}
-	if err != nil {
-		return err
+	if evidenceSaveTimedOut(err) && (catchUps == catchUpReadUnfinished || catchUps > 0) {
+		p.shrinkCatchUpBatch(key, batch.catchUpLimit(), started)
 	}
+	if err != nil {
+		// Every part is saved, so the next capture's final adopts them.
+		return fmt.Errorf("%w: %w", ErrEvidenceSavedInParts, err)
+	}
+	p.noteCatchUpRead(key, batch, catchUps, started)
 	stats.add(written)
 	p.noteEvidenceWrite(stats)
 	return nil
+}
+
+// evidenceCaptureSaved answers a capture the scope already holds, the way a
+// save transaction would but without the partition lock, the checkpoint lock
+// or the issue read. It looks the capture up under the deletion generation the
+// batch was prepared for; only a capture found saved goes on to the checks a
+// save makes before it: inside the caller's fence, the lease confirmed
+// (KeepLease) and the save's guard holding. It reports done when the capture
+// is saved and those pass, and the error a save would answer when the fence,
+// the lease or the guard refuses it. Anything else, including a store that
+// cannot answer in time, leaves the capture to the save, which decides it
+// inside its own transaction.
+func (p *postgresProvider) evidenceCaptureSaved(parent context.Context, key string, batch EvidenceBatch) (done bool, err error) {
+	if batch.GuardKey != "" && batch.GuardOwner == "" {
+		// A guard by exact bytes locks the guard row: left to the save.
+		return false, nil
+	}
+	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
+	defer cancel()
+	var saved bool
+	if p.evidenceSaveDB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM kubernetes_evidence_captures c JOIN kubernetes_evidence_scopes s ON s.scope_key=c.scope_key
+ WHERE c.scope_key=$1 AND c.capture_id=$2 AND COALESCE((s.checkpoint->>'generation')::numeric,0)=$3::numeric)`, key, batch.ID, strconv.FormatUint(batch.Generation, 10)).Scan(&saved) != nil || !saved {
+		return false, nil
+	}
+	err = evidenceFenced(parent, batch, func() error {
+		if batch.KeepLease != nil {
+			guard, err := batch.KeepLease(parent)
+			if err != nil {
+				return err
+			}
+			batch.GuardExpected = guard
+		}
+		tx, err := p.evidenceSaveDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			return nil
+		}
+		defer tx.Rollback()
+		if err = evidenceSaveGuard(ctx, tx, batch); err != nil {
+			if errors.Is(err, ErrEvidenceConflict) {
+				return err
+			}
+			return nil
+		}
+		done = tx.Commit() == nil
+		return nil
+	})
+	return done, err
 }
 
 // evidenceFenced runs one save transaction inside the caller's fence.
@@ -131,7 +247,15 @@ func evidenceFenced(ctx context.Context, batch EvidenceBatch, transaction func()
 func (p *postgresProvider) commitEvidencePart(parent context.Context, key string, scope EvidenceScope, batch EvidenceBatch, records []EvidenceRecord, part int, cutoff time.Time) (evidenceWriteStats, bool, error) {
 	var written evidenceWriteStats
 	committed := false
-	err := evidenceFenced(parent, batch, func() error {
+	// Every statement input that comes from the part alone is built before
+	// the transaction opens, so it never waits on this process while it holds
+	// the partition lock and the scope's checkpoint row.
+	partitions := evidencePartitionsFor(EvidenceBatch{At: batch.At, Records: records}, cutoff)
+	events, err := newEvidenceEventsInput(records, batch.ObservationHeartbeat, cutoff)
+	if err != nil {
+		return written, committed, err
+	}
+	err = evidenceFenced(parent, batch, func() error {
 		ctx, cancel, tx, err := p.beginEvidenceSave(parent, &batch)
 		if err != nil {
 			return err
@@ -143,7 +267,7 @@ func (p *postgresProvider) commitEvidencePart(parent context.Context, key string
 				return err
 			}
 		}
-		if err = prepareEvidencePartitions(ctx, tx, EvidenceBatch{At: batch.At, Records: records}, cutoff); err != nil {
+		if err = prepareEvidencePartitions(ctx, tx, partitions); err != nil {
 			return err
 		}
 		if err = evidenceSaveGuard(ctx, tx, batch); err != nil {
@@ -174,11 +298,17 @@ func (p *postgresProvider) commitEvidencePart(parent context.Context, key string
 		if checkpoint.ID != batch.Expected || batch.At.Before(checkpoint.At) {
 			return ErrEvidenceConflict
 		}
-		if written, err = writeRetainedEvidenceEvents(ctx, tx, key, records, batch.ObservationHeartbeat, cutoff); err != nil {
+		if written, err = writeEvidenceEventsInput(ctx, tx, key, events); err != nil {
 			return err
 		}
 		// Mark the save in progress and remember the highest sequence it
 		// wrote, which a later attempt that re-offers this part cannot see.
+		// A save abandoned after this part (rejected, lease lost or timed
+		// out) leaves both behind on purpose. Its rows already moved the
+		// scope's event counters, which readers pinned to the older
+		// checkpoint must not use, so the marker stays until the next final
+		// transaction covers those rows; clearing it earlier would count rows
+		// no reader can list.
 		if _, err = tx.ExecContext(ctx, `UPDATE kubernetes_evidence_scopes SET checkpoint=jsonb_set(jsonb_set(checkpoint,'{saving}',to_jsonb($2::text)),'{saving_high}',to_jsonb(GREATEST(COALESCE((checkpoint->>'saving_high')::bigint,0),$3::bigint))) WHERE scope_key=$1`, key, batch.ID, int64(written.High)); err != nil {
 			return err
 		}
@@ -204,13 +334,18 @@ func (p *postgresProvider) beginEvidenceSave(parent context.Context, batch *Evid
 	if timeout <= 0 {
 		timeout = defaultEvidenceSaveTimeout
 	}
+	// The database bounds each statement and lock wait too, set before the
+	// partition lock is requested, so a wait ends even if this process stops
+	// watching it. Its limit is a second past the transaction's deadline, so
+	// a save normally ends on that deadline, and either reads as a timeout.
+	settings := fmt.Sprintf(`SET LOCAL plan_cache_mode = force_custom_plan; SET LOCAL statement_timeout='%[1]dms'; SET LOCAL lock_timeout='%[1]dms'; `, (timeout + time.Second).Milliseconds())
 	ctx, cancel := context.WithTimeout(parent, timeout)
-	tx, err := p.db.BeginTx(ctx, nil)
+	tx, err := p.evidenceSaveDB().BeginTx(ctx, nil)
 	if err != nil {
 		cancel()
 		return nil, nil, nil, err
 	}
-	if _, err = tx.ExecContext(ctx, `SET LOCAL plan_cache_mode = force_custom_plan; `+evidenceHeadsWriter); err != nil {
+	if _, err = tx.ExecContext(ctx, settings+evidenceHeadsWriter); err != nil {
 		_ = tx.Rollback()
 		cancel()
 		return nil, nil, nil, err
@@ -221,6 +356,26 @@ func (p *postgresProvider) beginEvidenceSave(parent context.Context, batch *Evid
 // evidenceSaveGuard fences a save to the lease holder named by the batch.
 func evidenceSaveGuard(ctx context.Context, tx *sql.Tx, batch EvidenceBatch) error {
 	if batch.GuardKey == "" {
+		return nil
+	}
+	if batch.GuardOwner != "" {
+		// A conditional read, not a row lock: the holder's own publications
+		// and renewals write the lease row while a save runs and never wait
+		// on it. Without the lock, a takeover can commit between this check
+		// and this transaction's commit; what protects the history then is
+		// the checkpoint chain, since the new holder's save and this one
+		// cannot both advance the same checkpoint, and the later one fails
+		// with a conflict. The expiry is read against the clock at the
+		// check, not the transaction's start: the check runs after the
+		// partition lock wait, which can outlast the lease.
+		var holds bool
+		err := tx.QueryRowContext(ctx, fmt.Sprintf(`SELECT EXISTS(SELECT 1 FROM %s WHERE name=$1 AND convert_from(data,'UTF8')::jsonb->>'Owner'=$2 AND (convert_from(data,'UTF8')::jsonb->>'Expires')::timestamptz>clock_timestamp())`, blobTable(batch.GuardKey)), batch.GuardKey, batch.GuardOwner).Scan(&holds)
+		if err != nil {
+			return err
+		}
+		if !holds {
+			return ErrEvidenceConflict
+		}
 		return nil
 	}
 	var actual []byte
@@ -238,16 +393,27 @@ func evidenceSaveGuard(ctx context.Context, tx *sql.Tx, batch EvidenceBatch) err
 }
 
 // commitEvidenceFinal is the transaction that advances the checkpoint. With
-// saved nil it also writes the capture's journal records, but only when they
-// fit one part: otherwise it writes nothing and answers errEvidenceSaveSplit
-// with the records to save in parts. With saved set, the records were written
-// by earlier parts, and only a record that is not among them (the saved state
-// cannot change while the checkpoint is held, so normally none) is written
-// here beside the read models and the checkpoint, which then covers savedHigh,
-// the highest sequence the parts wrote.
-func (p *postgresProvider) commitEvidenceFinal(parent context.Context, key string, scope EvidenceScope, batch EvidenceBatch, saved map[string]bool, savedHigh uint64, size, part int, cutoff time.Time) (evidenceWriteStats, []EvidenceRecord, error) {
+// saved nil it also writes the capture's journal records, but only when the
+// producer's records fit one part: otherwise it writes nothing and answers
+// errEvidenceSaveSplit
+// with the records to save in parts. With saved set, the producer's records
+// were written by earlier parts, and the records not among them, which are the
+// issue records this transaction derives, are written here beside the read
+// models and the checkpoint, which then covers savedHigh, the highest
+// sequence the parts wrote.
+//
+// It also answers how many catch-up candidates the save read: -1 when the
+// transaction ended before its catch-up read started, catchUpReadUnfinished
+// when it ended during that read.
+func (p *postgresProvider) commitEvidenceFinal(parent context.Context, key string, scope EvidenceScope, batch EvidenceBatch, saved map[string]bool, savedHigh uint64, size, part int, cutoff time.Time) (evidenceWriteStats, []EvidenceRecord, int, error) {
 	var written evidenceWriteStats
 	var derived []EvidenceRecord
+	catchUps := -1
+	// The partitions come from the capture alone and are listed before the
+	// transaction opens. The records, read models and checkpoint it writes
+	// are derived from the issue state it reads, so they are built inside it,
+	// between the read and the writes, and nothing else runs there.
+	partitions := evidencePartitionsFor(batch, cutoff)
 	err := evidenceFenced(parent, batch, func() error {
 		ctx, cancel, tx, err := p.beginEvidenceSave(parent, &batch)
 		if err != nil {
@@ -257,21 +423,35 @@ func (p *postgresProvider) commitEvidenceFinal(parent context.Context, key strin
 		defer tx.Rollback()
 		// Partitions first: their shared lock is always taken before the
 		// guard and checkpoint rows, as retention takes its own.
-		if err = prepareEvidencePartitions(ctx, tx, batch, cutoff); err != nil {
+		if err = prepareEvidencePartitions(ctx, tx, partitions); err != nil {
 			return err
 		}
-		state, err := loadEvidenceSaveState(ctx, tx, key, scope, batch)
+		readStarted := false
+		base, err := loadEvidenceSaveBase(context.WithValue(ctx, catchUpReadStartedKey{}, &readStarted), tx, key, scope, batch, false)
+		if err != nil {
+			if readStarted {
+				catchUps = catchUpReadUnfinished
+			}
+			return err
+		}
+		catchUps = base.catchUps
+		state, records, err := p.applyEvidenceToBase(ctx, tx, key, &base, batch)
 		if err != nil {
 			return err
 		}
-		records, err := applyEvidence(&state, batch)
+		records, observed, err := catchUpWithoutMonth(ctx, tx, state, records)
 		if err != nil {
 			return err
 		}
 		derived = records
 		pending := records
 		if saved == nil {
-			if len(records) > 0 && evidencePartEnd(records, 0, size) < len(records) {
+			// Only the producer's own records are ever written in parts;
+			// the records a save derives (openings, resolutions, catch-ups)
+			// are written by the final transaction either way. So a capture
+			// is split only when its own journal is too large for one part,
+			// never for a large catch-up.
+			if len(batch.Records) > 0 && evidencePartEnd(batch.Records, 0, size) < len(batch.Records) {
 				return errEvidenceSaveSplit
 			}
 		} else {
@@ -287,16 +467,25 @@ func (p *postgresProvider) commitEvidenceFinal(parent context.Context, key strin
 				return err
 			}
 		}
-		if written, err = writeRetainedEvidenceEvents(ctx, tx, key, pending, batch.ObservationHeartbeat, cutoff); err != nil {
+		events, err := newEvidenceEventsInput(pending, batch.ObservationHeartbeat, cutoff)
+		if err != nil {
+			return err
+		}
+		if written, err = writeEvidenceEventsInput(ctx, tx, key, events); err != nil {
 			return err
 		}
 		// Readers pin to this sequence: it covers every part of the capture.
+		// It also adopts the parts of an earlier save that was abandoned:
+		// they are real observed changes, journal sequences only grow, and a
+		// re-offered change matches its stored row by event and content, so
+		// they become history here, each once, rather than being fenced out.
 		state.Checkpoint.HighSequence = max(state.Checkpoint.HighSequence, state.Checkpoint.SavingHigh, savedHigh, written.High)
 		state.Checkpoint.Saving, state.Checkpoint.SavingHigh = "", 0
-		if err = writeOccurrenceVersions(ctx, tx, key, state); err != nil {
+		observed.Checkpoint = state.Checkpoint
+		if err = writeOccurrenceVersions(ctx, tx, key, observed); err != nil {
 			return err
 		}
-		if err = writeOccurrenceReadModels(ctx, tx, key, state); err != nil {
+		if err = writeOccurrenceReadModels(ctx, tx, key, state, batch.ObservationHeartbeat); err != nil {
 			return err
 		}
 		raw, err := json.Marshal(state.Checkpoint)
@@ -311,96 +500,62 @@ func (p *postgresProvider) commitEvidenceFinal(parent context.Context, key strin
 		}
 		return tx.Commit()
 	})
-	return written, derived, err
+	return written, derived, catchUps, err
 }
 
-// loadEvidenceSaveState locks the scope's checkpoint and loads the issue state
-// a save applies the capture to. It answers errEvidenceAlreadySaved when the
-// capture was saved by an earlier attempt.
-func loadEvidenceSaveState(ctx context.Context, tx *sql.Tx, key string, scope EvidenceScope, batch EvidenceBatch) (evidenceState, error) {
-	if err := evidenceSaveGuard(ctx, tx, batch); err != nil {
+// loadEvidenceSaveState locks the scope's checkpoint and builds the issue
+// state a save applies the capture to; see loadEvidenceSaveBase.
+func loadEvidenceSaveState(ctx context.Context, tx *sql.Tx, key string, scope EvidenceScope, batch EvidenceBatch, full bool) (evidenceState, error) {
+	base, err := loadEvidenceSaveBase(ctx, tx, key, scope, batch, full)
+	if err != nil {
 		return evidenceState{}, err
+	}
+	return base.state()
+}
+
+// loadEvidenceSaveBase locks the scope's checkpoint and reads the issue rows
+// a save applies the capture to. It answers errEvidenceAlreadySaved when the
+// capture was saved by an earlier attempt. Unless full is set, the rows the
+// capture is not expected to write are read without their payloads; see
+// readEvidenceIssues.
+func loadEvidenceSaveBase(ctx context.Context, tx *sql.Tx, key string, scope EvidenceScope, batch EvidenceBatch, full bool) (evidenceSaveBase, error) {
+	if err := evidenceSaveGuard(ctx, tx, batch); err != nil {
+		return evidenceSaveBase{}, err
 	}
 	_, err := tx.ExecContext(ctx, `INSERT INTO kubernetes_evidence_scopes(scope_key,org_id,cluster_id,cluster_uid,read_model_ready,heads_backfill,observed_lag_scan) VALUES($1,$2,$3,$4,TRUE,NULL,NULL) ON CONFLICT DO NOTHING`, key, NormalizeOrgID(scope.OrgID), scope.ClusterID, scope.ClusterUID)
 	if err != nil {
-		return evidenceState{}, err
+		return evidenceSaveBase{}, err
 	}
 	var raw []byte
 	var storedHigh uint64
 	err = tx.QueryRowContext(ctx, `SELECT checkpoint,high_sequence FROM kubernetes_evidence_scopes WHERE scope_key=$1 FOR UPDATE`, key).Scan(&raw, &storedHigh)
 	if err != nil {
-		return evidenceState{}, err
+		return evidenceSaveBase{}, err
 	}
-	state := evidenceState{Active: map[string]EvidenceIssue{}, Occurrences: map[string]EvidenceIssue{}, OccurrenceVersions: map[string]EvidenceIssue{}, OccurrenceHeads: map[string]string{}}
-	if err = json.Unmarshal(raw, &state.Checkpoint); err != nil {
-		return evidenceState{}, err
+	var checkpoint EvidenceCheckpoint
+	if err = json.Unmarshal(raw, &checkpoint); err != nil {
+		return evidenceSaveBase{}, err
 	}
-	state.Checkpoint.HighSequence = max(state.Checkpoint.HighSequence, storedHigh)
-	if state.Checkpoint.Generation != batch.Generation {
-		return evidenceState{}, ErrEvidenceConflict
+	if checkpoint.Generation != batch.Generation {
+		return evidenceSaveBase{}, ErrEvidenceConflict
 	}
 	var exists bool
 	err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM kubernetes_evidence_captures WHERE scope_key=$1 AND capture_id=$2)`, key, batch.ID).Scan(&exists)
 	if err != nil {
-		return evidenceState{}, err
+		return evidenceSaveBase{}, err
 	}
 	if exists {
-		return evidenceState{}, errEvidenceAlreadySaved
+		return evidenceSaveBase{}, errEvidenceAlreadySaved
 	}
-	if state.Checkpoint.ID != batch.Expected || batch.At.Before(state.Checkpoint.At) {
-		return evidenceState{}, ErrEvidenceConflict
+	if checkpoint.ID != batch.Expected || batch.At.Before(checkpoint.At) {
+		return evidenceSaveBase{}, ErrEvidenceConflict
 	}
-	historicalIDs := []string{}
-	if batch.HistoricalOnly {
-		for _, issue := range batch.Issues {
-			at := issue.FirstSeen
-			if at.IsZero() {
-				at = issue.LastSeen
-			}
-			if at.IsZero() {
-				at = batch.At
-			}
-			historicalIDs = append(historicalIDs, evidenceDigest(issue.Key, "observation", at.UTC().Format("2006-01-02")))
-		}
-	}
-	rows, err := tx.QueryContext(ctx, `SELECT payload,last_seen,payload_version,last_observed_at FROM kubernetes_evidence_issues WHERE scope_key=$1 AND ((closed_at IS NULL AND NOT observation_only) OR occurrence_id=ANY($2::text[]))`, key, historicalIDs)
+	base, err := readEvidenceIssues(ctx, tx, key, batch, checkpoint, full)
 	if err != nil {
-		return evidenceState{}, err
+		return evidenceSaveBase{}, err
 	}
-	for rows.Next() {
-		var data []byte
-		var lastSeen time.Time
-		var version string
-		var lastObserved sql.NullTime
-		if err = rows.Scan(&data, &lastSeen, &version, &lastObserved); err != nil {
-			rows.Close()
-			return evidenceState{}, err
-		}
-		var issue EvidenceIssue
-		if err = json.Unmarshal(data, &issue); err != nil {
-			rows.Close()
-			return evidenceState{}, err
-		}
-		issue.LastSeen = lastSeen
-		if !issue.ObservationOnly {
-			state.Active[issue.Key] = issue
-		}
-		state.Occurrences[issue.OccurrenceID] = issue
-		state.OccurrenceHeads[issue.OccurrenceID] = version
-		if state.LastObservations == nil {
-			state.LastObservations = map[string]time.Time{}
-		}
-		state.LastObservations[issue.OccurrenceID] = lastObserved.Time
-		if version == "" {
-			addOccurrenceObservation(&state, issue, state.Checkpoint.OccurrenceRevision, true)
-		}
-	}
-	if err = rows.Err(); err != nil {
-		rows.Close()
-		return evidenceState{}, err
-	}
-	rows.Close()
-	return state, nil
+	base.checkpoint, base.storedHigh = raw, storedHigh
+	return base, nil
 }
 
 func (p *postgresProvider) EvidenceCheckpoint(parent context.Context, scope EvidenceScope) (EvidenceCheckpoint, error) {
@@ -423,7 +578,7 @@ func (p *postgresProvider) EvidenceCheckpoint(parent context.Context, scope Evid
 			err = tx.Commit()
 		}
 	} else {
-		err = p.db.QueryRowContext(ctx, `SELECT checkpoint,high_sequence FROM kubernetes_evidence_scopes WHERE scope_key=$1`, key).Scan(&raw, &high)
+		err = p.evidenceSaveDB().QueryRowContext(ctx, `SELECT checkpoint,high_sequence FROM kubernetes_evidence_scopes WHERE scope_key=$1`, key).Scan(&raw, &high)
 	}
 	if err == sql.ErrNoRows {
 		return EvidenceCheckpoint{}, nil
@@ -562,7 +717,7 @@ func (p *postgresProvider) DeleteEvidence(parent context.Context, scope Evidence
 	defer cancel()
 	finish := p.beginEvidenceDeletion()
 	defer finish()
-	tx, err := p.db.BeginTx(ctx, nil)
+	tx, err := p.evidenceSaveDB().BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}

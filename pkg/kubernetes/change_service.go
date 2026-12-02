@@ -16,7 +16,11 @@ type ChangeType = kubechanges.Type
 type ChangeQuery = kubechanges.Query
 
 type ChangePage struct {
-	Authority   string            `json:"authority,omitempty"`
+	Authority string `json:"authority,omitempty"`
+	// History is "off_namespace_access" when the connector identity reads only
+	// inside namespaces: no history is kept for it, so the page is empty by
+	// design and retrying cannot fill it.
+	History     string            `json:"history,omitempty"`
 	CountCapped bool              `json:"count_capped,omitempty"`
 	Items       []Change          `json:"items"`
 	Next        string            `json:"next,omitempty"`
@@ -26,9 +30,12 @@ type ChangePage struct {
 	Sync        SyncStatus        `json:"sync"`
 	Capture     *CaptureStatus    `json:"capture,omitempty"`
 	// Total is the first page's bounded count; CountCapped marks it as a lower
-	// bound. A non-zero Limit marks Total as present.
-	Total int `json:"total,omitempty"`
-	Limit int `json:"limit,omitempty"`
+	// bound. A non-zero Limit marks Total as present, except on a page with
+	// CountUnknown: a cursor page is not recounted, so it carries no Total and
+	// the client keeps the first page's.
+	Total        int  `json:"total,omitempty"`
+	Limit        int  `json:"limit,omitempty"`
+	CountUnknown bool `json:"count_unknown,omitempty"`
 	// resume holds, per item, the cursor that continues the list after it.
 	resume []string
 }
@@ -66,10 +73,13 @@ type changeStoreState struct {
 	captures          map[kubeindex.Scope]*captureLoop
 	lifecycle         context.Context
 	firstSeen         map[kubeindex.Scope]map[string]time.Time
-	journalFailed     map[kubeindex.Scope]bool
-	logActive         map[kubeindex.Scope]bool
-	logDone           map[kubeindex.Scope]chan struct{}
-	logCancel         map[kubeindex.Scope]context.CancelFunc
+	// settledBreaks holds, per scope, the broken roots whose break logs are
+	// captured, so an unchanged break is not resolved again every cycle.
+	settledBreaks map[kubeindex.Scope]map[string]settledBreak
+	journalFailed map[kubeindex.Scope]bool
+	logActive     map[kubeindex.Scope]bool
+	logDone       map[kubeindex.Scope]chan struct{}
+	logCancel     map[kubeindex.Scope]context.CancelFunc
 }
 
 type indexRefreshKey struct {
@@ -97,6 +107,7 @@ func newChangeStoreState() *changeStoreState {
 		stopped:           make(map[kubeindex.Scope]bool),
 		captures:          make(map[kubeindex.Scope]*captureLoop),
 		firstSeen:         map[kubeindex.Scope]map[string]time.Time{},
+		settledBreaks:     map[kubeindex.Scope]map[string]settledBreak{},
 		journalFailed:     map[kubeindex.Scope]bool{},
 		logActive:         map[kubeindex.Scope]bool{},
 		logDone:           map[kubeindex.Scope]chan struct{}{},
@@ -105,16 +116,18 @@ func newChangeStoreState() *changeStoreState {
 }
 
 // SetChangeStorage installs the shared persistence provider for scoped timelines.
+// The provider is installed behind the store boundary, so every store call this
+// package makes has its failures named for the store.
 func (service *Service) SetChangeStorage(provider storage.Provider) {
 	if service == nil || service.changes == nil {
 		return
 	}
 	service.changes.mu.Lock()
-	if service.changes.provider == provider {
+	if service.changes.provider == provider || unwrapStore(service.changes.provider) == provider && provider != nil {
 		service.changes.mu.Unlock()
 		return
 	}
-	service.changes.provider = provider
+	service.changes.provider = wrapStore(provider)
 	service.inventoryRestore.reset()
 	service.changes.stores = make(map[kubeindex.Scope]*kubechanges.Store)
 	service.changes.captureLocks = make(map[kubeindex.Scope]*sync.Mutex)
@@ -165,7 +178,11 @@ func (service *Service) changeStore() *kubechanges.Store {
 // Changes returns the bounded timeline for the service's org/cluster scope.
 func (service *Service) Changes(ctx context.Context, query ChangeQuery) (ChangePage, error) {
 	if service.evidenceStore() != nil {
-		return service.evidenceChanges(ctx, query)
+		page, err := service.evidenceChanges(ctx, query)
+		if err != nil && service.historyOffForNamespaceAccess(ctx, err) {
+			return ChangePage{Items: []Change{}, Gaps: []kubechanges.Gap{}, History: HistoryOffNamespaceAccess, Sync: SyncStatus{State: "partial", Partial: true}}, nil
+		}
+		return page, err
 	}
 	if err := service.validateCredential(ctx); err != nil {
 		return ChangePage{}, err
@@ -219,7 +236,7 @@ func (service *Service) Changes(ctx context.Context, query ChangeQuery) (ChangeP
 	} else {
 		_, refreshed, refreshErr = service.CachedIndexSnapshot(ctx, "Pod", "Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob")
 	}
-	page, err := store.Query(query, time.Now().UTC())
+	page, err := store.QueryContext(ctx, query, time.Now().UTC())
 	if err != nil {
 		return ChangePage{}, err
 	}

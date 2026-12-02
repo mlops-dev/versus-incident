@@ -55,6 +55,44 @@ var ErrReadOnlyIncident = errors.New("storage: incident belongs to read-only arc
 // visible through a read scope but does not belong to its write org.
 var ErrReadOnlyAnalysis = errors.New("storage: analysis belongs to read-only archive")
 
+// answers are the errors with which a working store answers a call: a record
+// that is not there, a checkpoint another writer moved, a page cursor that no
+// longer matches, a request the store refuses, a read model still being built.
+var answers = []error{
+	ErrNotFound,
+	ErrUnsupported,
+	ErrUnknownDomain,
+	ErrReadOnlyIncident,
+	ErrReadOnlyAnalysis,
+	ErrInvalidBlobName,
+	ErrInvalidModelKey,
+	ErrInvalidEvidence,
+	ErrEvidenceConflict,
+	ErrEvidenceLimit,
+	ErrEvidenceNotReady,
+	ErrInvalidDetectionOccurrence,
+	ErrDetectionClaimLost,
+	ErrKubernetesInventoryLeaseLost,
+	ErrKubernetesInventoryBaseMoved,
+	ErrInvalidKubernetesInventory,
+	ErrKubernetesBreakLogLeaseLost,
+	ErrKubernetesBreakLogBaseMoved,
+	ErrInvalidKubernetesBreakLogs,
+	ErrInvalidKubernetesClusterPrune,
+}
+
+// IsAnswer reports whether err is an answer the store gave rather than a sign
+// that it did not answer. A caller that tells a store outage from a store
+// answer (to name a failure for the store, say) treats these as answers.
+func IsAnswer(err error) bool {
+	for _, answer := range answers {
+		if errors.Is(err, answer) {
+			return true
+		}
+	}
+	return false
+}
+
 // Lifecycle domains. A small fixed set so a backend can map each to its
 // physical table(s) without ever trusting caller-supplied input.
 const (
@@ -413,6 +451,109 @@ type ScopedIncidentWindowCounter interface {
 	CountIncidentsByStatusSinceForScope(scope tenancy.OrgScope, since time.Time) (IncidentStatusCounts, error)
 }
 
+// IncidentCountTimeout is the longest one incident count may run in the
+// database. A count that reaches it is cancelled there, not only abandoned by
+// the caller, so counts cannot pile up behind a slow table.
+const IncidentCountTimeout = 5 * time.Second
+
+// ErrCountTimeout marks a count that ran out of time. The returned error also
+// wraps the driver's own error.
+var ErrCountTimeout = errors.New("storage: incident count timed out")
+
+// IncidentListTimeout is the longest one incident list or search page read
+// may run in the database. Like a count, a read that reaches it is cancelled
+// there, so a stalled incident table cannot hold pool connections that other
+// work, such as Kubernetes history saves, needs.
+const IncidentListTimeout = 5 * time.Second
+
+// ErrListTimeout marks an incident page read that ran out of time. The page is
+// not served: a partial or empty page must never read as the complete list.
+var ErrListTimeout = errors.New("storage: incident list timed out")
+
+// ContextIncidentPager is IncidentPager's page read with a caller context: it
+// stops when ctx ends and never runs past IncidentListTimeout.
+type ContextIncidentPager interface {
+	ListIncidentsPageContext(ctx context.Context, origin string, offset, limit int) ([]*IncidentRecord, error)
+}
+
+// ScopedContextIncidentPager is the organization-aware ContextIncidentPager.
+type ScopedContextIncidentPager interface {
+	ListIncidentsPageForScopeContext(ctx context.Context, scope tenancy.OrgScope, origin string, offset, limit int) ([]*IncidentRecord, error)
+}
+
+// ContextIncidentSearchPager is IncidentSearchPager's page read with a caller
+// context: it stops when ctx ends and never runs past IncidentListTimeout.
+type ContextIncidentSearchPager interface {
+	SearchIncidentsPageContext(ctx context.Context, query, origin string, offset, limit int) ([]*IncidentRecord, error)
+}
+
+// ScopedContextIncidentSearchPager is the organization-aware
+// ContextIncidentSearchPager.
+type ScopedContextIncidentSearchPager interface {
+	SearchIncidentsPageForScopeContext(ctx context.Context, scope tenancy.OrgScope, query, origin string, offset, limit int) ([]*IncidentRecord, error)
+}
+
+// ListIncidentsPageContext reads one incident page with the context-aware
+// read when pager has it, and the plain one otherwise.
+func ListIncidentsPageContext(ctx context.Context, pager IncidentPager, origin string, offset, limit int) ([]*IncidentRecord, error) {
+	if cp, ok := pager.(ContextIncidentPager); ok {
+		return cp.ListIncidentsPageContext(ctx, origin, offset, limit)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return pager.ListIncidentsPage(origin, offset, limit)
+}
+
+// SearchIncidentsPageContext reads one search page with the context-aware
+// read when pager has it, and the plain one otherwise.
+func SearchIncidentsPageContext(ctx context.Context, pager IncidentSearchPager, query, origin string, offset, limit int) ([]*IncidentRecord, error) {
+	if cp, ok := pager.(ContextIncidentSearchPager); ok {
+		return cp.SearchIncidentsPageContext(ctx, query, origin, offset, limit)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return pager.SearchIncidentsPage(query, origin, offset, limit)
+}
+
+// ContextIncidentWindowCounter is IncidentWindowCounter with a caller context:
+// the count stops when ctx ends, and never runs past IncidentCountTimeout.
+type ContextIncidentWindowCounter interface {
+	CountIncidentsByStatusSinceContext(ctx context.Context, since time.Time) (IncidentStatusCounts, error)
+}
+
+// ScopedContextIncidentWindowCounter is the organization-aware form of
+// ContextIncidentWindowCounter.
+type ScopedContextIncidentWindowCounter interface {
+	CountIncidentsByStatusSinceForScopeContext(ctx context.Context, scope tenancy.OrgScope, since time.Time) (IncidentStatusCounts, error)
+}
+
+// CountIncidentsByStatusSinceContext counts incidents created at or after
+// since (zero since is unbounded) with the best capability store has: the
+// context-aware count, the plain window count, or a tally over the
+// provider-bounded history. Every backend therefore gives the same numbers
+// through one call.
+func CountIncidentsByStatusSinceContext(ctx context.Context, store Provider, since time.Time) (IncidentStatusCounts, error) {
+	if store == nil {
+		return IncidentStatusCounts{}, nil
+	}
+	if wc, ok := store.(ContextIncidentWindowCounter); ok {
+		return wc.CountIncidentsByStatusSinceContext(ctx, since)
+	}
+	if err := ctx.Err(); err != nil {
+		return IncidentStatusCounts{}, err
+	}
+	if wc, ok := store.(IncidentWindowCounter); ok {
+		return wc.CountIncidentsByStatusSince(since)
+	}
+	recs, err := store.ListIncidents(0)
+	if err != nil {
+		return IncidentStatusCounts{}, err
+	}
+	return StatusCountsSince(recs, since), nil
+}
+
 // IncidentServiceCounter is an optional capability for service-scoped incident
 // summaries. Backends can push org, service, and time predicates into storage
 // instead of filtering a bounded whole-table page in the controller.
@@ -629,6 +770,30 @@ type BlobCAS interface {
 	CompareAndSwapBlob(key string, expected, replacement []byte) (swapped bool, err error)
 }
 
+// SessionLocker is an optional capability for work that must run on one
+// replica at a time when several replicas share the backend. TryLockSession
+// never waits: acquired is false when another holder has the key, and unlock
+// is then nil. A caller releases a held key with unlock; the key is also
+// released when the holder's session ends.
+//
+// Only the shared Postgres backend implements it. Memory and file storage
+// serve one process, so callers treat a backend without it as always
+// acquired and rely on their in-process locks.
+type SessionLocker interface {
+	TryLockSession(ctx context.Context, key int64) (unlock func(), acquired bool, err error)
+}
+
+// SessionLockVerifier is an optional capability of a SessionLocker that can
+// tell whether a key it granted is still held. A session lock has no lease:
+// the server may end the holding session (a dropped connection, an
+// idle-session timeout, a terminated backend) without the holder noticing.
+// A holder asks before each write it makes under the lock and stops when the
+// answer is false or an error, so it never writes as if it still held the
+// key.
+type SessionLockVerifier interface {
+	SessionLockHeld(ctx context.Context, key int64) (held bool, err error)
+}
+
 // SQLAccessor is an optional capability a backend may implement on top of
 // Provider. It exposes the backend's underlying *sql.DB so an
 // out-of-tree consumer — the enterprise module and the OSS Postgres catalog
@@ -674,8 +839,8 @@ type IncidentRecord struct {
 	// miscounted.
 	Origin   string `json:"origin,omitempty"`
 	Resolved bool   `json:"resolved"`
-	// ChannelsEnabled is the snapshot of channels that were configured
-	// when the alert fired. ChannelsNotified is the subset that
+	// ChannelsEnabled is the set of channels the fan-out tried when the
+	// alert fired. ChannelsNotified is the subset that
 	// actually succeeded. The two diverge whenever a channel fails:
 	// keep both so the UI can show "Slack failed" without losing the
 	// fact that Slack was supposed to be tried.
@@ -688,6 +853,7 @@ type IncidentRecord struct {
 	// "sent"    — every enabled channel returned success
 	// "partial" — at least one channel succeeded, at least one failed
 	// "failed"  — no channel succeeded
+	// "none"    — no channel was enabled, so nothing was sent
 	// "diverted" — an external interceptor completed delivery
 	NotifyStatus            string                 `json:"notify_status,omitempty"`
 	NotifyError             string                 `json:"notify_error,omitempty"`

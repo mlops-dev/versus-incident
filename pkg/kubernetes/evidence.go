@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"net/url"
 	"slices"
 	"sort"
@@ -16,6 +15,7 @@ import (
 	kubebreaks "github.com/VersusControl/versus-incident/pkg/kubernetes/breaks"
 	kubechanges "github.com/VersusControl/versus-incident/pkg/kubernetes/changes"
 	kubeindex "github.com/VersusControl/versus-incident/pkg/kubernetes/index"
+	"github.com/VersusControl/versus-incident/pkg/logging"
 	"github.com/VersusControl/versus-incident/pkg/storage"
 )
 
@@ -82,7 +82,7 @@ func evidenceReadFailure(stage evidenceReadStage, err error) error {
 		cause = next
 	}
 	if stage != evidenceIdentityProof || identityProofLog.allow(class) {
-		log.Printf("kubernetes: historical evidence failed stage=%s class=%s cause_type=%T", stage, class, cause)
+		logging.Debugf("kubernetes: historical evidence failed stage=%s class=%s cause_type=%T", stage, class, cause)
 	}
 	return &evidenceReadError{stage: stage, cause: err}
 }
@@ -140,6 +140,53 @@ func issueObservationBounds(view kubeindex.Snapshot) (time.Time, time.Time, bool
 	return oldest, latest, complete
 }
 
+// historyCaptureInterval is the longest production cadence of the kinds that
+// bound a capture's coverage: an issue absent for longer than a few of these
+// was resolved well before the capture that records it.
+func historyCaptureInterval() time.Duration {
+	interval := time.Duration(0)
+	for _, kind := range []string{"Pod", "ReplicaSet", "Deployment", "StatefulSet", "DaemonSet", "Job", "Node", "Event"} {
+		interval = max(interval, captureCadences[kind])
+	}
+	return interval
+}
+
+// captureMoment is the time a capture of view is saved under: the newest
+// complete listing among its ready kinds. A LIST starts at ObservedAt, but
+// returned objects can change while the request is in flight, so their
+// evidence counts as observed by completion. A view with no ready issue kind
+// yields the zero time.
+func captureMoment(view kubeindex.Snapshot) time.Time {
+	_, at, _ := issueObservationBounds(view)
+	if at.IsZero() {
+		return at
+	}
+	for _, state := range view.Kinds {
+		if state.State != "ready" || state.Partial || state.Absent || state.ObservedAt.IsZero() {
+			continue
+		}
+		at = maxTime(maxTime(at, state.ObservedAt), state.CompletedAt)
+	}
+	return at
+}
+
+// captureLeftGap reports whether history misses changes up to the previous
+// generation, the one a new capture is diffed from. Its marker names the
+// newest capture prepared up to it. When the history store saved a different
+// one last, that capture was lost before its save (a stop, crash or takeover
+// mid-save). When the capture was prepared from an earlier generation, the
+// previous generation was published while it saved, and its own changes were
+// never captured. Either way what changed since the saved coverage was never
+// recorded, so each kind's stretch is a gap, never a silent hole. Within one
+// process the previous generation is the one whose capture last saved, so
+// neither holds.
+func captureLeftGap(previous inventoryGeneration, checkpoint storage.EvidenceCheckpoint) bool {
+	if previous.CaptureID == "" {
+		return false
+	}
+	return previous.CaptureID != checkpoint.ID || previous.CaptureRevision != previous.Revision
+}
+
 // listedBefore reports whether the previous generation holds a listing of kind
 // that a new listing can be compared with. History records only what was seen
 // to change. The first generation a cluster commits has no earlier listing of
@@ -176,16 +223,12 @@ func (service *Service) prepareEvidence(ctx context.Context, generation *invento
 	}
 	viewIdentity, _ := json.Marshal(generation.View)
 	batchID := "capture:" + logIdentity(identity+"\x00"+string(viewIdentity)+"\x00"+generation.PodSampledAt.UTC().Format(time.RFC3339Nano))
-	batch := storage.EvidenceBatch{ObservationHeartbeat: service.evidenceHeartbeat, ScopeBinding: service.historyScopeKey(), ID: batchID, Expected: checkpoint.ID, Generation: checkpoint.Generation, At: latest, Epoch: service.scope.CredentialID, Principal: service.historyPrincipal(), Authority: historyProofs(*generation)}
+	batch := storage.EvidenceBatch{ObservationHeartbeat: service.evidenceHeartbeat, ScopeBinding: service.historyScopeKey(), ID: batchID, Expected: checkpoint.ID, Generation: checkpoint.Generation, At: captureMoment(generation.View), Epoch: service.scope.CredentialID, Principal: service.historyPrincipal(), Authority: historyProofs(*generation)}
 	batch.Coverage = map[string]storage.EvidenceInterval{}
 	for kind, state := range generation.View.Kinds {
 		if state.State != "ready" || state.Partial || state.Absent || state.ObservedAt.IsZero() {
 			continue
 		}
-		batch.At = maxTime(batch.At, state.ObservedAt)
-		// LIST starts at ObservedAt, but returned objects can change while the
-		// request is in flight. Their evidence was observed by completion.
-		batch.At = maxTime(batch.At, state.CompletedAt)
 		from := checkpoint.Coverage[kind].From
 		if from.IsZero() {
 			from = state.ObservedAt
@@ -195,6 +238,7 @@ func (service *Service) prepareEvidence(ctx context.Context, generation *invento
 
 	if complete {
 		batch.CoveredThrough = oldest
+		batch.CaptureInterval = historyCaptureInterval()
 	}
 	page, err := service.issuesSnapshot(pinInventory(ctx, *generation), IssueOptions{unpaged: true, captureOnly: true})
 	if err != nil {
@@ -205,7 +249,9 @@ func (service *Service) prepareEvidence(ctx context.Context, generation *invento
 	}
 	for _, issue := range page.Items {
 		if issue.Partial {
-			batch.CoveredThrough = time.Time{}
+			// A root whose evidence is partial keeps its own issues open;
+			// the rest of the cluster still resolves.
+			batch.HoldOpen = append(batch.HoldOpen, issue.Root.UID)
 		}
 		key := logIdentity(issue.Root.Namespace + "\x00" + issue.Root.Kind + "\x00" + issue.Root.UID + "\x00" + issue.Rule)
 		raw, err := json.Marshal(issue)
@@ -251,13 +297,14 @@ func (service *Service) prepareEvidence(ctx context.Context, generation *invento
 		fit.keep(gapOrder+gaps, storage.EvidenceRecord{ID: "gap:" + batch.ID, Type: "coverage_gap", GapFrom: checkpoint.At, GapTo: oldest, At: oldest, ObservedAt: batch.At, Epoch: batch.Epoch, Payload: raw})
 		gaps++
 	}
+	unsavedCapture := captureLeftGap(previous, checkpoint)
 	for kind, interval := range batch.Coverage {
 		prior := checkpoint.Coverage[kind]
 		state := previous.View.Kinds[kind]
 		// A kind with no earlier listing to compare with is a baseline: what
 		// changed since its saved coverage was never seen, so the interval is
 		// recorded as a gap rather than as a stretch with no changes.
-		knownFailure := previous.EvidenceFailure != "" || state.State == "error" || state.Partial || !listedBefore(previous.View, kind)
+		knownFailure := previous.EvidenceFailure != "" || unsavedCapture || state.State == "error" || state.Partial || !listedBefore(previous.View, kind)
 		if prior.To.IsZero() || !interval.To.After(prior.To) || !knownFailure && interval.To.Sub(prior.To) <= 2*inventoryCadence(kind) {
 			continue
 		}
@@ -387,12 +434,16 @@ func (service *Service) commitEvidence(ctx context.Context, generation inventory
 		}
 		batch.Records[i] = record
 	}
-	// The credential epoch fence is held for one store transaction at a time,
-	// never for the whole save: a large capture is saved in several
-	// transactions, and live reads that need the fence run between them.
+	// Each store transaction is admitted by the credential epoch fence, but
+	// the fence is not held while the database works: live reads and a
+	// connector rebuild need it, and a slow history store must never hold
+	// them. The save runs under the epoch's own context instead, so an epoch
+	// that ends cancels whatever part of the save is still in flight.
+	ctx, cancelEpoch := service.credentialContext(ctx)
+	defer cancelEpoch()
 	var fenced error
 	batch.Fence = func(ctx context.Context, transaction func() error) error {
-		fenced = service.commitStorage(ctx, "journal", transaction)
+		fenced = service.commitAdmitted(ctx, "journal", transaction)
 		return fenced
 	}
 	err := store.CommitEvidence(ctx, generation.EvidenceScope, batch)
@@ -426,7 +477,7 @@ func (service *Service) commitEvidence(ctx context.Context, generation inventory
 		err = storageStageFailure("journal", err)
 	}
 	if err != nil && historySaveRejected(err) {
-		service.recordHistorySaveRejection(generation.EvidenceBatch.ID)
+		service.recordHistorySaveRejection(generation.EvidenceBatch.ID, batch.Expected)
 	}
 	if err == nil {
 		err = service.rememberHistoryScope(generation.EvidenceScope)
@@ -491,6 +542,8 @@ func (service *Service) authorizeEvidence(ctx context.Context, namespace string)
 }
 
 func (service *Service) authorizeEvidenceKind(ctx context.Context, namespace, id string) error {
+	ctx, cancelIdentity := service.credentialContext(ctx)
+	defer cancelIdentity()
 	ctx = context.WithValue(ctx, captureReadContextKey{}, nil)
 	parts := strings.Split(id, "~")
 	if len(parts) != 3 {
@@ -536,7 +589,7 @@ func (service *Service) projectEvidence(record storage.EvidenceRecord) storage.E
 			}
 		case "change":
 			// Typed change identity and source were checked before projection.
-		case "issue_opened", "issue_observed", "issue_resolved":
+		case "issue_opened", "issue_observed", "issue_resolved", storage.EvidenceIssueCaughtUp:
 			var value storage.EvidenceIssue
 			err = json.Unmarshal(record.Payload, &value)
 			if err == nil {
@@ -666,7 +719,8 @@ func (service *Service) evidenceTimeline(ctx context.Context, query TimelineQuer
 	}
 	// Gaps are kept out of the keyset, so Total and the pages it implies count
 	// exactly the rows the walk shows; the page's gaps come from their own read.
-	source, err := service.queryEvidence(ctx, storage.EvidenceQuery{Since: query.Since, Until: query.Until, Namespace: query.Namespace, Kind: query.Kind, RootUID: query.RootUID, PodUID: query.PodUID, ResourceUID: query.ResourceUID, Type: kind, GapsApart: true, Limit: normalizePageLimit(query.Limit), Cursor: query.Cursor})
+	evidenceQuery := storage.EvidenceQuery{Since: query.Since, Until: query.Until, Namespace: query.Namespace, Kind: query.Kind, RootUID: query.RootUID, PodUID: query.PodUID, ResourceUID: query.ResourceUID, Type: kind, GapsApart: true, Limit: normalizePageLimit(query.Limit), Cursor: query.Cursor}
+	source, err := service.queryEvidence(ctx, evidenceQuery)
 	if err != nil {
 		return TimelinePage{}, err
 	}
@@ -675,6 +729,11 @@ func (service *Service) evidenceTimeline(ctx context.Context, query TimelineQuer
 	if !source.Checkpoint.PrunedThrough.IsZero() {
 		page.Gaps = append(page.Gaps, kubechanges.Gap{From: query.Since, To: source.Checkpoint.PrunedThrough})
 	}
+	// The store keeps gaps out of this keyset, so every gap among the items is
+	// a row the store counted that the read could not verify and shows only as
+	// unavailable evidence. Those rows are in the store's counts but never in
+	// the list.
+	hidden := 0
 	for _, record := range source.Items {
 		item := TimelineItem{ID: record.ID, At: record.At}
 		switch record.Type {
@@ -714,6 +773,7 @@ func (service *Service) evidenceTimeline(ctx context.Context, query TimelineQuer
 				return page, evidenceReadFailure(evidencePayloadDecode, err)
 			}
 			page.Gaps = append(page.Gaps, gap)
+			hidden++
 			continue
 		default:
 			continue
@@ -724,13 +784,38 @@ func (service *Service) evidenceTimeline(ctx context.Context, query TimelineQuer
 	if page.Gaps, err = appendEvidenceGaps(page.Gaps, source.Gaps); err != nil {
 		return page, err
 	}
-	page.Counts = map[string]int{"change": source.Counts["change"], "crash": source.Counts["crash"], "break": source.Counts["issue_opened"] + source.Counts["issue_resolved"]}
+	// The store counts rows before the read verifies them, so its count is
+	// the list's only once every counted row was read and none was hidden.
+	// The first page verifies the rest of the window, as far as the store
+	// counted it. A cursor page is not recounted, so it carries no count and
+	// says so; the client keeps the first page's.
+	if query.Cursor == "" {
+		visible, verifiedHidden, verified := page.Counts, hidden, source.Next == ""
+		if !verified {
+			visible, verifiedHidden, verified = service.verifyTimelineCount(ctx, evidenceQuery, source, page.Counts, hidden)
+		}
+		switch {
+		case !verified:
+			// Rows the read could not verify are counted, so no number here
+			// would describe the list.
+			page.Counts = map[string]int{"change": 0, "crash": 0, "break": 0}
+			page.CountUnknown, page.CountCapped = true, false
+		case verifiedHidden == 0:
+			page.Counts = timelineStoreCounts(source.Counts)
+		default:
+			// Every counted row was read: the rows the list shows are the count.
+			page.Counts, page.CountCapped = visible, false
+		}
+	} else {
+		page.Counts = nil
+		page.CountUnknown, page.CountCapped, page.uncounted = true, false, true
+	}
 	page.CrashCount, page.Total = page.Counts["crash"], page.Counts["change"]+page.Counts["crash"]+page.Counts["break"]
 	if !source.Checkpoint.CoveredThrough.IsZero() {
 		page.Sync.AgeSeconds = max(0, time.Since(source.Checkpoint.CoveredThrough).Seconds())
 	}
 	page.Gaps = mergeEvidenceGaps(page.Gaps, source.Since, source.Until)
-	page.Capture = service.historyCapture(source.Checkpoint)
+	page.Capture = service.historyCaptureContext(ctx, source.Checkpoint)
 	return page, nil
 }
 
@@ -744,13 +829,63 @@ func (service *Service) historicalIssues(ctx context.Context, options IssueOptio
 	if options.OccurrenceID != "" {
 		root, namespace = "", ""
 	}
-	source, err := service.queryEvidence(ctx, storage.EvidenceQuery{Lookup: options.Context == "persisted", AuthorityNamespace: options.Namespace, OccurrenceID: options.OccurrenceID, Center: options.Center, Variant: variant, Since: options.Since, Until: options.Until, Namespace: namespace, Kind: options.Kind, RootUID: root, Type: "occurrence", Limit: normalizePageLimit(options.Limit), Cursor: options.Cursor})
+	source, err := service.queryEvidence(ctx, storage.EvidenceQuery{Lookup: options.Context == "persisted", AuthorityNamespace: options.Namespace, OccurrenceID: options.OccurrenceID, Center: options.Center, Variant: variant, Since: options.Since, Until: options.Until, Namespace: namespace, Kind: options.Kind, RootUID: root, Type: "occurrence", Limit: normalizePageLimit(options.Limit), Cursor: options.Cursor, ItemsOnly: options.itemsOnly})
 	if err != nil {
 		return page, evidenceReadFailure(evidenceStoreQuery, err)
 	}
+	return service.historicalIssuePage(ctx, options, source)
+}
+
+// historicalOpenIssues reads, for each root, the stored occurrences of the
+// last window that historicalIssues reads for that root and its namespace,
+// without totals, in one history read. Page i belongs to roots[i]; an error
+// of one root is returned at its position, and an error of the whole read
+// alone.
+func (service *Service) historicalOpenIssues(ctx context.Context, roots []storage.EvidenceSubject, since, until time.Time, limit int) ([]IssuePage, []error, error) {
+	pages, failures := make([]IssuePage, len(roots)), make([]error, len(roots))
+	if service.evidenceStore() == nil {
+		return nil, nil, evidenceReadFailure(evidenceStoreQuery, evidenceReadFailure(evidenceStoreSelection, storage.ErrUnsupported))
+	}
+	if !since.IsZero() && !until.IsZero() && since.After(until) {
+		return nil, nil, evidenceReadFailure(evidenceStoreQuery, ErrInvalidArguments)
+	}
+	valid, positions := []storage.EvidenceSubject{}, []int{}
+	for i, root := range roots {
+		bad := false
+		for _, value := range []string{root.Namespace, root.RootUID} {
+			bad = bad || value != "" && (!safeSegment(value) || len(value) > 256)
+		}
+		if bad {
+			failures[i] = evidenceReadFailure(evidenceStoreQuery, ErrInvalidArguments)
+			continue
+		}
+		valid, positions = append(valid, root), append(positions, i)
+	}
+	if len(valid) == 0 {
+		return pages, failures, nil
+	}
+	sources, sourceFailures, err := service.persistedHistorySubjects(ctx, storage.EvidenceQuery{Since: since, Until: until, Type: "occurrence", Limit: normalizePageLimit(limit), ItemsOnly: true}, valid)
+	if err != nil {
+		return nil, nil, evidenceReadFailure(evidenceStoreQuery, err)
+	}
+	for j, i := range positions {
+		if sourceFailures[j] != nil {
+			failures[i] = evidenceReadFailure(evidenceStoreQuery, sourceFailures[j])
+			continue
+		}
+		pages[i], failures[i] = service.historicalIssuePage(ctx, IssueOptions{RootUID: roots[i].RootUID, Namespace: roots[i].Namespace, Since: since, Until: until, Limit: limit, itemsOnly: true}, sources[j])
+	}
+	return pages, failures, nil
+}
+
+// historicalIssuePage turns one stored occurrence page into the issue page a
+// read with options answers.
+func (service *Service) historicalIssuePage(ctx context.Context, options IssueOptions, source storage.EvidencePage) (IssuePage, error) {
+	page := IssuePage{Items: []Issue{}, Totals: map[string]int{}, Broken: BrokenTotals{BySeverity: map[string]int{}}, Sync: SyncStatus{State: "ready"}}
+	var err error
 	page.Authority, page.CountCapped = source.Authority, source.CountCapped
 	page.Total, page.Limit = source.Total, normalizePageLimit(options.Limit)
-	page.Capture = service.historyCapture(source.Checkpoint)
+	page.Capture = service.historyCaptureContext(ctx, source.Checkpoint)
 	for _, record := range source.Items {
 		if record.Type == "coverage_gap" {
 			if options.Context == "persisted" || options.OccurrenceID != "" || !options.Center.IsZero() {
@@ -790,9 +925,12 @@ func (service *Service) historicalIssues(ctx context.Context, options IssueOptio
 		}
 	}
 	page.Next = source.Next
-	if !source.CountCapped && source.Total == 0 && options.Cursor != "" {
+	if options.Cursor != "" {
+		// A cursor page is not recounted, so it carries no totals and says so;
+		// the client keeps the first page's.
 		page.Totals = map[string]int{}
 		page.Broken = BrokenTotals{BySeverity: map[string]int{}}
+		page.Total, page.CountCapped, page.CountUnknown = 0, false, true
 	} else if !source.CountCapped || source.Total > 0 {
 		totals := map[string]int{}
 		broken := BrokenTotals{BySeverity: map[string]int{}}
@@ -886,6 +1024,10 @@ func (service *Service) evidenceChanges(ctx context.Context, query ChangeQuery) 
 	if err != nil {
 		return page, evidenceReadFailure(evidenceStoreQuery, err)
 	}
+	if query.Cursor != "" {
+		// A cursor page is not recounted; the client keeps the first page's count.
+		page.Total, page.CountCapped, page.CountUnknown = 0, false, true
+	}
 	for _, record := range source.Items {
 		if record.Type == "coverage_gap" {
 			var gap kubechanges.Gap
@@ -909,7 +1051,7 @@ func (service *Service) evidenceChanges(ctx context.Context, query ChangeQuery) 
 		page.Gaps = append(page.Gaps, kubechanges.Gap{From: query.Since, To: source.Checkpoint.PrunedThrough})
 	}
 	page.Gaps = mergeEvidenceGaps(page.Gaps, source.Since, source.Until)
-	page.Capture = service.historyCapture(source.Checkpoint)
+	page.Capture = service.historyCaptureContext(ctx, source.Checkpoint)
 	return page, nil
 }
 
@@ -948,6 +1090,10 @@ func (service *Service) evidenceCrashes(ctx context.Context, query kubechanges.C
 		return page, err
 	}
 	page.CrashCount = source.Counts["crash"]
+	if query.Cursor != "" {
+		// A cursor page is not recounted; the client keeps the first page's count.
+		page.Total, page.CrashCount, page.CountCapped, page.CountUnknown = 0, 0, false, true
+	}
 	page.Since, page.Until = source.Since, source.Until
 	page.StartedAt = source.Checkpoint.StartedAt
 	page.RetentionFrom = source.Checkpoint.PrunedThrough
@@ -956,7 +1102,7 @@ func (service *Service) evidenceCrashes(ctx context.Context, query kubechanges.C
 	}
 	page.Gaps = mergeEvidenceGaps(page.Gaps, source.Since, source.Until)
 	page.CaptureGaps = mergeEvidenceGaps(page.CaptureGaps, source.Since, source.Until)
-	page.Capture = *service.historyCapture(source.Checkpoint)
+	page.Capture = *service.historyCaptureContext(ctx, source.Checkpoint)
 	return page, nil
 }
 
@@ -1239,6 +1385,30 @@ type restoreProofUnanswered struct{ error }
 
 func (err restoreProofUnanswered) Unwrap() error { return err.error }
 
+// restoreCheckPending is a read that found a stored generation whose restore
+// check under the running credential has not finished: the worker has not
+// proved it yet, or the read's own wait for that proof ran out. The cluster is
+// warming. No stored row is served, a page answers inventory not ready without
+// asking the cluster anything, and a sync report says pending, not error.
+type restoreCheckPending struct{ error }
+
+func (err restoreCheckPending) Unwrap() error { return err.error }
+
+// restoreCheckUnfinished reports a restore check that has not finished, as
+// opposed to one that ended with a verdict: a denial, a store fault or a
+// cluster that failed the check keep their own error.
+func restoreCheckUnfinished(err error) bool {
+	var unanswered restoreProofUnanswered
+	return errors.As(err, &unanswered) && unanswered.error == ErrInventoryNotReady
+}
+
+// isRestoreCheckPending reports a read answered as warming because its
+// stored generation's restore check has not finished.
+func isRestoreCheckPending(err error) bool {
+	var pending restoreCheckPending
+	return errors.As(err, &pending)
+}
+
 // identityProofFailure classifies a failed identity read. When the cluster
 // could not answer it, the cluster is unreachable as a whole: collecting it
 // again would publish failures over the stored generation, and after a restart
@@ -1282,7 +1452,17 @@ const (
 )
 
 func (service *Service) authorizeRestore(ctx context.Context, generation inventoryGeneration, caller restoreCaller) error {
-	if len(generation.View.Kinds) == 0 || service.evidenceStore() == nil {
+	if len(generation.View.Kinds) == 0 {
+		return nil
+	}
+	if service.evidenceStore() == nil {
+		if generationHoldsRecords(generation) && service.provesOnceCaptureStarts() {
+			// The store can prove this generation, but capture has not
+			// started, so nothing has proved it yet: its records are not
+			// served until it is. A generation without records serves only
+			// kind states, which hold nothing to withhold.
+			return restoreProofUnanswered{ErrInventoryNotReady}
+		}
 		return nil
 	}
 	authority := service.inventoryRestore
@@ -1375,6 +1555,13 @@ func (service *Service) authorizeRestore(ctx context.Context, generation invento
 	return err
 }
 
+// errStoredGenerationUnbound reports a stored generation that carries no
+// cluster identity, as one collected by an identity that may read only inside
+// namespaces does. It can never be proved, so it is never restored: the
+// cluster is collected again, and readers wait for that instead of being told
+// the cluster is unreachable.
+var errStoredGenerationUnbound = errors.Join(errors.New("kubernetes: stored inventory carries no cluster identity"), ErrInventoryNotReady)
+
 // proveStoredGeneration proves that this credential may read everything one
 // stored generation holds: the physical cluster identity, every kind it stored
 // cluster-wide, and every kind it stored only for a namespace, in that
@@ -1382,7 +1569,11 @@ func (service *Service) authorizeRestore(ctx context.Context, generation invento
 func (service *Service) proveStoredGeneration(ctx context.Context, generation inventoryGeneration) error {
 	bound, cancelIdentity := service.credentialContext(ctx)
 	defer cancelIdentity()
-	proofCtx, cancel := withOperationBudget(bound, 10*time.Second, 64, defaultOperationBytes, defaultOperationItems)
+	proofTime := 10 * time.Second
+	if service.restoreProofTime > 0 {
+		proofTime = service.restoreProofTime
+	}
+	proofCtx, cancel := withOperationBudget(bound, proofTime, 64, defaultOperationBytes, defaultOperationItems)
 	defer cancel()
 	scope, err := service.authorizeEvidence(proofCtx, "")
 	if err != nil {
@@ -1406,7 +1597,10 @@ func (service *Service) proveStoredGeneration(ctx context.Context, generation in
 			}
 		}
 	}
-	if expected == "" || expected != scope.ClusterUID {
+	if expected == "" {
+		return inventoryPayloadError{errStoredGenerationUnbound}
+	}
+	if expected != scope.ClusterUID {
 		return inventoryPayloadError{ErrClusterUnavailable}
 	}
 	held := map[string]bool{}
@@ -1464,4 +1658,89 @@ func (service *Service) proveStoredGeneration(ctx context.Context, generation in
 		}
 	}
 	return nil
+}
+
+// provesOnceCaptureStarts reports a registry-served cluster whose store proves
+// stored generations but whose proof is not enabled yet, because the registry
+// has not started capture and no worker runs for the scope. The process starts
+// capture before it registers any route or tool, so no request reaches this
+// window today; the check keeps it closed if that order ever changes. A scope
+// with a running worker is answered by that worker's own proof or publication.
+func (service *Service) provesOnceCaptureStarts() bool {
+	if service == nil || service.changes == nil || !service.registered {
+		return false
+	}
+	service.changes.mu.Lock()
+	enabled := service.changes.evidenceEnabled
+	cache := service.changes.inventories[service.indexScope()]
+	service.changes.mu.Unlock()
+	if enabled || cache != nil && cache.started {
+		return false
+	}
+	store, ok := service.usageProvider().(storage.EvidenceStore)
+	return ok && store.EvidencePolicy().Mode != "unsupported"
+}
+
+// generationHoldsRecords reports whether a generation holds any object records,
+// cluster-wide or read inside a namespace.
+func generationHoldsRecords(generation inventoryGeneration) bool {
+	if len(generation.View.Records) > 0 || len(generation.Resources) > 0 {
+		return true
+	}
+	for _, snapshot := range generation.Namespaces {
+		if len(snapshot.Records) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// timelineStoreCounts is the store's count of a timeline window by item type.
+func timelineStoreCounts(counts map[string]int) map[string]int {
+	return map[string]int{"change": counts["change"], "crash": counts["crash"], "break": counts["issue_opened"] + counts["issue_resolved"]}
+}
+
+// timelineVerifyLimit is the page size of the walk that verifies a timeline
+// window's count past its first page.
+const timelineVerifyLimit = 500
+
+// verifyTimelineCount reads the rest of a timeline window after its first
+// page, as far as the store counted it, and counts the rows the list can show
+// by type and the rows it hides. verified is false when the walk could not
+// read every counted row: a read failed, or the store's count is a lower
+// bound with rows hidden among those it covers.
+func (service *Service) verifyTimelineCount(ctx context.Context, query storage.EvidenceQuery, first storage.EvidencePage, shown map[string]int, hidden int) (map[string]int, int, bool) {
+	visible := map[string]int{}
+	for kind, count := range shown {
+		visible[kind] = count
+	}
+	read := len(first.Items)
+	limit := 0
+	for _, count := range first.Counts {
+		limit += count
+	}
+	query.Limit = timelineVerifyLimit
+	for cursor := first.Next; cursor != "" && read < limit; {
+		query.Cursor = cursor
+		page, err := service.queryEvidence(ctx, query)
+		if err != nil {
+			return nil, 0, false
+		}
+		for _, record := range page.Items {
+			switch record.Type {
+			case "change", "crash":
+				visible[record.Type]++
+			case "issue_opened", "issue_resolved":
+				visible["break"]++
+			case "coverage_gap":
+				hidden++
+			}
+		}
+		read += len(page.Items)
+		if len(page.Items) == 0 && page.Next == cursor {
+			return nil, 0, false
+		}
+		cursor = page.Next
+	}
+	return visible, hidden, read >= limit && (!first.CountCapped || hidden == 0)
 }

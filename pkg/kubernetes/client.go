@@ -76,16 +76,30 @@ type contextDialer interface {
 	DialContext(context.Context, string, string) (net.Conn, error)
 }
 
+// productionIndexRate and productionIndexBurst pace a client's inventory
+// LIST requests.
+const (
+	productionIndexRate  = 2
+	productionIndexBurst = 4
+)
+
 // Client is a read-only, bounded Kubernetes API transport.
 type Client struct {
-	namespace      string
-	base           *url.URL
-	credentials    CredentialSource
-	timeout        time.Duration
-	maxBodyBytes   int64
-	http           *http.Client
-	streamHTTP     *http.Client
-	indexLimiter   *rate.Limiter
+	namespace    string
+	base         *url.URL
+	credentials  CredentialSource
+	timeout      time.Duration
+	maxBodyBytes int64
+	http         *http.Client
+	streamHTTP   *http.Client
+	indexLimiter *rate.Limiter
+	// discoveryLimiter paces background discovery reads apart from inventory
+	// LISTs, so a discovery walk never waits behind the LIST pace.
+	discoveryLimiter *rate.Limiter
+	// discoveryBound replaces discoveryWalkBound for one client when set; a
+	// test fixture serving many API groups uses it on a loaded machine. Zero
+	// keeps the production bound.
+	discoveryBound time.Duration
 	metadataMu     sync.Mutex
 	metadataDenied map[metadataDenyKey]metadataDenyMemo
 	now            func() time.Time
@@ -95,6 +109,15 @@ type Client struct {
 	authGeneration atomic.Uint64
 	authContext    context.Context
 	authCancel     context.CancelFunc
+	// proofs caches identity proofs per token for sources whose renewals
+	// are proved; it is created on first use.
+	proofsMu sync.Mutex
+	proofs   *credentialProofs
+	// identityChanges counts principal-change rebuilds in a row, with the
+	// changed field names, for the warning that the identity is not stable.
+	identityMu      sync.Mutex
+	identityChanges int
+	identityFields  map[string]bool
 }
 
 func (client *Client) credentialEpochContext() (context.Context, context.CancelFunc) {
@@ -142,6 +165,36 @@ type captureReadContextKey struct{}
 
 func captureReadContext(ctx context.Context, owner string) context.Context {
 	return context.WithValue(ctx, captureReadContextKey{}, owner)
+}
+
+type discoveryReadContextKey struct{}
+
+// discoveryRead marks the reads of a discovery walk. In the background they
+// take the discovery pace instead of the inventory LIST pace. Discovery is a
+// bounded set of small metadata documents, cached between cycles; sharing the
+// LIST pace made a full walk of a cluster with many API groups outlast its
+// own time bound, so the groups listed last (installed CRD groups such as the
+// Gateway API) were never read and their kinds looked unserved.
+func discoveryRead(ctx context.Context) context.Context {
+	return context.WithValue(ctx, discoveryReadContextKey{}, true)
+}
+
+// newDiscoveryLimiter fits the largest walk discovery may make within the
+// time bound a collection cycle gives it.
+func newDiscoveryLimiter() *rate.Limiter {
+	return rate.NewLimiter(rate.Limit(float64(discoveryRequests)/discoveryWalkBound.Seconds()), 16)
+}
+
+// discoveryWalkBound is the time a collection cycle gives one discovery walk.
+const discoveryWalkBound = 10 * time.Second
+
+// discoveryWalkTimeout is the time this client's collection cycle gives one
+// discovery walk.
+func (client *Client) discoveryWalkTimeout() time.Duration {
+	if client != nil && client.discoveryBound > 0 {
+		return client.discoveryBound
+	}
+	return discoveryWalkBound
 }
 
 // NewClient validates transport policy and constructs a read-only API client.
@@ -208,7 +261,7 @@ func NewClient(config Config) (*Client, error) {
 	client := &Client{
 		namespace: config.Namespace,
 		base:      base, credentials: credentials, timeout: timeout, maxBodyBytes: maxBodyBytes,
-		indexLimiter: rate.NewLimiter(2, 4), metadataDenied: map[metadataDenyKey]metadataDenyMemo{},
+		indexLimiter: rate.NewLimiter(productionIndexRate, productionIndexBurst), discoveryLimiter: newDiscoveryLimiter(), metadataDenied: map[metadataDenyKey]metadataDenyMemo{},
 		http:       &http.Client{Transport: transport, Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return ErrRedirect }},
 		streamHTTP: &http.Client{Transport: streamTransport, CheckRedirect: func(*http.Request, []*http.Request) error { return ErrRedirect }},
 	}
@@ -278,7 +331,8 @@ func (client *Client) waitBackoff(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return ctx.Err()
+			// The API server asked for this wait.
+			return markKubernetesTimeout(ctx.Err())
 		case <-timer.C:
 		}
 	}
@@ -294,9 +348,15 @@ func (client *Client) getBounded(ctx context.Context, apiPath, accept string, ma
 	if err := client.waitBackoff(ctx); err != nil {
 		return nil, false, err
 	}
-	if _, background := ctx.Value(captureReadContextKey{}).(string); background && client.indexLimiter != nil {
-		if err := client.indexLimiter.Wait(ctx); err != nil {
-			return nil, false, err
+	if _, background := ctx.Value(captureReadContextKey{}).(string); background {
+		limiter := client.indexLimiter
+		if discovery, _ := ctx.Value(discoveryReadContextKey{}).(bool); discovery {
+			limiter = client.discoveryLimiter
+		}
+		if limiter != nil {
+			if err := limiter.Wait(ctx); err != nil {
+				return nil, false, err
+			}
 		}
 	}
 	budget := operationBudgetFrom(ctx)
@@ -327,15 +387,21 @@ func (client *Client) getBounded(ctx context.Context, apiPath, accept string, ma
 		requestCredentialGeneration = service.identity.requestGeneration.Load()
 	}
 	if client.credentials != nil {
+		if err := client.requireCredentialEpoch(ctx); err != nil {
+			return nil, false, err
+		}
 		authorization, credentialErr := client.credentials.Authorization(requestCtx)
 		if credentialErr != nil {
 			return nil, false, credentialErr
 		}
 		if service, ok := ctx.Value(credentialEpochContextKey{}).(*Service); ok {
-			accepted, certificate, err := service.acceptCredentialForRequest(ctx, authorization)
+			// The admitted header can be the previous, proven token while
+			// the renewed one is still being proved.
+			admitted, accepted, certificate, err := service.acceptCredentialForRequest(ctx, authorization)
 			if err != nil {
 				return nil, false, err
 			}
+			authorization = admitted
 			requestService, requestCredentialGeneration = service, accepted
 			requestCertificate = certificate
 		} else {
@@ -353,6 +419,10 @@ func (client *Client) getBounded(ctx context.Context, apiPath, accept string, ma
 		return nil, false, err
 	}
 	defer closeTransport()
+	// A deadline that already passed before the request was sent was spent
+	// inside Versus (a lock, the credential, the history store), so only one
+	// that fires during the round trip is a Kubernetes timeout.
+	sentInTime := requestCtx.Err() == nil
 	response, err := requestClient.Do(request)
 	if err != nil {
 		if errors.Is(err, ErrRedirect) {
@@ -361,7 +431,11 @@ func (client *Client) getBounded(ctx context.Context, apiPath, accept string, ma
 		if budget.expired() {
 			return nil, false, ErrOperationBudget
 		}
-		return nil, false, fmt.Errorf("kubernetes: request failed: %w", err)
+		err = fmt.Errorf("kubernetes: request failed: %w", err)
+		if sentInTime {
+			err = markKubernetesTimeout(err)
+		}
+		return nil, false, err
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
@@ -372,6 +446,9 @@ func (client *Client) getBounded(ctx context.Context, apiPath, accept string, ma
 			client.backoffMu.Unlock()
 		}
 		currentRequest := requestService == nil || requestService.identity.requestGeneration.Load() == requestCredentialGeneration
+		if response.StatusCode == http.StatusUnauthorized && requestService != nil {
+			requestService.noteRejectedCredential(request.Header.Get("Authorization"))
+		}
 		if response.StatusCode == http.StatusUnauthorized && currentRequest {
 			if client.rejectRequestCredential(request.Header.Get("Authorization"), authGeneration, recoveryFromContext(ctx)) && requestService != nil {
 				requestService.denyHistoryAuthority(ctx, apiPath, true)
@@ -413,7 +490,7 @@ func (client *Client) getBounded(ctx context.Context, apiPath, accept string, ma
 	limited := io.LimitReader(response.Body, maxBytes+1)
 	data, err := io.ReadAll(limited)
 	if err != nil {
-		return nil, false, fmt.Errorf("kubernetes: read response: %w", err)
+		return nil, false, markKubernetesTimeout(fmt.Errorf("kubernetes: read response: %w", err))
 	}
 	if !budget.takeBytes(int64(len(data))) {
 		return nil, false, ErrOperationBudget
@@ -428,6 +505,20 @@ func (client *Client) getBounded(ctx context.Context, apiPath, accept string, ma
 		}
 	}
 	return data, truncated, nil
+}
+
+// requireCredentialEpoch refuses a data request that is not bound to a
+// credential epoch when the source's renewed tokens must be proved first. Only
+// an epoch knows which token is proven; an unbound request would send whatever
+// the source returned last, including a candidate that has not been proved.
+func (client *Client) requireCredentialEpoch(ctx context.Context) error {
+	if _, proven := client.credentials.(provenCredentialSource); !proven {
+		return nil
+	}
+	if _, bound := ctx.Value(credentialEpochContextKey{}).(*Service); bound {
+		return nil
+	}
+	return ErrCredentialUnavailable
 }
 
 func (client *Client) requestURL(apiPath string) (string, error) {
@@ -467,7 +558,7 @@ func validateEndpoint(value string, policy endpointPolicy) (*url.URL, error) {
 		}
 	}
 	if address := net.ParseIP(parsed.Hostname()); address != nil && !policy.allows(address) {
-		return nil, ErrInvalidEndpoint
+		return nil, policy.refusal(address)
 	}
 	parsed.Path = ""
 	return parsed, nil
@@ -491,7 +582,7 @@ func guardedDialContext(dialer contextDialer, resolver ipResolver, policy endpoi
 		}
 		for _, candidate := range addresses {
 			if !policy.allows(candidate.IP) {
-				return nil, ErrInvalidEndpoint
+				return nil, policy.refusal(candidate.IP)
 			}
 		}
 		var lastErr error
@@ -525,6 +616,22 @@ func (policy endpointPolicy) allows(address net.IP) bool {
 		}
 	}
 	return false
+}
+
+// refusal names a refused address and the setting that would allow it.
+func (policy endpointPolicy) refusal(address net.IP) error {
+	refused := &endpointRefusedError{address: address}
+	switch {
+	case address == nil:
+		return ErrInvalidEndpoint
+	case address.IsUnspecified(), address.IsMulticast(), address.IsLinkLocalUnicast(), address.IsLinkLocalMulticast():
+		refused.reason = "an unspecified, multicast or link-local address"
+	case address.IsLoopback():
+		refused.reason, refused.setting = "a loopback address", "allow_loopback"
+	default:
+		refused.reason, refused.setting = "on a private network", "allow_private_networks"
+	}
+	return refused
 }
 
 func isLoopbackHost(host string) bool {

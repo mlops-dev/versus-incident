@@ -22,6 +22,7 @@ import (
 type historyReadFaultStore struct {
 	storage.Provider
 	storage.EvidenceStore
+	storage.KubernetesInventoryStore
 	storage.BlobCAS
 	failReads atomic.Bool
 }
@@ -116,6 +117,7 @@ func requireNoPageHistoryPartial(t *testing.T, page IssuePage) {
 // the same issue is enriched identically whether it lands on page 1 or
 // page 2. Its >500-change window marks only that issue; the page stays clean.
 func TestIssuesEnrichmentIsPageIndependent(t *testing.T) {
+	t.Parallel()
 	now := time.Now().UTC()
 	brokeAt := now.Add(-6 * time.Hour)
 	provider := storage.NewMemory()
@@ -187,7 +189,7 @@ func TestIssuesEnrichmentIsPageIndependent(t *testing.T) {
 func TestIssuesHistoryReadErrorMarksOnlyThePagePartial(t *testing.T) {
 	brokeAt := time.Now().UTC().Add(-time.Hour)
 	memory := storage.NewMemory()
-	fault := &historyReadFaultStore{Provider: memory, EvidenceStore: memory.(storage.EvidenceStore), BlobCAS: memory.(storage.BlobCAS)}
+	fault := &historyReadFaultStore{Provider: memory, EvidenceStore: memory.(storage.EvidenceStore), KubernetesInventoryStore: inventoryStoreOf(memory), BlobCAS: memory.(storage.BlobCAS)}
 	service := issueHistoryService(t, fault)
 	commitCappedChangeWindow(t, service, brokeAt)
 	seedInventory(t, service, []kubeindex.Record{brokenDeploymentRecord("target", "target", brokeAt)})
@@ -220,6 +222,7 @@ func TestIssuesHistoryReadErrorMarksOnlyThePagePartial(t *testing.T) {
 // The two windows overlap by one minute, so they are read together when both
 // issues are on the page.
 func TestIssuesEnrichmentIgnoresANeighboursCappedWindow(t *testing.T) {
+	t.Parallel()
 	now := time.Now().UTC()
 	brokeAt := now.Add(-6 * time.Hour)
 	neighbourBrokeAt := brokeAt.Add(31 * time.Minute)

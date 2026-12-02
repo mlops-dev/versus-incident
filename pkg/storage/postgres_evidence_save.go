@@ -65,10 +65,11 @@ func evidencePartEnd(records []EvidenceRecord, start, size int) int {
 }
 
 // evidenceSaveTimedOut reports a save transaction that ran out of time, which
-// a smaller part can avoid.
+// a smaller part can avoid: its deadline, the database's statement timeout,
+// or its lock timeout.
 func evidenceSaveTimedOut(err error) bool {
 	var pgErr *pgconn.PgError
-	return errors.Is(err, context.DeadlineExceeded) || errors.As(err, &pgErr) && pgErr.Code == "57014"
+	return errors.Is(err, context.DeadlineExceeded) || errors.As(err, &pgErr) && (pgErr.Code == "57014" || pgErr.Code == "55P03")
 }
 
 // evidenceSaveError types the database's refusal of text it cannot hold. The
@@ -95,23 +96,44 @@ func (p *postgresProvider) evidenceCutoff() time.Time {
 	return time.Now().UTC().Add(-p.evidenceRetention)
 }
 
-// writeRetainedEvidenceEvents writes the records retention would keep. A
-// record older than the cutoff would be removed by the next retention pass,
-// and writing it would re-create a month retention already dropped, so it is
-// counted as expired and not written.
-func writeRetainedEvidenceEvents(ctx context.Context, tx *sql.Tx, key string, records []EvidenceRecord, heartbeat time.Duration, cutoff time.Time) (evidenceWriteStats, error) {
-	retained := records
-	if !cutoff.IsZero() {
-		retained = make([]EvidenceRecord, 0, len(records))
-		for _, record := range records {
-			if record.At.Before(cutoff) {
-				continue
-			}
-			retained = append(retained, record)
-		}
+// catchUpWithoutMonth keeps catch-up resolutions out of months whose
+// partition is gone: retention dropped it, or it was never made. A catch-up
+// resolution is dated just after the issue's last sighting, which can be in
+// such a month. The issue still resolves, but its journal record is left out
+// and its closing observation is not written, so the save never recreates
+// the month. It answers the records to write and the state whose
+// observations are written; the full state still links the issue's versions.
+func catchUpWithoutMonth(ctx context.Context, tx *sql.Tx, state evidenceState, records []EvidenceRecord) ([]EvidenceRecord, evidenceState, error) {
+	if len(state.caughtUp) == 0 {
+		return records, state, nil
 	}
-	stats, err := writeEvidenceEvents(ctx, tx, key, retained, heartbeat)
-	stats.Offered = len(records)
-	stats.Expired = len(records) - len(retained)
-	return stats, err
+	dropped := map[string]bool{}
+	for _, closed := range state.caughtUp {
+		month := closed.UTC().Format("200601")
+		if _, checked := dropped[month]; checked {
+			continue
+		}
+		var present bool
+		if err := tx.QueryRowContext(ctx, `SELECT bool_and(COALESCE((SELECT relkind<>'p' FROM pg_class WHERE oid=to_regclass(parent)),TRUE) OR to_regclass(child) IS NOT NULL)
+ FROM (VALUES ('kubernetes_evidence_events','evidence_event_month_'||$1::text),('kubernetes_evidence_occurrence_observations','evidence_observation_month_'||$1::text)) AS months(parent,child)`, month).Scan(&present); err != nil {
+			return nil, state, err
+		}
+		dropped[month] = !present
+	}
+	kept := records[:0:0]
+	for _, record := range records {
+		if record.Type == EvidenceIssueCaughtUp && dropped[record.At.UTC().Format("200601")] {
+			continue
+		}
+		kept = append(kept, record)
+	}
+	written := state
+	written.Observations = make([]occurrenceObservation, 0, len(state.Observations))
+	for _, observation := range state.Observations {
+		if closed, caught := state.caughtUp[observation.OccurrenceID]; caught && observation.At.Equal(closed) && dropped[closed.UTC().Format("200601")] {
+			continue
+		}
+		written.Observations = append(written.Observations, observation)
+	}
+	return kept, written, nil
 }

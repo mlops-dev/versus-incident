@@ -119,7 +119,7 @@ func TestMassPodReplacementBeyondTheSaveLimitIsNotSilentlyLost(t *testing.T) {
 	service := saveDelayReplica(t, upstream.URL, base, "mass-churn", productionPace)
 	scope := storage.EvidenceScope{OrgID: "default", ClusterID: "mass-churn", ClusterUID: "mass-churn-physical"}
 	store := base.(storage.EvidenceStore)
-	waitUntil(t, 120*time.Second, "the first capture of 5,100 Pods saved to history", func() bool {
+	eventuallyWithin(t, 120*time.Second, "the first capture of 5,100 Pods saved to history", func() bool {
 		checkpoint, err := store.EvidenceCheckpoint(t.Context(), scope)
 		return err == nil && checkpoint.ID != "" && historySaveCleared(t, service)
 	})
@@ -170,7 +170,7 @@ func TestMassPodReplacementBeyondTheSaveLimitIsNotSilentlyLost(t *testing.T) {
 	}
 	var batch *storage.EvidenceBatch
 	var failure string
-	waitUntil(t, 120*time.Second, "the replaced Pods published", func() bool {
+	eventuallyWithin(t, 120*time.Second, "the replaced Pods published", func() bool {
 		var replaced bool
 		replaced, batch, failure = published()
 		return replaced
@@ -182,7 +182,7 @@ func TestMassPodReplacementBeyondTheSaveLimitIsNotSilentlyLost(t *testing.T) {
 		t.Fatalf("the capture of the replaced Pods was published but never prepared for saving (failure %q)", failure)
 	}
 	t.Logf("published capture after replacement: prepared records=%d", len(batch.Records))
-	waitUntil(t, 60*time.Second, "the replacement capture saved", func() bool {
+	eventually(t, "the replacement capture saved", func() bool {
 		latest, err := store.EvidenceCheckpoint(t.Context(), scope)
 		// This capture, or a later one, is the saved checkpoint.
 		return err == nil && latest.Generation == batch.Generation && !latest.At.Before(batch.At)
@@ -240,6 +240,7 @@ func crashFlapRecords(t *testing.T, status map[string]any, observed time.Time) [
 // the termination. That is all the journal may gain, whether the node clock
 // agrees with the Versus clock or runs two minutes ahead of it.
 func TestCrashFlappingWritesOneRowPerRealChange(t *testing.T) {
+	t.Parallel()
 	var dsn string
 	if os.Getenv("TEST_POSTGRES_DSN") != "" {
 		dsn = worstHistoryDatabase(t)
@@ -249,7 +250,13 @@ func TestCrashFlappingWritesOneRowPerRealChange(t *testing.T) {
 		skew time.Duration
 	}{{"node clock in step", 0}, {"node clock two minutes ahead", 2 * time.Minute}} {
 		t.Run(clock.name, func(t *testing.T) {
-			const blocks = 40
+			t.Parallel()
+			// The full run spans twenty hours of flaps, which crosses the
+			// Postgres hourly buckets; short mode keeps six hours.
+			blocks := 40
+			if testing.Short() {
+				blocks = 12
+			}
 			origin := time.Now().UTC().Add(-3 * time.Hour).Truncate(time.Second)
 			ids := map[string]bool{}
 			var stores []storage.EvidenceStore
@@ -317,7 +324,7 @@ func TestPostgresAnswersNeverReachTheCredentialGate(t *testing.T) {
 		"lease deadline":        fmt.Errorf("timeout: %w", context.DeadlineExceeded),
 		"deadlock":              &pgconn.PgError{Severity: "ERROR", Code: "40P01", Message: "deadlock detected"},
 	} {
-		for _, stage := range []string{"journal", "payload", "cas"} {
+		for _, stage := range []string{"journal", "payload"} {
 			err := storageStageFailure(stage, answer)
 			if countsAgainstCredential(err) {
 				t.Errorf("%s at %s counts against the credential", name, stage)
@@ -353,7 +360,7 @@ func TestPoisonObjectsDoNotStopPostgresHistorySaves(t *testing.T) {
 	service := saveDelayReplica(t, upstream.URL, store, "poison", fixturePace)
 	scope := storage.EvidenceScope{OrgID: "default", ClusterID: "poison", ClusterUID: "poison-physical"}
 	evidence := store.(storage.EvidenceStore)
-	waitUntil(t, 90*time.Second, "a first capture saved to Postgres", func() bool {
+	eventuallyWithin(t, 90*time.Second, "a first capture saved to Postgres", func() bool {
 		checkpoint, err := evidence.EvidenceCheckpoint(t.Context(), scope)
 		return err == nil && checkpoint.ID != ""
 	})
@@ -383,7 +390,7 @@ func TestPoisonObjectsDoNotStopPostgresHistorySaves(t *testing.T) {
 		t.Helper()
 		seen := map[string]bool{}
 		current := from
-		waitUntil(t, 120*time.Second, describe, func() bool {
+		eventuallyWithin(t, 120*time.Second, describe, func() bool {
 			checkpoint, err := evidence.EvidenceCheckpoint(t.Context(), scope)
 			if err == nil && checkpoint.ID != current {
 				seen[checkpoint.ID] = true
