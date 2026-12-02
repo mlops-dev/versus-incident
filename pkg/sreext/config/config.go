@@ -37,6 +37,17 @@ const configPath = "config/sreext.yaml"
 // one issue fetch into an unbounded model prompt.
 const maxCommentsLimit = 200
 
+// DefaultMaxModelCalls is the cap on model calls in one chat turn when
+// chat.max_model_calls is unset. Each call may request several tools, and the
+// turn ends with an answer rather than an error when the cap is reached, so
+// the cap is a budget for how far one answer investigates.
+const DefaultMaxModelCalls = 128
+
+// maxModelCallsLimit bounds chat.max_model_calls. Every call resends the whole
+// conversation including earlier tool results, so the prompt grows with each
+// call and an unbounded cap would only end at the model's context limit.
+const maxModelCallsLimit = 1024
+
 // maxPersonaBytes bounds the persona text, inline or from a file. The text is
 // added to the system prompt of every chat turn, so its size is paid for on
 // every request.
@@ -67,6 +78,22 @@ type Root struct {
 	Argo    ArgoConfig    `mapstructure:"argo"`
 	Persona PersonaConfig `mapstructure:"persona"`
 	Auth    AuthConfig    `mapstructure:"auth"`
+	Chat    ChatConfig    `mapstructure:"chat"`
+}
+
+// ChatConfig bounds one chat turn.
+type ChatConfig struct {
+	// MaxModelCalls caps the model calls one turn may make. 0 uses
+	// DefaultMaxModelCalls.
+	MaxModelCalls int `mapstructure:"max_model_calls"`
+}
+
+// ModelCalls returns the configured cap, or the default when it is unset.
+func (c ChatConfig) ModelCalls() int {
+	if c.MaxModelCalls <= 0 {
+		return DefaultMaxModelCalls
+	}
+	return c.MaxModelCalls
 }
 
 // AuthConfig identifies users from an OpenID Connect ID token that an
@@ -285,6 +312,9 @@ func (r Root) Validate() error {
 		if j.MaxComments < 0 || j.MaxComments > maxCommentsLimit {
 			problems = append(problems, fmt.Errorf("sreext.jira.max_comments %d must be between 0 and %d", j.MaxComments, maxCommentsLimit))
 		}
+	}
+	if n := r.Chat.MaxModelCalls; n < 0 || n > maxModelCallsLimit {
+		problems = append(problems, fmt.Errorf("sreext.chat.max_model_calls %d must be between 0 and %d", n, maxModelCallsLimit))
 	}
 	problems = append(problems, r.Auth.withDefaults().validate()...)
 	if a := r.Argo; a.Enable {

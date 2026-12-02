@@ -47,6 +47,7 @@ import (
 	_ "github.com/VersusControl/versus-incident/pkg/sreext/persona"
 	_ "github.com/VersusControl/versus-incident/pkg/sreext/tools/jira"
 	_ "github.com/VersusControl/versus-incident/pkg/sreext/tools/platform"
+	_ "github.com/VersusControl/versus-incident/pkg/sreext/turnbudget"
 
 	"github.com/gofiber/fiber/v2"
 	"github.com/gofiber/fiber/v2/middleware/recover"

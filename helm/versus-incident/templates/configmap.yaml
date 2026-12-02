@@ -536,6 +536,9 @@ data:
         enable: {{ dig "enable" true $sreextPersona }}
         file: {{ $sreextPersona.file | default "" | toJson }}
         prompt: {{ $sreextPersona.prompt | default "" | toJson }}
+      {{- $sreextChat := $sreext.chat | default dict }}
+      chat:
+        max_model_calls: {{ $sreextChat.maxModelCalls | default 0 }}
       {{- $sreextAuth := $sreext.auth | default dict }}
       auth:
         enable: {{ dig "enable" false $sreextAuth }}

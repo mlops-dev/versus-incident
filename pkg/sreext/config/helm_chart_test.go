@@ -153,6 +153,7 @@ func TestHelmChartSreextLoads(t *testing.T) {
 	want.Persona = PersonaConfig{Enable: true, File: "persona/heobot.md", Prompt: inline, Text: inline}
 	want.Auth = AuthConfig{Enable: true, IssuerURL: "https://sso.example.com/realms/main", ClientID: "heobot", TokenHeader: "X-Forwarded-Id-Token",
 		IdentityClaims: []string{"preferred_username"}, AllowedGroups: []string{"sre", "mlops"}, GroupsClaim: "roles"}
+	want.Chat = ChatConfig{MaxModelCalls: 40}
 	if !reflect.DeepEqual(root, want) {
 		t.Fatalf("loaded = %+v\nwant     %+v", root, want)
 	}

@@ -195,6 +195,7 @@ alert:
 | `agent.ai.timeout` | Cap on one model request, including reading the reply (needs a unit, e.g. `"3m"`; empty keeps 3m) | `""` |
 | `agent.ai.analyze.runTimeout` | Cap on one whole analyze run, which makes several model calls (empty keeps 5m) | `""` |
 | `agent.ai.chat.runTimeout` | Cap on one whole chat turn, which makes several model calls (empty keeps 10m) | `""` |
+| `sreext.chat.maxModelCalls` | Most model calls one chat answer may make. On the last call, or when less time is left than one model call, the tools are withdrawn and the model answers with what it gathered (`0` keeps 128, max 1024) | `0` |
 | `connectors.kubernetes.multiple` | Connect several clusters (1 to 16) listed under `connectors.kubernetes.clusters`; the agent then picks a cluster per tool call | `false` |
 | `connectors.kubernetes.existingSecret` | Secret you manage that holds the cluster credentials (keys: `token`, `ca_data`, `client_certificate_data`, `client_key_data`, `aks_client_secret`, and `actor_`-prefixed ones; absent keys stay unset). Set per entry under `clusters` when `multiple` is on. Not combinable with inline credentials | `""` |
 | `agent.tools.toolTimeout` | Per-tool dispatch timeout for analyze tools | `"20s"` |

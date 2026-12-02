@@ -34,6 +34,13 @@ sreext:
     file: persona/heobot.md
     # Inline style text. When set it is used instead of the file.
     prompt: ""
+  # Bounds of one chat turn.
+  chat:
+    # Most model calls one answer may make; each call can request several
+    # tools. On the last call, or when less time is left than one model call
+    # needs, the tools are withdrawn and the model answers with what it has
+    # gathered. 0 uses the default (128), max 1024.
+    max_model_calls: 0
 
   # Per-user sign-in from an OIDC ID token forwarded by an authenticating proxy
   # (for example oauth2-proxy with --pass-authorization-header). The token is

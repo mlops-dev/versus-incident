@@ -62,6 +62,7 @@ type Agent struct {
 	tools        []core.Tool
 	toolDisplays map[string]string
 	toolTimeout  time.Duration
+	modelTimeout time.Duration
 	toolProvider func() ([]core.Tool, error)
 	seedProvider func() ([]core.Tool, error)
 }
@@ -91,7 +92,7 @@ func New(ctx context.Context, cfg config.AgentAIConfig, tools []core.Tool, opts 
 		filtered = append(filtered, value)
 		displays[value.Name()] = core.ToolDisplayName(value)
 	}
-	agent := &Agent{cfg: cfg, runtime: opts.Runtime, tools: filtered, toolDisplays: displays, toolTimeout: toolTimeout, toolProvider: opts.ToolProvider, seedProvider: opts.SeedProvider}
+	agent := &Agent{cfg: cfg, runtime: opts.Runtime, tools: filtered, toolDisplays: displays, toolTimeout: toolTimeout, modelTimeout: opts.Timeout, toolProvider: opts.ToolProvider, seedProvider: opts.SeedProvider}
 	if opts.ChatModel != nil {
 		if _, err := agent.buildRunner(ctx, opts.ChatModel); err != nil {
 			return nil, err
@@ -129,12 +130,13 @@ func (agent *Agent) buildRunner(ctx context.Context, chatModel model.ToolCalling
 		}
 		einoTools = append(einoTools, adapted)
 	}
+	limits := TurnLimits{MaxModelCalls: currentMaxModelCalls(), ModelTimeout: agent.modelTimeout}
 	chatAgent, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
 		Name:          "chat",
 		Description:   "Read-only DevOps and SRE assistant for connected systems",
 		Instruction:   Instruction(),
 		Model:         chatModel,
-		MaxIterations: MaxToolIterations,
+		MaxIterations: limits.MaxModelCalls,
 		ToolsConfig: adk.ToolsConfig{ToolsNodeConfig: compose.ToolsNodeConfig{
 			Tools: einoTools,
 			UnknownToolsHandler: func(_ context.Context, name, _ string) (string, error) {
@@ -142,7 +144,7 @@ func (agent *Agent) buildRunner(ctx context.Context, chatModel model.ToolCalling
 			},
 			ExecuteSequentially: true,
 		}},
-		Handlers: []adk.ChatModelAgentMiddleware{&turnMiddleware{BaseChatModelAgentMiddleware: &adk.BaseChatModelAgentMiddleware{}}},
+		Handlers: turnHandlers(limits),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("chat: build ADK agent: %w", err)

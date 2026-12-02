@@ -487,3 +487,22 @@ func TestValidate_Auth(t *testing.T) {
 		t.Fatalf("a disabled auth block must not be checked: %v", err)
 	}
 }
+
+func TestChatModelCallsDefaultAndBounds(t *testing.T) {
+	if got := (ChatConfig{}).ModelCalls(); got != DefaultMaxModelCalls {
+		t.Fatalf("unset = %d, want %d", got, DefaultMaxModelCalls)
+	}
+	if got := (ChatConfig{MaxModelCalls: 40}).ModelCalls(); got != 40 {
+		t.Fatalf("set = %d, want 40", got)
+	}
+	for _, bad := range []int{-1, maxModelCallsLimit + 1} {
+		if err := (Root{Chat: ChatConfig{MaxModelCalls: bad}}).Validate(); err == nil {
+			t.Fatalf("max_model_calls %d passed validation", bad)
+		}
+	}
+	for _, good := range []int{0, 1, maxModelCallsLimit} {
+		if err := (Root{Chat: ChatConfig{MaxModelCalls: good}}).Validate(); err != nil {
+			t.Fatalf("max_model_calls %d rejected: %v", good, err)
+		}
+	}
+}
