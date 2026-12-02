@@ -143,7 +143,7 @@ func TestTimeBudgetWithdrawsToolsAfterTheFirstCall(t *testing.T) {
 	ctx, cancel := context.WithDeadline(context.Background(), now.Add(2*time.Minute))
 	defer cancel()
 	m := New(chat.TurnLimits{MaxModelCalls: 100, ModelTimeout: 3 * time.Minute}).(*middleware)
-	m.now = func() time.Time { return now }
+	m.budget.now = func() time.Time { return now }
 	offered := func() bool {
 		state := &adk.ChatModelAgentState{ToolInfos: []*schema.ToolInfo{{Name: "probe"}}}
 		_, state, err := m.BeforeModelRewriteState(ctx, state, &adk.ModelContext{})
@@ -170,7 +170,7 @@ func TestEnoughTimeKeepsTools(t *testing.T) {
 	ctx, cancel := context.WithDeadline(context.Background(), now.Add(10*time.Minute))
 	defer cancel()
 	m := New(chat.TurnLimits{MaxModelCalls: 100, ModelTimeout: 3 * time.Minute}).(*middleware)
-	m.now = func() time.Time { return now }
+	m.budget.now = func() time.Time { return now }
 	for call := 1; call <= 5; call++ {
 		state := &adk.ChatModelAgentState{ToolInfos: []*schema.ToolInfo{{Name: "probe"}}}
 		_, state, _ = m.BeforeModelRewriteState(ctx, state, &adk.ModelContext{})

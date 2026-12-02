@@ -488,6 +488,20 @@ func TestValidate_Auth(t *testing.T) {
 	}
 }
 
+func TestAnalyzeModelCallsDefaultAndBounds(t *testing.T) {
+	if got := (AnalyzeConfig{}).ModelCalls(); got != DefaultAnalyzeMaxModelCalls {
+		t.Fatalf("unset = %d, want %d", got, DefaultAnalyzeMaxModelCalls)
+	}
+	if got := (AnalyzeConfig{MaxModelCalls: 20}).ModelCalls(); got != 20 {
+		t.Fatalf("set = %d, want 20", got)
+	}
+	for _, bad := range []int{-1, maxModelCallsLimit + 1} {
+		if err := (Root{Analyze: AnalyzeConfig{MaxModelCalls: bad}}).Validate(); err == nil {
+			t.Fatalf("max_model_calls %d passed validation", bad)
+		}
+	}
+}
+
 func TestChatModelCallsDefaultAndBounds(t *testing.T) {
 	if got := (ChatConfig{}).ModelCalls(); got != DefaultMaxModelCalls {
 		t.Fatalf("unset = %d, want %d", got, DefaultMaxModelCalls)

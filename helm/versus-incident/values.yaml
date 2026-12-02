@@ -569,6 +569,12 @@ sreext:
     # gathered. 0 uses the default (128), max 1024. Every call resends the
     # earlier tool results, so lower it for a model with a small context.
     maxModelCalls: 0
+  # Bounds of one analyze run, with the same rule as chat. 0 uses the default
+  # (64), max 1024. A run usually reaches its time limit first: tools are
+  # withdrawn once less than agent.ai.timeout is left of
+  # agent.ai.analyze.runTimeout, so raise runTimeout for deeper analyses.
+  analyze:
+    maxModelCalls: 0
   # Per-user sign-in. An authenticating proxy in front of the app (oauth2-proxy)
   # runs the OIDC login and forwards the user's ID token; the app verifies it
   # against the issuer's signing keys. A verified user skips the gateway

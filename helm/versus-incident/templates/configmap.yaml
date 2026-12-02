@@ -539,6 +539,9 @@ data:
       {{- $sreextChat := $sreext.chat | default dict }}
       chat:
         max_model_calls: {{ $sreextChat.maxModelCalls | default 0 }}
+      {{- $sreextAnalyze := $sreext.analyze | default dict }}
+      analyze:
+        max_model_calls: {{ $sreextAnalyze.maxModelCalls | default 0 }}
       {{- $sreextAuth := $sreext.auth | default dict }}
       auth:
         enable: {{ dig "enable" false $sreextAuth }}

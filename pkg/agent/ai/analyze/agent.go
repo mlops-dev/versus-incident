@@ -138,12 +138,12 @@ func New(ctx context.Context, cfg config.AgentAIConfig, tools []core.Tool, opts 
 		if err != nil {
 			return nil, err
 		}
+		calls := currentMaxModelCalls()
+		chat = wrapModel(chat, RunLimits{MaxModelCalls: calls, ModelTimeout: opts.Timeout})
 		// MaxStep bounds the ReAct graph's pregel super-steps. The graph
 		// alternates chat -> tools -> chat ...; N chat calls interleaved
-		// with N-1 tool rounds take 2N-1 steps. Allowing maxIter tool
-		// rounds plus a final answer call (N = maxIter+1) gives the bound
-		// below — the framework-native equivalent of the old maxIter loop
-		// plus its "budget exhausted" guard.
+		// with N-1 tool rounds take 2N-1 steps, so N model calls need the
+		// bound below.
 		reactAgent, err := react.NewAgent(ctx, &react.AgentConfig{
 			ToolCallingModel: chat,
 			ToolsConfig: compose.ToolsNodeConfig{
@@ -160,7 +160,7 @@ func New(ctx context.Context, cfg config.AgentAIConfig, tools []core.Tool, opts 
 				// either way (seq-stamped at OnStart, stable-sorted).
 				ExecuteSequentially: !opts.ParallelTools,
 			},
-			MaxStep: 2*maxIter + 1,
+			MaxStep: 2*calls - 1,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("analyze: build react agent: %w", err)

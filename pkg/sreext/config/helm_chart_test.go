@@ -154,6 +154,7 @@ func TestHelmChartSreextLoads(t *testing.T) {
 	want.Auth = AuthConfig{Enable: true, IssuerURL: "https://sso.example.com/realms/main", ClientID: "heobot", TokenHeader: "X-Forwarded-Id-Token",
 		IdentityClaims: []string{"preferred_username"}, AllowedGroups: []string{"sre", "mlops"}, GroupsClaim: "roles"}
 	want.Chat = ChatConfig{MaxModelCalls: 40}
+	want.Analyze = AnalyzeConfig{MaxModelCalls: 24}
 	if !reflect.DeepEqual(root, want) {
 		t.Fatalf("loaded = %+v\nwant     %+v", root, want)
 	}

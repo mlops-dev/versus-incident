@@ -43,7 +43,13 @@ const maxCommentsLimit = 200
 // the cap is a budget for how far one answer investigates.
 const DefaultMaxModelCalls = 128
 
-// maxModelCallsLimit bounds chat.max_model_calls. Every call resends the whole
+// DefaultAnalyzeMaxModelCalls is the cap on model calls in one analyze run
+// when analyze.max_model_calls is unset. It is lower than the chat default
+// because a run usually reaches its time limit first, and a lower cap keeps
+// the prompt that grows with every call smaller.
+const DefaultAnalyzeMaxModelCalls = 64
+
+// maxModelCallsLimit bounds chat.max_model_calls and analyze.max_model_calls. Every call resends the whole
 // conversation including earlier tool results, so the prompt grows with each
 // call and an unbounded cap would only end at the model's context limit.
 const maxModelCallsLimit = 1024
@@ -79,6 +85,22 @@ type Root struct {
 	Persona PersonaConfig `mapstructure:"persona"`
 	Auth    AuthConfig    `mapstructure:"auth"`
 	Chat    ChatConfig    `mapstructure:"chat"`
+	Analyze AnalyzeConfig `mapstructure:"analyze"`
+}
+
+// AnalyzeConfig bounds one analyze run.
+type AnalyzeConfig struct {
+	// MaxModelCalls caps the model calls one run may make. 0 uses
+	// DefaultAnalyzeMaxModelCalls.
+	MaxModelCalls int `mapstructure:"max_model_calls"`
+}
+
+// ModelCalls returns the configured cap, or the default when it is unset.
+func (c AnalyzeConfig) ModelCalls() int {
+	if c.MaxModelCalls <= 0 {
+		return DefaultAnalyzeMaxModelCalls
+	}
+	return c.MaxModelCalls
 }
 
 // ChatConfig bounds one chat turn.
@@ -315,6 +337,9 @@ func (r Root) Validate() error {
 	}
 	if n := r.Chat.MaxModelCalls; n < 0 || n > maxModelCallsLimit {
 		problems = append(problems, fmt.Errorf("sreext.chat.max_model_calls %d must be between 0 and %d", n, maxModelCallsLimit))
+	}
+	if n := r.Analyze.MaxModelCalls; n < 0 || n > maxModelCallsLimit {
+		problems = append(problems, fmt.Errorf("sreext.analyze.max_model_calls %d must be between 0 and %d", n, maxModelCallsLimit))
 	}
 	problems = append(problems, r.Auth.withDefaults().validate()...)
 	if a := r.Argo; a.Enable {
