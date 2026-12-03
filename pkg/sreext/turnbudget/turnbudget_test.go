@@ -36,7 +36,7 @@ func (m *eagerModel) reply(messages []*schema.Message, opts []model.Option) *sch
 	if len(messages) > 0 && messages[0].Role == schema.System {
 		m.instruction = messages[0].Content
 	}
-	m.answerNow = append(m.answerNow, strings.Contains(m.instruction, "# Answer now"))
+	m.answerNow = append(m.answerNow, lastIsAnswerNow(messages))
 	if len(tools) == 0 {
 		return schema.AssistantMessage("answer from the evidence so far", nil)
 	}

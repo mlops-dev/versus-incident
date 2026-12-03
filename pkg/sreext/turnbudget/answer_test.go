@@ -118,6 +118,22 @@ func TestAnalyzeRepeatsAReplyWithOnlyReasoning(t *testing.T) {
 	}
 }
 
+func lastIsAnswerNow(messages []*schema.Message) bool {
+	last := len(messages) - 1
+	return last >= 0 && messages[last].Role == schema.User && messages[last].Content == answerNowNote
+}
+
+func TestAnswerNowIsAddedLastWithoutChangingTheInput(t *testing.T) {
+	messages := []*schema.Message{schema.SystemMessage("s"), schema.UserMessage("q"), schema.ToolMessage("r", "c")}
+	out := withAnswerNow(messages)
+	if len(messages) != 3 || len(out) != 4 || !lastIsAnswerNow(out) || out[2] != messages[2] {
+		t.Fatalf("out = %v", out)
+	}
+	if out[0].Content != "s" {
+		t.Fatal("system message changed")
+	}
+}
+
 // toolCallModel always asks for a tool, whatever it is offered.
 type toolCallModel struct{}
 

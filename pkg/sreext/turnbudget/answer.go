@@ -19,12 +19,17 @@ import (
 // two more tries make an empty turn rare without much added latency.
 const emptyReplyRetries = 2
 
-// answerNowNote is added to the system message of a call made without tools.
-// The base prompt tells the model to start by calling tools; a model that is
-// not also told that none are available thinks "let me call these" and stops
-// with an empty reply, and asking again ends the same way.
-const answerNowNote = `# Answer now
-No tools are available for this reply. Do not plan or announce more tool calls. Write the final answer for the user now, from the evidence already gathered in this conversation, and say what you could not check.`
+// answerNowNote is sent as the last message of a call made without tools. The
+// base prompt tells the model to start by calling tools; a model that is not
+// told that none are available plans another tool call and stops with an empty
+// reply, and asking again ends the same way.
+//
+// It is a user message after the last tool result rather than part of the
+// system message: after a long run of tool results inkling-2-mini kept
+// replying with nothing when the instruction sat in the system message (11 of
+// 12 empty after 40 tool rounds), and answered every time when the same text
+// came last (12 of 12).
+const answerNowNote = `No tools are available for this reply. Do not plan or announce more tool calls. Write the final answer for me now, from the evidence already gathered in this conversation, and say what you could not check.`
 
 // answerGuard makes one model call produce something the agent can use. On a
 // call without tools it tells the model to answer, and drops any tool call
@@ -42,7 +47,7 @@ type answerGuard struct {
 func (g *answerGuard) Generate(ctx context.Context, messages []*schema.Message, opts ...model.Option) (*schema.Message, error) {
 	off := g.toolsOff != nil && g.toolsOff(opts)
 	if off {
-		messages = withNote(messages, answerNowNote)
+		messages = withAnswerNow(messages)
 	}
 	for attempt := 0; ; attempt++ {
 		reply, err := g.inner.Generate(ctx, messages, opts...)
@@ -60,7 +65,7 @@ func (g *answerGuard) Generate(ctx context.Context, messages []*schema.Message, 
 func (g *answerGuard) Stream(ctx context.Context, messages []*schema.Message, opts ...model.Option) (*schema.StreamReader[*schema.Message], error) {
 	off := g.toolsOff != nil && g.toolsOff(opts)
 	if off {
-		messages = withNote(messages, answerNowNote)
+		messages = withAnswerNow(messages)
 	}
 	first, err := g.inner.Stream(ctx, messages, opts...)
 	if err != nil {
@@ -120,6 +125,15 @@ func dropToolCalls(message *schema.Message, off bool) *schema.Message {
 
 func (g *answerGuard) logRetry(attempt int) {
 	log.Printf("sreext turn budget: %s model reply had no text and no tool call; asking again (%d of %d)", g.scope, attempt+1, emptyReplyRetries)
+}
+
+// withAnswerNow returns the messages with answerNowNote added as the last
+// message. The input is not modified: the agent keeps it as the turn's state,
+// and the note belongs only to this call.
+func withAnswerNow(messages []*schema.Message) []*schema.Message {
+	out := make([]*schema.Message, 0, len(messages)+1)
+	out = append(out, messages...)
+	return append(out, schema.UserMessage(answerNowNote))
 }
 
 // usable reports a reply the agent can act on: text to show, or a tool call
