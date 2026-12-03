@@ -513,9 +513,9 @@ type AgentAIAnalyzeConfig struct {
 	// Model overrides the shared ai.model for analyze deep dives.
 	// Empty inherits ai.model.
 	Model string `mapstructure:"model"`
-	// RunTimeout caps one whole analyze run, e.g. "5m". A run makes several
+	// RunTimeout caps one whole analyze run, e.g. "15m". A run makes several
 	// model calls, each bounded by ai.timeout, so it should be several times
-	// that value. Empty, "0" or an unparseable value keeps the 5m default.
+	// that value. Empty, "0" or an unparseable value keeps the 10m default.
 	RunTimeout string `mapstructure:"run_timeout"`
 }
 

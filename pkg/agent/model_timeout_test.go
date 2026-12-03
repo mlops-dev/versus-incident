@@ -109,9 +109,10 @@ func TestTimeoutWarnings(t *testing.T) {
 	}{
 		{"defaults", "", "", "", 0},
 		{"model under both default run caps", "4m", "", "", 0},
-		{"model equal to the default analyze cap", "5m", "", "", 1},
-		{"model above both default run caps", "10m", "", "", 2},
-		{"run caps raised above the model", "10m", "20m", "30m", 0},
+		{"model equal to both default run caps", "10m", "", "", 2},
+		{"model above both default run caps", "15m", "", "", 2},
+		{"analyze cap raised above a long model", "15m", "20m", "", 1},
+		{"run caps raised above the model", "15m", "20m", "30m", 0},
 		{"analyze cap below the default model", "", "2m", "", 1},
 		{"chat cap below the default model", "", "", "1m", 1},
 		{"unusable analyze cap", "", "5", "", 1},

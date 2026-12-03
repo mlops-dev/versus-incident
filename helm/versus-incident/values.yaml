@@ -391,9 +391,9 @@ agent:
       # Override the shared ai.model for analyze deep dives. Empty inherits
       # the top-level model above.
       model: ""
-      # Cap on one whole analyze run, e.g. "5m" (needs a unit). A run makes
+      # Cap on one whole analyze run, e.g. "15m" (needs a unit). A run makes
       # several model calls, each bounded by ai.timeout, so keep it several
-      # times that value. Empty keeps the 5m default.
+      # times that value. Empty keeps the 10m default.
       runTimeout: ""
     # ChatAgent — powers the read-only conversation API under /api/admin/chat.
     chat:

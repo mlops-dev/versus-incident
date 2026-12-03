@@ -17,8 +17,10 @@ const (
 	// DefaultModelTimeout caps one model request, from sending the prompt to
 	// the last token of the reply.
 	DefaultModelTimeout = 3 * time.Minute
-	// DefaultAnalyzeRunTimeout caps one whole analyze run.
-	DefaultAnalyzeRunTimeout = 5 * time.Minute
+	// DefaultAnalyzeRunTimeout caps one whole analyze run. The tools are
+	// withdrawn once less than one model call's time is left, so with a 3m
+	// model timeout the run investigates for about 7 of its 10 minutes.
+	DefaultAnalyzeRunTimeout = 10 * time.Minute
 	// DefaultChatRunTimeout caps one whole chat turn.
 	DefaultChatRunTimeout = chatagent.DefaultRunTimeout
 )
@@ -52,7 +54,7 @@ func resolveModelTimeout(raw string) (time.Duration, string) {
 }
 
 func resolveAnalyzeRunTimeout(raw string) (time.Duration, string) {
-	return resolveDuration("ai.analyze.run_timeout", raw, "5m", DefaultAnalyzeRunTimeout)
+	return resolveDuration("ai.analyze.run_timeout", raw, "10m", DefaultAnalyzeRunTimeout)
 }
 
 func resolveChatRunTimeout(raw string) (time.Duration, string) {

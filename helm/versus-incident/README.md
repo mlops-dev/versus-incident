@@ -193,7 +193,7 @@ alert:
 | `agent.ai.maxCallsPerHour` | Per-hour AI call rate limit (`0` = unlimited) | `60` |
 | `agent.ai.analyze.model` | Override model for the on-demand analyze agent (empty inherits `agent.ai.model`) | `""` |
 | `agent.ai.timeout` | Cap on one model request, including reading the reply (needs a unit, e.g. `"3m"`; empty keeps 3m) | `""` |
-| `agent.ai.analyze.runTimeout` | Cap on one whole analyze run, which makes several model calls (empty keeps 5m) | `""` |
+| `agent.ai.analyze.runTimeout` | Cap on one whole analyze run, which makes several model calls (empty keeps 10m) | `""` |
 | `agent.ai.chat.runTimeout` | Cap on one whole chat turn, which makes several model calls (empty keeps 10m) | `""` |
 | `sreext.chat.maxModelCalls` | Most model calls one chat answer may make. On the last call, or when less time is left than one model call, the tools are withdrawn and the model answers with what it gathered (`0` keeps 128, max 1024) | `0` |
 | `sreext.chat.maxContextBytes` | Size, in bytes, of the conversation one chat answer may send to the model. Past it the oldest tool results of the answer are replaced by a short notice and the latest are kept (`0` keeps 1 MiB, min 65536, max 16777216). Lower it for a small-context model | `0` |
