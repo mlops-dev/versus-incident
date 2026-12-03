@@ -1,0 +1,6 @@
+# A GOMEMLIMIT given in extraEnv takes the place of the derived one; the
+# container must not carry two.
+replicaCount: 1
+extraEnv:
+  - name: GOMEMLIMIT
+    value: 1500MiB

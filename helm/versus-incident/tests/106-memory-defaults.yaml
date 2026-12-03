@@ -1,0 +1,3 @@
+# Default resources: a 2Gi memory limit and GOMEMLIMIT at 90% of it, so the Go
+# garbage collector tightens before the kernel kills the process.
+replicaCount: 1

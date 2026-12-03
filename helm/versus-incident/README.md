@@ -208,6 +208,8 @@ alert:
 | `agent.tools.describeDependencies.services` | Service-dependency graph for the `describe_dependencies` tool (empty = unregistered) | `[]` |
 | `agent.tools.findRunbook.embeddingModel` | Embedding model for the `find_runbook` runbook-RAG tool (empty = unregistered) | `""` |
 | `agent.sources` | Inline list of signal sources (snake_case keys) | `[]` |
+| `resources` | Container resources. Memory grows with the connected Kubernetes clusters' inventories; 512Mi was not enough for two clusters of 13 and 30 nodes | limits `cpu: 500m, memory: 2Gi`, requests `cpu: 200m, memory: 1Gi` |
+| `goMemLimitPercent` | Sets `GOMEMLIMIT` to this percentage of `resources.limits.memory`, so the Go garbage collector tightens before the container is OOM-killed. `0` sets none; a `GOMEMLIMIT` in `extraEnv` replaces it | `90` |
 | `extraEnv` | Extra container env vars — use these to supply `${VAR}` credentials referenced from `agent.sources` | `[]` |
 | `extraEnvFrom` | Bulk-import env from existing Secrets/ConfigMaps | `[]` |
 | `proxy.url` | Outbound HTTP/HTTPS/SOCKS5 proxy used by channels with `useProxy: true` | `""` |

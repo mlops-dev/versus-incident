@@ -1,0 +1,6 @@
+# goMemLimitPercent 0 sets no GOMEMLIMIT; a smaller limit is still rendered.
+replicaCount: 1
+goMemLimitPercent: 0
+resources:
+  limits:
+    memory: 768Mi

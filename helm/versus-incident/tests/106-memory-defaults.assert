@@ -1,0 +1,4 @@
+memory: 2Gi
+memory: 1Gi
+name: GOMEMLIMIT
+value: "1843MiB"

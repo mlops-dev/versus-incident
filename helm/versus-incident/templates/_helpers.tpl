@@ -411,3 +411,27 @@ the password never appears in a command line.
       key: {{ include "versus-incident.redisSecretKey" . }}
 {{- end }}
 {{- end -}}
+
+{{/*
+GOMEMLIMIT for the app container: goMemLimitPercent of resources.limits.memory,
+in MiB. Empty when the percentage is 0, when no memory limit is set, when the
+limit is not a plain quantity (an integer or decimal with an optional binary or
+decimal suffix), or when extraEnv already sets GOMEMLIMIT.
+*/}}
+{{- define "versus-incident.goMemLimit" -}}
+{{- $percent := .Values.goMemLimitPercent | default 0 | int -}}
+{{- $limit := toString ((((.Values.resources | default dict).limits) | default dict).memory | default "") -}}
+{{- $own := false -}}
+{{- range (.Values.extraEnv | default list) -}}
+{{- if eq ((. | default dict).name | default "") "GOMEMLIMIT" -}}{{- $own = true -}}{{- end -}}
+{{- end -}}
+{{- if and (gt $percent 0) $limit (not $own) -}}
+{{- $number := regexFind "^[0-9]+(\\.[0-9]+)?" $limit -}}
+{{- $unit := trimPrefix $number $limit -}}
+{{- $scale := dict "" 1.0 "K" 1000.0 "M" 1000000.0 "G" 1000000000.0 "T" 1000000000000.0 "Ki" 1024.0 "Mi" 1048576.0 "Gi" 1073741824.0 "Ti" 1099511627776.0 -}}
+{{- if and $number (hasKey $scale $unit) -}}
+{{- $mib := divf (mulf (float64 $number) (index $scale $unit) $percent) 104857600.0 | floor | int64 -}}
+{{- if gt $mib 0 -}}{{- printf "%dMiB" $mib -}}{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}

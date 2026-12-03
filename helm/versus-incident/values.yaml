@@ -75,13 +75,24 @@ ingress:
   #   hosts:
   #     - versus-incident.local
 
+# The Kubernetes connector keeps each connected cluster's inventory in memory,
+# so memory grows with the number and size of clusters. With two clusters (13
+# and 30 nodes, about 950 pods) the process stayed pinned at a 512Mi limit and
+# was OOM-killed repeatedly; lower the limit only for a single small cluster.
 resources:
   limits:
     cpu: 500m
-    memory: 512Mi
+    memory: 2Gi
   requests:
     cpu: 200m
-    memory: 256Mi
+    memory: 1Gi
+
+# GOMEMLIMIT as a percentage of resources.limits.memory. The Go runtime does not
+# read the container's memory limit, so without it the heap can grow past the
+# limit before the garbage collector works hard, and the kernel kills the
+# process. 0 sets no GOMEMLIMIT. A GOMEMLIMIT given in extraEnv takes the place
+# of this one.
+goMemLimitPercent: 90
 
 livenessProbe:
   httpGet:

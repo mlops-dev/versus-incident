@@ -636,6 +636,10 @@ spec:
                    rendered verbatim from values, so credentials there must be
                    written as ${VAR} and supplied here (or via extraEnvFrom)
                    rather than as literals in the ConfigMap. */}}
+            {{- with include "versus-incident.goMemLimit" . }}
+            - name: GOMEMLIMIT
+              value: {{ . | quote }}
+            {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
